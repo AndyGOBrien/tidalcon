@@ -113,7 +113,7 @@ impl Playback {
 }
 
 struct Shared {
-    config: SimConfig, upgrade: AtomicBool, admit: AtomicBool, reading: AtomicBool, ignore_pings: AtomicBool, fault: Mutex<Option<Fault>>, playback: Mutex<Playback>,
+    config: SimConfig, upgrade: AtomicBool, admit: AtomicBool, reading: AtomicBool, ignore_pings: AtomicBool, ignored_pings: AtomicUsize, fault: Mutex<Option<Fault>>, playback: Mutex<Playback>,
     received: Mutex<Vec<Value>>, upgrades: AtomicUsize, app_bytes: AtomicUsize, finished: AtomicUsize, closes: AtomicUsize,
     /// Outgoing channel of every upgraded connection; its task writes whatever arrives in order.
     outgoing: Mutex<Vec<Outgoing>>,
@@ -157,7 +157,7 @@ impl SimReceiver {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
         let addr = listener.local_addr().expect("bound address");
         let playback = Mutex::new(Playback { snapshot: config.snapshot.clone(), items: 1 });
-        let shared = Arc::new(Shared { config, upgrade: AtomicBool::new(true), admit: AtomicBool::new(true), reading: AtomicBool::new(true), ignore_pings: AtomicBool::new(false), fault: Mutex::default(), playback, received: Mutex::default(), upgrades: AtomicUsize::new(0), app_bytes: AtomicUsize::new(0),
+        let shared = Arc::new(Shared { config, upgrade: AtomicBool::new(true), admit: AtomicBool::new(true), reading: AtomicBool::new(true), ignore_pings: AtomicBool::new(false), ignored_pings: AtomicUsize::new(0), fault: Mutex::default(), playback, received: Mutex::default(), upgrades: AtomicUsize::new(0), app_bytes: AtomicUsize::new(0),
             finished: AtomicUsize::new(0), closes: AtomicUsize::new(0), outgoing: Mutex::default(), held: Mutex::default() });
         let task = tokio::spawn(serve(listener, TlsAcceptor::from(Arc::new(tls)), shared.clone())).abort_handle();
         SimReceiver { addr, pin, shared, task }
@@ -196,6 +196,8 @@ impl SimReceiver {
     pub fn send_close(&self) { self.shared.post(|_| true, &[Out::CloseAndHold]); }
     /// While set, Ping frames from controllers are discarded unread, so none is answered.
     pub fn ignore_pings(&self, ignore: bool) { self.shared.ignore_pings.store(ignore, Ordering::SeqCst); }
+    /// Ping frames discarded so far because of `ignore_pings`.
+    pub fn ignored_pings(&self) -> usize { self.shared.ignored_pings.load(Ordering::SeqCst) }
     /// Sends a Ping frame (empty payload) to every connected controller.
     pub fn ping(&self) { self.shared.post(|_| true, &[Out::Send(Message::Ping(Default::default()))]); }
     /// Drops every controller connection without a Close frame.
@@ -336,7 +338,8 @@ impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
             this.raw.extend_from_slice(raw.filled());
             while let Some(len) = frame_len(&this.raw) {
                 let frame: Vec<u8> = this.raw.drain(..len).collect();
-                if !(frame[0] & 0x0f == 0x9 && this.shared.ignore_pings.load(Ordering::SeqCst)) { this.ready.extend(frame); }
+                if frame[0] & 0x0f == 0x9 && this.shared.ignore_pings.load(Ordering::SeqCst) { this.shared.ignored_pings.fetch_add(1, Ordering::SeqCst); }
+                else { this.ready.extend(frame); }
             }
         }
         let n = this.ready.len().min(buf.remaining());

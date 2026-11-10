@@ -143,7 +143,9 @@ impl Session {
         };
         let (tx, rx) = watch::channel(state);
         let (requests, inbox) = mpsc::channel(16);
-        let task = tokio::spawn(run(ws, tx, inbox, options));
+        // Built before the spawn: a task dropped before its first poll still publishes `Closed`.
+        let end = Ending { state: tx, pending: Tracker::default() };
+        let task = tokio::spawn(run(ws, end, inbox, options));
         Ok(Session { joined, session_id, state: rx, requests, task })
     }
 
@@ -210,8 +212,12 @@ async fn admission(ws: &mut Ws, deadline: Instant) -> Result<(bool, String, Stat
     }
 }
 
-/// One write, bounded by `deadline`; false if it failed or did not finish in time.
-async fn write(ws: &mut Ws, message: Message, deadline: Instant) -> bool { matches!(timeout_at(deadline, ws.send(message)).await, Ok(Ok(()))) }
+/// One write, bounded by `deadline` and by `keepalive`, the deadline of the oldest unanswered ping
+/// if any. `None` if it finished; else the close reason: `PingTimeout` once `keepalive` has passed.
+async fn write(ws: &mut Ws, message: Message, deadline: Instant, keepalive: Option<Instant>) -> Option<CloseReason> {
+    if let Ok(Ok(())) = timeout_at(keepalive.map_or(deadline, |k| k.min(deadline)), ws.send(message)).await { return None }
+    Some(if keepalive.is_some_and(|k| Instant::now() >= k) { CloseReason::PingTimeout } else { CloseReason::Transport })
+}
 
 /// The task's terminal duties, run exactly once: from `end` on a normal exit, or from `Drop` when the
 /// task is aborted (by `detach`) or otherwise dropped. Lives as long as the task, so the watch sender
@@ -235,17 +241,18 @@ enum Finish { Handshake, FlushReply, Drop }
 
 /// The session task: the only owner of the socket. Ends at the first close reason.
 /// Notifications processed after a command's entry was inserted, and before its deadline, count as fresh for it.
-/// Every write is bounded: a command's by its deadline, a ping's by `ping_timeout`; one that does
-/// not finish closes the connection as `Transport`. A ping left without a pong for `ping_timeout`
-/// closes it as `PingTimeout` (§6.3, §14.2); any pong answers every ping sent before it.
-async fn run(mut ws: Ws, state: watch::Sender<State>, mut requests: mpsc::Receiver<Request>, options: Options) {
+/// A ping left without a pong for `ping_timeout` closes it as `PingTimeout` (§6.3, §14.2); any pong
+/// answers every ping sent before it. Every write is bounded by its own deadline (a command's, or
+/// `ping_timeout` for a ping) and by that keepalive deadline: one that does not finish closes the
+/// connection as `PingTimeout` if the keepalive deadline passed, else as `Transport`.
+async fn run(mut ws: Ws, mut end: Ending, mut requests: mpsc::Receiver<Request>, options: Options) {
     let mut ping = tokio::time::interval_at(Instant::now() + options.ping_interval, options.ping_interval);
     // When the oldest ping still waiting for a pong was sent.
     let mut unanswered: Option<Instant> = None;
-    let mut end = Ending { state, pending: Tracker::default() };
     let pending = &mut end.pending;
     let (reason, finish) = loop {
         let deadline = pending.next_deadline();
+        let keepalive = unanswered.map(|t| t + options.ping_timeout);
         tokio::select! {
             frame = ws.next() => match frame {
                 Some(Ok(Message::Text(text))) => {
@@ -267,15 +274,16 @@ async fn run(mut ws: Ws, state: watch::Sender<State>, mut requests: mpsc::Receiv
                     // Registered before the write; a failed write leaves it to settle Unconfirmed below.
                     let deadline = Instant::now() + options.command_timeout;
                     pending.insert(id, target, deadline, reply);
-                    if !write(&mut ws, Message::text(command.to_json()), deadline).await { break (CloseReason::Transport, Finish::Drop) }
+                    if let Some(reason) = write(&mut ws, Message::text(command.to_json()), deadline, keepalive).await { break (reason, Finish::Drop) }
                 }
                 Some(Request::Detach) | None => break (CloseReason::Detached, Finish::Handshake),
             },
             _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => pending.settle(Instant::now()),
-            _ = tokio::time::sleep_until(unanswered.unwrap_or_else(Instant::now) + options.ping_timeout), if unanswered.is_some() => break (CloseReason::PingTimeout, Finish::Drop),
+            _ = tokio::time::sleep_until(keepalive.unwrap_or_else(Instant::now)), if keepalive.is_some() => break (CloseReason::PingTimeout, Finish::Drop),
             _ = ping.tick() => {
-                unanswered.get_or_insert_with(Instant::now);
-                if !write(&mut ws, Message::Ping(Bytes::from_static(&[0; 4])), Instant::now() + options.ping_timeout).await { break (CloseReason::Transport, Finish::Drop) }
+                // No later than `ping_timeout` from now: the keepalive deadline is the ping's own.
+                let keepalive = *unanswered.get_or_insert_with(Instant::now) + options.ping_timeout;
+                if let Some(reason) = write(&mut ws, Message::Ping(Bytes::from_static(&[0; 4])), keepalive, Some(keepalive)).await { break (reason, Finish::Drop) }
             }
         }
     };

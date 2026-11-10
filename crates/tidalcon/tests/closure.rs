@@ -80,9 +80,35 @@ async fn session_end() {
 #[tokio::test]
 async fn pings_answered_again_after_ignoring_stops() {
     let sim = SimReceiver::start(SimConfig::default()).await;
-    sim.ignore_pings(true);
-    sim.ignore_pings(false);
     let session = attach(&sim).await;
+    sim.ignore_pings(true);
+    until(|| sim.ignored_pings() >= 1).await;
+    // The ignored ping was sent before now, so its 200 ms deadline is less than 200 ms away.
+    sim.ignore_pings(false);
+    let ignored = sim.ignored_pings();
     tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(sim.ignored_pings(), ignored, "no ping ignored after re-enabling");
     assert_eq!(session.state().borrow().connection, Connection::Attached);
+}
+
+#[tokio::test]
+async fn a_blocked_write_does_not_outlast_the_ping_timeout() {
+    // Pings every microsecond, interleaved with 200 commands that have a 20 s deadline, fill the
+    // socket buffers once the sim stops reading (about 0.7 s here); then the next write blocks.
+    // It may not hold the session open past the deadline of the oldest unanswered ping (1.5 s).
+    // The blocked write is usually a ping (select! picks at random), whose own bound is 1.5 s
+    // from when it started; a command's would be 20 s. Both go through the same bound.
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let options = Options { command_timeout: Duration::from_secs(20), ping_interval: Duration::from_micros(1), ping_timeout: Duration::from_millis(1500), ..Options::default() };
+    let session = std::sync::Arc::new(Session::attach_with(sim.addr(), sim.pin(), USER, options).await.unwrap());
+    let mut rx = session.state();
+    sim.stop_reading();
+    let started = Instant::now();
+    let mut flood = tokio::task::JoinSet::new();
+    for _ in 0..200 { let s = session.clone(); flood.spawn(async move { s.set_mute(true).await }); }
+    let closed = tokio::time::timeout(WAIT, rx.wait_for(|s| matches!(s.connection, Connection::Closed(_)))).await.expect("closes within 5 s").unwrap().connection.clone();
+    let elapsed = started.elapsed();
+    assert_eq!(closed, Connection::Closed(CloseReason::PingTimeout), "after {elapsed:?}");
+    assert!(elapsed < Duration::from_millis(1800), "{elapsed:?}");
+    while let Some(outcome) = bounded(flood.join_next()).await { assert!(matches!(outcome.unwrap(), Ok(Outcome::Unconfirmed) | Err(Error::Closed))); }
 }

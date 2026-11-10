@@ -197,7 +197,8 @@ async fn closed_and_gone(mut rx: tokio::sync::watch::Receiver<State>, bound: Dur
 
 /// Attaches with a ping every microsecond, then stops the sim reading: the pings fill the socket
 /// buffers (in about 0.4 s here), after which the session task's next write cannot complete.
-/// Ping writes are bounded by `ping_timeout`.
+/// Ping writes are bounded by `ping_timeout` from the oldest unanswered ping.
+/// The 1 s sleep is a margin, not a proof: neither side exposes a blocked write cheaply.
 async fn jammed(sim: &SimReceiver, ping_timeout: Duration) -> Session {
     let options = Options { ping_interval: Duration::from_micros(1), ping_timeout, ..Options::default() };
     let session = Session::attach_with(sim.addr(), sim.pin(), USER, options).await.unwrap();
@@ -233,7 +234,7 @@ async fn cancelling_detach_of_a_jammed_session_closes_the_watch() {
     let sim = SimReceiver::start(SimConfig::default()).await;
     let session = jammed(&sim, Duration::from_secs(2)).await;
     let rx = session.state();
-    let _ = tokio::time::timeout(Duration::from_millis(50), session.detach()).await;
+    assert!(tokio::time::timeout(Duration::from_millis(50), session.detach()).await.is_err(), "detach was cancelled, not completed");
     closed_and_gone(rx, Duration::from_secs(3)).await;
 }
 
@@ -300,25 +301,46 @@ async fn session_error_after_admission_changes_nothing() {
     assert_eq!(state.connection, Connection::Attached);
 }
 
+fn current_thread() -> tokio::runtime::Runtime { tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap() }
+
+/// A default sim served by its own thread's runtime, and the call that drops it and joins that thread.
+fn sim_thread() -> (SimReceiver, impl FnOnce(SimReceiver)) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let thread = std::thread::spawn(move || current_thread().block_on(async {
+        tx.send(SimReceiver::start(SimConfig::default()).await).unwrap();
+        let _ = stopped.await;
+    }));
+    let sim = rx.recv_timeout(WAIT).expect("sim started");
+    (sim, move |sim| { drop(sim); let _ = stop.send(()); thread.join().unwrap() })
+}
+
 #[test]
 fn admission_frames_after_the_deadline_are_not_accepted() {
     // The sim runs on its own thread, so this runtime can be blocked past the deadline while
     // the snapshot and notifySessionStarted arrive: on resume they are all immediately ready.
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        // Runs the sim until the test process exits.
-        rt.block_on(async { tx.send(SimReceiver::start(SimConfig::default()).await).unwrap(); std::future::pending::<()>().await });
-    });
-    let sim = rx.recv().unwrap();
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    rt.block_on(async {
+    let (sim, stop) = sim_thread();
+    current_thread().block_on(async {
         let options = Options { admission_timeout: Duration::from_millis(200), ..Options::default() };
         let attach = during_admission(&sim, options, || { sim.broadcast(device(0.2)); sim.broadcast(started()); }).await;
         std::thread::sleep(Duration::from_millis(400));
         let attached = tokio::time::timeout(WAIT, attach).await.expect("bounded").unwrap();
         assert!(matches!(attached, Err(Error::AdmissionTimeout)), "{attached:?}");
     });
+    stop(sim);
+}
+
+#[test]
+fn a_runtime_dropped_before_the_task_first_runs_closes_the_watch() {
+    // On a current-thread runtime `attach` returns before the spawned session task is first polled.
+    let (sim, stop) = sim_thread();
+    let rt = current_thread();
+    let (session, rx) = rt.block_on(async { let session = Session::attach(sim.addr(), sim.pin(), USER).await.unwrap(); let rx = session.state(); (session, rx) });
+    drop(rt);
+    assert_eq!(rx.borrow().connection, Connection::Closed(CloseReason::Detached));
+    assert!(rx.has_changed().is_err(), "the sender is gone");
+    drop(session);
+    stop(sim);
 }
 
 #[tokio::test]
