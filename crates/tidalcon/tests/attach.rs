@@ -177,3 +177,164 @@ fn default_options_are_the_measured_values() {
     let s = Duration::from_secs;
     assert_eq!((o.admission_timeout, o.command_timeout, o.ping_interval, o.ping_timeout), (s(15), s(15), s(5), s(15)));
 }
+
+// ---- review fixes: bounded writes, admission deadline, options, session error, close frames ----
+
+fn started() -> Value { json!({"command": "notifySessionStarted", "joined": true, "sessionId": "fake-sid-3"}) }
+
+/// The watch shows `Closed(_)` within `bound`, and then the session task ends (its sender drops).
+async fn closed_and_gone(mut rx: tokio::sync::watch::Receiver<State>, bound: Duration) -> CloseReason {
+    let closed = tokio::time::timeout(bound, rx.wait_for(|s| matches!(s.connection, Connection::Closed(_)))).await;
+    let reason = match closed.ok().and_then(|r| r.ok()).map(|s| s.connection.clone()) {
+        Some(Connection::Closed(reason)) => reason,
+        _ => panic!("not Closed within {bound:?}; last: {:?}", rx.borrow().connection),
+    };
+    tokio::time::timeout(WAIT, async { while rx.changed().await.is_ok() {} }).await.expect("the session task ends");
+    reason
+}
+
+/// Attaches with a ping every microsecond, then stops the sim reading: the pings fill the socket
+/// buffers (in about 0.4 s here), after which the session task's next write cannot complete.
+/// Ping writes are bounded by `ping_timeout`.
+async fn jammed(sim: &SimReceiver, ping_timeout: Duration) -> Session {
+    let options = Options { ping_interval: Duration::from_micros(1), ping_timeout, ..Options::default() };
+    let session = Session::attach_with(sim.addr(), sim.pin(), USER, options).await.unwrap();
+    sim.stop_reading();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    session
+}
+
+#[tokio::test]
+async fn dropping_a_jammed_session_closes_the_watch() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let session = jammed(&sim, Duration::from_secs(2)).await;
+    let rx = session.state();
+    drop(session);
+    closed_and_gone(rx, Duration::from_secs(3)).await;
+}
+
+#[tokio::test]
+async fn detaching_a_jammed_session_closes_the_watch() {
+    // The blocked write would outlast detach's 3 s wait: detach aborts the task, which still publishes Closed.
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let session = jammed(&sim, Duration::from_secs(30)).await;
+    let rx = session.state();
+    let started = std::time::Instant::now();
+    tokio::time::timeout(WAIT, session.detach()).await.expect("detach is bounded");
+    assert!(started.elapsed() < Duration::from_millis(3500));
+    assert!(matches!(rx.borrow().connection, Connection::Closed(_)), "Closed when detach returns");
+    closed_and_gone(rx, Duration::from_millis(100)).await;
+}
+
+#[tokio::test]
+async fn cancelling_detach_of_a_jammed_session_closes_the_watch() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let session = jammed(&sim, Duration::from_secs(2)).await;
+    let rx = session.state();
+    let _ = tokio::time::timeout(Duration::from_millis(50), session.detach()).await;
+    closed_and_gone(rx, Duration::from_secs(3)).await;
+}
+
+#[tokio::test]
+async fn admission_deadline_covers_the_start_session_write() {
+    // A user id far larger than the socket buffers: the write cannot finish while the sim does not read.
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    sim.stop_reading();
+    let user = "1".repeat(16 << 20);
+    let options = Options { admission_timeout: Duration::from_millis(300), ..Options::default() };
+    let started = std::time::Instant::now();
+    let attached = tokio::time::timeout(WAIT, Session::attach_with(sim.addr(), sim.pin(), &user, options)).await.expect("attach is bounded");
+    assert!(matches!(attached, Err(Error::AdmissionTimeout)), "{attached:?}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn invalid_options_never_connect() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let ok = Options::default();
+    for bad in [Duration::ZERO, Duration::MAX] {
+        for options in [Options { admission_timeout: bad, ..ok.clone() }, Options { command_timeout: bad, ..ok.clone() },
+            Options { ping_interval: bad, ..ok.clone() }, Options { ping_timeout: bad, ..ok.clone() }] {
+            let attached = tokio::time::timeout(WAIT, Session::attach_with(sim.addr(), sim.pin(), USER, options.clone())).await.expect("bounded");
+            assert!(matches!(attached, Err(Error::InvalidArgument)), "{options:?}: {attached:?}");
+        }
+    }
+    assert_eq!((sim.upgrades(), sim.app_bytes(), sim.finished()), (0, 0, 0));
+}
+
+/// Starts `attach_with` with the sim silent, waits until the sim holds the `startSession`, then runs `then`.
+async fn during_admission(sim: &SimReceiver, options: Options, then: impl FnOnce()) -> tokio::task::JoinHandle<Result<Session, Error>> {
+    sim.answer_admission(false);
+    let attach = tokio::spawn(Session::attach_with(sim.addr(), sim.pin(), USER, options));
+    until(|| sim.received().len() == 1).await;
+    then();
+    attach
+}
+
+#[tokio::test]
+async fn session_error_during_admission_is_reported() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let options = Options { admission_timeout: Duration::from_secs(3), ..Options::default() };
+    let t0 = std::time::Instant::now();
+    let attach = during_admission(&sim, options, || {
+        sim.broadcast(json!({"command": "notifySessionError", "errorCode": 1102, "requestedCommand": "startSession"}));
+        sim.broadcast(started());
+    }).await;
+    let attached = tokio::time::timeout(WAIT, attach).await.expect("bounded").unwrap();
+    assert!(matches!(attached, Err(Error::SessionError)), "{attached:?}");
+    assert!(t0.elapsed() < Duration::from_secs(2), "not the admission timeout");
+    for text in [format!("{:?}", Error::SessionError), Error::SessionError.to_string()] { assert!(!text.contains("1102"), "{text}"); }
+    until(|| sim.closes() == 1).await;
+}
+
+#[tokio::test]
+async fn session_error_after_admission_changes_nothing() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let session = Session::attach(sim.addr(), sim.pin(), USER).await.unwrap();
+    wait_for(&session, |s| parts(s) == [true; 4]).await;
+    sim.broadcast(json!({"command": "notifySessionError", "errorCode": 1102}));
+    sim.broadcast(device(0.5));
+    let state = wait_for(&session, |s| s.device.as_ref().is_some_and(|d| d.level == 0.5)).await;
+    assert_eq!(state.connection, Connection::Attached);
+}
+
+#[test]
+fn admission_frames_after_the_deadline_are_not_accepted() {
+    // The sim runs on its own thread, so this runtime can be blocked past the deadline while
+    // the snapshot and notifySessionStarted arrive: on resume they are all immediately ready.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // Runs the sim until the test process exits.
+        rt.block_on(async { tx.send(SimReceiver::start(SimConfig::default()).await).unwrap(); std::future::pending::<()>().await });
+    });
+    let sim = rx.recv().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let options = Options { admission_timeout: Duration::from_millis(200), ..Options::default() };
+        let attach = during_admission(&sim, options, || { sim.broadcast(device(0.2)); sim.broadcast(started()); }).await;
+        std::thread::sleep(Duration::from_millis(400));
+        let attached = tokio::time::timeout(WAIT, attach).await.expect("bounded").unwrap();
+        assert!(matches!(attached, Err(Error::AdmissionTimeout)), "{attached:?}");
+    });
+}
+
+#[tokio::test]
+async fn close_frame_during_admission_ends_it() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let options = Options { admission_timeout: Duration::from_secs(3), ..Options::default() };
+    let started = std::time::Instant::now();
+    let attach = during_admission(&sim, options, || sim.send_close()).await;
+    let attached = tokio::time::timeout(WAIT, attach).await.expect("bounded").unwrap();
+    assert!(matches!(attached, Err(Error::Closed)), "{attached:?}");
+    assert!(started.elapsed() < Duration::from_secs(1), "promptly, though the sim keeps TCP open");
+}
+
+#[tokio::test]
+async fn close_frame_after_admission_is_answered() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let session = Session::attach(sim.addr(), sim.pin(), USER).await.unwrap();
+    sim.send_close();
+    wait_for(&session, |s| s.connection == Connection::Closed(CloseReason::Transport)).await;
+    until(|| sim.closes() == 1).await; // the Close reply reached the sim, which keeps TCP open
+}

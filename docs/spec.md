@@ -69,7 +69,7 @@ pub struct State {                       // every part is None until the receive
     pub connection: Connection,          // Attached | Closed(CloseReason)
 }
 pub enum Outcome { Confirmed, Acknowledged, Unconfirmed, Rejected(i64) }
-#[non_exhaustive] pub enum Error { Discovery, Ambiguous, Tls, PinMismatch, WebSocket, AdmissionTimeout, SessionEnded, Closed, InvalidArgument }
+#[non_exhaustive] pub enum Error { Discovery, Ambiguous, Tls, PinMismatch, WebSocket, AdmissionTimeout, SessionEnded, SessionError, Closed, InvalidArgument }
 ```
 
 Rules the implementation must keep (from the conformance checklist, protocol §16.6):

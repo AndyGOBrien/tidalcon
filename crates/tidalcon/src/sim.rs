@@ -98,17 +98,28 @@ impl Playback {
 }
 
 struct Shared {
-    config: SimConfig, admit: AtomicBool, fault: Mutex<Option<Fault>>, playback: Mutex<Playback>,
+    config: SimConfig, admit: AtomicBool, reading: AtomicBool, fault: Mutex<Option<Fault>>, playback: Mutex<Playback>,
     received: Mutex<Vec<Value>>, upgrades: AtomicUsize, app_bytes: AtomicUsize, finished: AtomicUsize, closes: AtomicUsize,
     /// Outgoing channel of every upgraded connection; its task writes whatever arrives in order.
     outgoing: Mutex<Vec<Outgoing>>,
 }
-type Outgoing = mpsc::UnboundedSender<Message>;
+type Outgoing = mpsc::UnboundedSender<Out>;
+
+/// What a connection task is told to do.
+#[derive(Clone)]
+enum Out {
+    Send(Message),
+    /// Send a Close frame, then keep the TCP connection open until the sim is dropped.
+    CloseAndHold,
+}
 
 impl Shared {
     /// Queues `messages` on every connection `to` selects; prunes ended connections.
     fn send(&self, to: impl Fn(&Outgoing) -> bool, messages: &[Value]) {
-        self.outgoing.lock().unwrap().retain(|tx| !to(tx) || messages.iter().all(|m| tx.send(Message::text(m.to_string())).is_ok()));
+        self.post(to, &messages.iter().map(|m| Out::Send(Message::text(m.to_string()))).collect::<Vec<_>>());
+    }
+    fn post(&self, to: impl Fn(&Outgoing) -> bool, outs: &[Out]) {
+        self.outgoing.lock().unwrap().retain(|tx| !to(tx) || outs.iter().all(|o| tx.send(o.clone()).is_ok()));
     }
 }
 
@@ -126,7 +137,7 @@ impl SimReceiver {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
         let addr = listener.local_addr().expect("bound address");
         let playback = Mutex::new(Playback::new(&config.snapshot));
-        let shared = Arc::new(Shared { config, admit: AtomicBool::new(true), fault: Mutex::default(), playback, received: Mutex::default(), upgrades: AtomicUsize::new(0), app_bytes: AtomicUsize::new(0),
+        let shared = Arc::new(Shared { config, admit: AtomicBool::new(true), reading: AtomicBool::new(true), fault: Mutex::default(), playback, received: Mutex::default(), upgrades: AtomicUsize::new(0), app_bytes: AtomicUsize::new(0),
             finished: AtomicUsize::new(0), closes: AtomicUsize::new(0), outgoing: Mutex::default() });
         let task = tokio::spawn(serve(listener, TlsAcceptor::from(Arc::new(tls)), shared.clone())).abort_handle();
         SimReceiver { addr, pin, shared, task }
@@ -149,6 +160,12 @@ impl SimReceiver {
     pub fn closes(&self) -> usize { self.shared.closes.load(Ordering::SeqCst) }
     /// Applies `fault` to the next command from any controller, then reverts to the default.
     pub fn fault(&self, fault: Fault) { *self.shared.fault.lock().unwrap() = Some(fault); }
+    /// Stops reading from every controller socket, current and future (after the WebSocket
+    /// upgrade), so their writes back up. Messages to controllers still go out.
+    pub fn stop_reading(&self) { self.shared.reading.store(false, Ordering::SeqCst); }
+    /// Sends a WebSocket Close frame to every connected controller but keeps each TCP connection
+    /// open (the controller's Close reply is still read and counted) until the sim is dropped.
+    pub fn send_close(&self) { self.shared.post(|_| true, &[Out::CloseAndHold]); }
 }
 
 impl Drop for SimReceiver { fn drop(&mut self) { self.task.abort(); } }
@@ -175,11 +192,13 @@ async fn connection(acceptor: TlsAcceptor, tcp: TcpStream, shared: Arc<Shared>) 
 
 async fn handle(acceptor: TlsAcceptor, tcp: TcpStream, shared: &Arc<Shared>) {
     let Ok(tls) = acceptor.accept(tcp).await else { return };
-    let Ok(mut ws) = tokio_tungstenite::accept_async(Counted { inner: tls, shared: shared.clone() }).await else { return };
+    let Ok(mut ws) = tokio_tungstenite::accept_async(Counted { inner: tls, shared: shared.clone(), upgraded: false }).await else { return };
+    ws.get_mut().upgraded = true;
     shared.upgrades.fetch_add(1, Ordering::SeqCst);
     let (me, mut outgoing) = mpsc::unbounded_channel();
     shared.outgoing.lock().unwrap().push(me.clone());
     // tungstenite answers Ping frames with Pong and completes the close handshake itself.
+    let mut hold = false;
     loop {
         tokio::select! {
             msg = ws.next() => match msg {
@@ -190,11 +209,15 @@ async fn handle(acceptor: TlsAcceptor, tcp: TcpStream, shared: &Arc<Shared>) {
                 }
                 Some(Ok(Message::Close(_))) => { shared.closes.fetch_add(1, Ordering::SeqCst); }
                 Some(Ok(_)) => {}
-                Some(Err(_)) | None => return,
+                Some(Err(_)) | None => break,
             },
-            Some(out) = outgoing.recv() => if ws.send(out).await.is_err() { return },
+            Some(out) = outgoing.recv() => match out {
+                Out::Send(message) => if ws.send(message).await.is_err() { break },
+                Out::CloseAndHold => { hold = true; if ws.send(Message::Close(None)).await.is_err() { break } }
+            },
         }
     }
+    if hold { std::future::pending::<()>().await }
 }
 
 /// The receiver's reply to one controller message. `me` is the sender's outgoing channel.
@@ -229,11 +252,11 @@ fn on_message(shared: &Shared, me: &Outgoing, value: &Value) {
         Some(Fault::LateResult(delay)) => {
             all(&state);
             let (me, late) = (me.clone(), Message::text(result(0).to_string()));
-            tokio::spawn(async move { tokio::time::sleep(delay).await; let _ = me.send(late); });
+            tokio::spawn(async move { tokio::time::sleep(delay).await; let _ = me.send(Out::Send(late)); });
         }
         Some(Fault::ResultBeforeState) => { mine(&[result(0)]); all(&state); }
         fault => {
-            if matches!(fault, Some(Fault::MalformedJson)) { let _ = me.send(Message::text("{not json")); }
+            if matches!(fault, Some(Fault::MalformedJson)) { let _ = me.send(Out::Send(Message::text("{not json"))); }
             if matches!(fault, Some(Fault::UnknownCommand)) { mine(&[json!({"command": "notifySomethingNew"})]); }
             all(&state[..at]);
             mine(&[result(0)]);
@@ -242,11 +265,13 @@ fn on_message(shared: &Shared, me: &Outgoing, value: &Value) {
     }
 }
 
-/// Counts decrypted bytes read from the controller.
-struct Counted<S> { inner: S, shared: Arc<Shared> }
+/// Counts decrypted bytes read from the controller; after the upgrade, reads nothing once `stop_reading` was called.
+struct Counted<S> { inner: S, shared: Arc<Shared>, upgraded: bool }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
     fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        // Never woken again: stopped for good.
+        if self.upgraded && !self.shared.reading.load(Ordering::SeqCst) { return Poll::Pending }
         let before = buf.filled().len();
         let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
         self.shared.app_bytes.fetch_add(buf.filled().len() - before, Ordering::SeqCst);

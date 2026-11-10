@@ -25,6 +25,7 @@ pub enum Error {
     #[error("WebSocket connection failed")] WebSocket,
     #[error("receiver did not answer the admission in time")] AdmissionTimeout,
     #[error("the session was ended by the receiver")] SessionEnded,
+    #[error("the receiver reported a session error")] SessionError,
     #[error("the connection is closed")] Closed,
     #[error("invalid argument")] InvalidArgument,
 }

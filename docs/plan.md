@@ -158,6 +158,7 @@ pub enum Error {
     #[error("WebSocket connection failed")] WebSocket,
     #[error("receiver did not answer the admission in time")] AdmissionTimeout,
     #[error("the session was ended by the receiver")] SessionEnded,
+    #[error("the receiver reported a session error")] SessionError,   // notifySessionError during admission; no code or payload
     #[error("the connection is closed")] Closed,
     #[error("invalid argument")] InvalidArgument,
 }
@@ -244,22 +245,38 @@ impl Session {
     pub fn joined(&self) -> bool;
     pub fn session_id(&self) -> &str;
     pub fn state(&self) -> tokio::sync::watch::Receiver<State>;
-    pub async fn detach(self);     // sends a Close frame, waits up to 3 s for the task; state becomes Closed(Detached)
+    pub async fn detach(self);     // sends a Close frame, waits up to 3 s for the task, then aborts it; state is Closed(..) on return
 }
 // sim additions
 impl SimReceiver {
     pub fn broadcast(&self, message: serde_json::Value);   // send to every connected controller
     pub fn answer_admission(&self, answer: bool);          // false: stay silent on startSession
     pub fn closes(&self) -> usize;                         // Close frames received from controllers
+    pub fn stop_reading(&self);                            // stop reading every controller socket (after the upgrade), for good
+    pub fn send_close(&self);                              // Close frame to every controller; TCP stays open until the sim drops
 }
 ```
 
 One spawned task owns the socket: `select!` over incoming frames, an mpsc of outgoing
 requests, and the ping timer. Incoming text → `protocol::parse` → `state::apply` →
 `watch::Sender::send_modify`/`send_if_modified`. `user_id` must be non-empty ASCII
-digits, else `Error::InvalidArgument` before any connection. `attach` returns once
-`notifySessionStarted` arrives (snapshot keeps arriving into the watch); no answer in
-`admission_timeout` → close, `Error::AdmissionTimeout`. `Session` has a hand-written
+digits, and every `Options` duration nonzero with `Instant::now().checked_add(d)` defined,
+else `Error::InvalidArgument` before any connection. `attach` returns once
+`notifySessionStarted` arrives (snapshot keeps arriving into the watch). One admission
+deadline (`admission_timeout`) is set before the `startSession` write and covers the write
+and the wait; it is checked explicitly before each frame is processed, so ready frames
+cannot carry admission past it. Expiry → `Error::AdmissionTimeout` (after a bounded close,
+or dropping the socket if the write itself did not finish). During admission
+`notifySessionError` → bounded close, `Error::SessionError`; a peer Close frame →
+`Error::Closed` at once (its reply flushed, bounded), even if TCP stays open. After
+admission `notifySessionError` changes nothing (§10.7).
+
+Every socket write in the session task is bounded (a command's by its deadline, a ping's by
+`ping_timeout`); one that does not finish closes as `Closed(Transport)`. A peer Close frame →
+`Closed(Transport)` with tungstenite's queued reply flushed (bounded by 3 s). A drop guard
+owned by the task publishes the terminal `Closed(..)` state and settles pending commands on
+every exit path, including `detach`'s abort (`Closed(Detached)`); the watch sender lives
+exactly as long as the task. `Session` has a hand-written
 `Debug` that prints only `joined`. The sim answers `startSession` with
 `notifySessionStarted` then the configured snapshot in order, and re-sends the
 snapshot to existing connections when another controller joins (§16.5).
@@ -273,7 +290,15 @@ watch; admission silence → `AdmissionTimeout` (options 200 ms); invalid user i
 (`""`, `"12a"`) → `InvalidArgument` and `sim.upgrades() == 0`; wrong pin →
 `PinMismatch` and `sim.received()` is empty; `detach` → `sim.closes() == 1` and the
 received log contains no `endSession`; two sessions on one sim both see a broadcast;
-`format!("{session:?}")` contains neither user id nor session id.
+`format!("{session:?}")` contains neither user id nor session id. Review fixes: with a
+jammed socket (`stop_reading` plus a 1 µs ping interval), dropping the `Session`, `detach`,
+and a cancelled `detach` each end with `Closed(_)` and the task gone within a bound; a
+`startSession` larger than the socket buffers → `AdmissionTimeout`; zero and `Duration::MAX`
+for each `Options` field → `InvalidArgument` with nothing connected; `notifySessionError`
+during admission → `SessionError` (not followed by a successful attach), after admission a
+no-op; frames that arrive while the runtime is blocked past the deadline → `AdmissionTimeout`;
+Close frame during admission → `Closed` promptly; after admission → `Closed(Transport)` and
+`sim.closes() == 1`.
 
 ### Task 6: commands and outcomes
 

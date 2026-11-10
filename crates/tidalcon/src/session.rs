@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_tungstenite::tungstenite::{Bytes, Message};
 
-/// Bound on the close handshake, in `detach` and when the session task closes the socket.
+/// Bound on the close handshake, on `detach`, and on each write that has no deadline of its own.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone)]
@@ -28,6 +28,14 @@ impl Default for Options {
     fn default() -> Options {
         let s = Duration::from_secs;
         Options { admission_timeout: s(15), command_timeout: s(15), ping_interval: s(5), ping_timeout: s(15) }
+    }
+}
+
+impl Options {
+    /// Every duration nonzero and usable as an offset from now.
+    fn valid(&self) -> bool {
+        let now = Instant::now();
+        [self.admission_timeout, self.command_timeout, self.ping_interval, self.ping_timeout].into_iter().all(|d| !d.is_zero() && now.checked_add(d).is_some())
     }
 }
 
@@ -92,25 +100,24 @@ impl Session {
     pub async fn attach(addr: SocketAddr, pin: Pin, user_id: &str) -> Result<Session, Error> { Session::attach_with(addr, pin, user_id, Options::default()).await }
 
     /// Connects with the pin, sends `startSession` and returns once `notifySessionStarted`
-    /// arrives; the snapshot keeps arriving into the watch. `user_id` must be ASCII digits.
+    /// arrives; the snapshot keeps arriving into the watch. `user_id` must be ASCII digits and
+    /// every `options` duration nonzero and representable, else `InvalidArgument` before connecting.
+    /// One `admission_timeout` deadline covers the `startSession` write and the wait (§14.2).
     pub async fn attach_with(addr: SocketAddr, pin: Pin, user_id: &str, options: Options) -> Result<Session, Error> {
-        if user_id.is_empty() || !user_id.bytes().all(|b| b.is_ascii_digit()) { return Err(Error::InvalidArgument); }
+        if user_id.is_empty() || !user_id.bytes().all(|b| b.is_ascii_digit()) || !options.valid() { return Err(Error::InvalidArgument); }
         let mut ws = transport::connect(addr, pin).await?;
-        let start = Command::StartSession { user_id: user_id.into() }.to_json();
-        ws.send(Message::text(start)).await.map_err(|_| Error::WebSocket)?;
-        let mut state = State::new();
         let deadline = Instant::now() + options.admission_timeout;
-        let (joined, session_id) = loop {
-            match timeout_at(deadline, ws.next()).await {
-                Err(_) => { let _ = timeout(CLOSE_TIMEOUT, ws.close(None)).await; return Err(Error::AdmissionTimeout) }
-                Ok(Some(Ok(Message::Text(text)))) => match parse(&text) {
-                    Incoming::SessionStarted { joined, session_id } => break (joined, session_id),
-                    Incoming::SessionEnded => return Err(Error::SessionEnded),
-                    msg => { apply(&mut state, &msg); }
-                },
-                Ok(Some(Ok(_))) => {}
-                Ok(_) => return Err(Error::Closed),
-            }
+        let start = Message::text(Command::StartSession { user_id: user_id.into() }.to_json());
+        match timeout_at(deadline, ws.send(start)).await {
+            // A write that cannot finish leaves no room for a Close frame: the socket is dropped.
+            Err(_) => return Err(Error::AdmissionTimeout),
+            Ok(Err(_)) => return Err(Error::WebSocket),
+            Ok(Ok(())) => {}
+        }
+        let (joined, session_id, state) = match timeout_at(deadline, admission(&mut ws, deadline)).await.unwrap_or(Err(Error::AdmissionTimeout)) {
+            Ok(admitted) => admitted,
+            // Also flushes the reply to a peer's Close frame.
+            Err(e) => { let _ = timeout(CLOSE_TIMEOUT, ws.close(None)).await; return Err(e) }
         };
         let (tx, rx) = watch::channel(state);
         let (requests, inbox) = mpsc::channel(16);
@@ -152,58 +159,108 @@ impl Session {
         outcome.await.map_err(|_| Error::Closed)
     }
 
-    /// Sends a Close frame (never `endSession`) and waits up to 3 s for the session task.
-    /// The state becomes `Closed(Detached)` unless it was already closed.
+    /// Sends a Close frame (never `endSession`) and waits up to 3 s for the session task, then
+    /// aborts it. The state is `Closed(..)` when this returns: `Detached` unless it was already closed.
     pub async fn detach(mut self) {
-        let _ = self.requests.send(Request::Detach).await;
-        if timeout(CLOSE_TIMEOUT, &mut self.task).await.is_err() { self.task.abort(); }
+        let detach = async { let _ = self.requests.send(Request::Detach).await; let _ = (&mut self.task).await; };
+        if timeout(CLOSE_TIMEOUT, detach).await.is_err() { self.task.abort(); let _ = (&mut self.task).await; }
     }
 }
 
+/// Reads until `notifySessionStarted`, applying the snapshot that precedes it. Frames read at or
+/// after `deadline` are not processed (a stream of ready frames must not outrun the deadline).
+async fn admission(ws: &mut Ws, deadline: Instant) -> Result<(bool, String, State), Error> {
+    let mut state = State::new();
+    loop {
+        let frame = ws.next().await;
+        if Instant::now() >= deadline { return Err(Error::AdmissionTimeout) }
+        match frame {
+            Some(Ok(Message::Text(text))) => match parse(&text) {
+                Incoming::SessionStarted { joined, session_id } => return Ok((joined, session_id, state)),
+                Incoming::SessionEnded => return Err(Error::SessionEnded),
+                // An explicit refusal (§10.7); its code and payload are not kept.
+                Incoming::SessionError { .. } => return Err(Error::SessionError),
+                msg => { apply(&mut state, &msg); }
+            },
+            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Err(Error::Closed),
+            Some(Ok(_)) => {}
+        }
+    }
+}
+
+/// One write, bounded by `deadline`; false if it failed or did not finish in time.
+async fn write(ws: &mut Ws, message: Message, deadline: Instant) -> bool { matches!(timeout_at(deadline, ws.send(message)).await, Ok(Ok(()))) }
+
+/// The task's terminal duties, run exactly once: from `end` on a normal exit, or from `Drop` when the
+/// task is aborted (by `detach`) or otherwise dropped. Lives as long as the task, so the watch sender
+/// drops when the task ends.
+struct Ending { state: watch::Sender<State>, pending: HashMap<u64, Pending> }
+
+impl Ending {
+    /// Publishes `Closed(reason)` unless already closed, and settles every pending command
+    /// `Unconfirmed` (it may have reached the receiver).
+    fn end(&mut self, reason: CloseReason) {
+        self.state.send_if_modified(|s| !matches!(s.connection, Connection::Closed(_)) && { s.connection = Connection::Closed(reason); true });
+        for (_, p) in self.pending.drain() { let _ = p.reply.send(Outcome::Unconfirmed); }
+    }
+}
+
+/// Only an abort by `detach` (or a runtime shutdown) drops the task before `end`.
+impl Drop for Ending { fn drop(&mut self) { self.end(CloseReason::Detached); } }
+
+/// What the task does with the socket once it has a close reason.
+enum Finish { Handshake, FlushReply, Drop }
+
 /// The session task: the only owner of the socket. Ends at the first close reason.
 /// Notifications processed after a command's entry was inserted count as fresh for it.
+/// Every write is bounded: a command's by its deadline, a ping's by `ping_timeout`; one that does
+/// not finish closes the connection as `Transport`.
 async fn run(mut ws: Ws, state: watch::Sender<State>, mut requests: mpsc::Receiver<Request>, options: Options) {
     let mut ping = tokio::time::interval_at(Instant::now() + options.ping_interval, options.ping_interval);
-    let mut pending: HashMap<u64, Pending> = HashMap::new();
-    let reason = loop {
+    let mut end = Ending { state, pending: HashMap::new() };
+    let pending = &mut end.pending;
+    let (reason, finish) = loop {
         let deadline = pending.values().map(|p| p.deadline).min();
         tokio::select! {
             frame = ws.next() => match frame {
                 Some(Ok(Message::Text(text))) => {
                     let msg = parse(&text);
-                    state.send_if_modified(|s| apply(s, &msg));
+                    end.state.send_if_modified(|s| apply(s, &msg));
                     // A result for an unknown (settled or foreign) id is ignored.
                     if let Incoming::RequestResult { request_id, result_code } = msg && let Some(p) = pending.get_mut(&request_id) { p.result = Some(result_code); }
                     for p in pending.values_mut() { if p.target.is_some_and(|t| t.met(&msg)) { p.seen = true; } }
-                    settle(&mut pending, Instant::now());
-                    if matches!(msg, Incoming::SessionEnded) { break CloseReason::SessionEnded }
+                    settle(pending, Instant::now());
+                    if matches!(msg, Incoming::SessionEnded) { break (CloseReason::SessionEnded, Finish::Handshake) }
                 }
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break CloseReason::Transport,
+                // tungstenite queued the Close reply; it still has to be flushed.
+                Some(Ok(Message::Close(_))) => break (CloseReason::Transport, Finish::FlushReply),
+                Some(Err(_)) | None => break (CloseReason::Transport, Finish::Drop),
                 Some(Ok(_)) => {} // Task 7: a Pong here records the time of the last pong.
             },
             // A dropped `Session` detaches too.
             request = requests.recv() => match request {
                 Some(Request::Command { id, command, target, reply }) => {
                     // Registered before the write; a failed write leaves it to settle Unconfirmed below.
-                    pending.insert(id, Pending { target, seen: false, result: None, deadline: Instant::now() + options.command_timeout, reply });
-                    if ws.send(Message::text(command.to_json())).await.is_err() { break CloseReason::Transport }
+                    let deadline = Instant::now() + options.command_timeout;
+                    pending.insert(id, Pending { target, seen: false, result: None, deadline, reply });
+                    if !write(&mut ws, Message::text(command.to_json()), deadline).await { break (CloseReason::Transport, Finish::Drop) }
                 }
-                Some(Request::Detach) | None => break CloseReason::Detached,
+                Some(Request::Detach) | None => break (CloseReason::Detached, Finish::Handshake),
             },
-            _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => settle(&mut pending, Instant::now()),
+            _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => settle(pending, Instant::now()),
             _ = ping.tick() => {
                 // Task 7: the ping timeout check (no pong for `ping_timeout` → PingTimeout) goes here.
-                if ws.send(Message::Ping(Bytes::from_static(&[0; 4]))).await.is_err() { break CloseReason::Transport }
+                if !write(&mut ws, Message::Ping(Bytes::from_static(&[0; 4])), Instant::now() + options.ping_timeout).await { break (CloseReason::Transport, Finish::Drop) }
             }
         }
     };
-    state.send_if_modified(|s| !matches!(s.connection, Connection::Closed(_)) && { s.connection = Connection::Closed(reason.clone()); true });
-    // Pending commands may have reached the receiver: Unconfirmed. Queued ones were never sent:
-    // dropping their reply makes the caller return `Err(Closed)`.
-    for (_, p) in pending.drain() { let _ = p.reply.send(Outcome::Unconfirmed); }
+    end.end(reason);
+    // Queued commands were never sent: dropping their reply makes the caller return `Err(Closed)`.
     requests.close();
     while requests.try_recv().is_ok() {}
-    if reason != CloseReason::Transport {
-        let _ = timeout(CLOSE_TIMEOUT, async { if ws.close(None).await.is_ok() { while let Some(Ok(_)) = ws.next().await {} } }).await;
+    match finish {
+        Finish::Handshake => { let _ = timeout(CLOSE_TIMEOUT, async { if ws.close(None).await.is_ok() { while let Some(Ok(_)) = ws.next().await {} } }).await; }
+        Finish::FlushReply => { let _ = timeout(CLOSE_TIMEOUT, ws.flush()).await; }
+        Finish::Drop => {}
     }
 }
