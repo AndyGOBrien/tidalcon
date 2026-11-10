@@ -278,8 +278,10 @@ owned by the task publishes the terminal `Closed(..)` state and settles pending 
 every exit path, including `detach`'s abort (`Closed(Detached)`); the watch sender lives
 exactly as long as the task. `Session` has a hand-written
 `Debug` that prints only `joined`. The sim answers `startSession` with
-`notifySessionStarted` then the configured snapshot in order, and re-sends the
-snapshot to existing connections when another controller joins (§16.5).
+`notifySessionStarted` then its current snapshot (at first the configured one, in order;
+every state notification sent to all controllers, by a command or `broadcast`, replaces
+the earlier ones of its kind), and re-sends that snapshot to existing connections when
+another controller joins (§16.5).
 
 **Tests (`tests/attach.rs`):** attach to default sim: `joined()`, `session_id()`, and the
 watch reaches a state with all four parts set; the sim received exactly one message

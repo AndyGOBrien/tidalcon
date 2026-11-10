@@ -7,7 +7,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use std::{fmt, io};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -61,44 +61,52 @@ pub enum Fault {
     UnknownCommand,
 }
 
-/// What the receiver currently reports: the last player, device and media notifications.
+/// The notification kinds a snapshot is made of.
+const STATE_KINDS: [&str; 4] = ["notifyQueueChanged", "notifyDeviceStatusChanged", "notifyMediaChanged", "notifyPlayerStatusChanged"];
+
+/// What the receiver currently reports: its snapshot, at first the configured one. Each state
+/// notification sent to every controller replaces the earlier ones of its kind (and goes last).
 #[derive(Clone)]
-struct Playback { player: Value, device: Value, media: Value, items: u64 }
+struct Playback { snapshot: Vec<Value>, items: u64 }
 
 impl Playback {
-    /// From the configured snapshot; parts it lacks start IDLE, 0.14 unmuted, item `sim-item-1`.
-    fn new(snapshot: &[Value]) -> Playback {
-        let last = |command: &str, default: Value| snapshot.iter().rev().find(|m| m["command"] == command).cloned().unwrap_or(default);
-        Playback {
-            player: last("notifyPlayerStatusChanged", json!({"command": "notifyPlayerStatusChanged", "duration": 0, "playerState": "IDLE", "progress": 0})),
-            device: last("notifyDeviceStatusChanged", json!({"command": "notifyDeviceStatusChanged", "volume": {"level": 0.14, "mute": false}})),
-            media: last("notifyMediaChanged", json!({"command": "notifyMediaChanged", "mediaInfo": {"itemId": "sim-item-1", "mediaId": "1"}})),
-            items: 1,
-        }
+    fn record(&mut self, message: &Value) {
+        if !STATE_KINDS.iter().any(|kind| message["command"] == *kind) { return }
+        self.snapshot.retain(|m| m["command"] != message["command"]);
+        self.snapshot.push(message.clone());
     }
+
+    /// The latest notification of `kind`, else `default`.
+    fn last(&self, kind: &str, default: Value) -> Value { self.snapshot.iter().rev().find(|m| m["command"] == kind).cloned().unwrap_or(default) }
 
     /// Applies one command (§9.1–9.3 orderings): the notifications to broadcast and the index
     /// among them where the result goes. `None` for anything that is not a known command.
+    /// Parts the snapshot lacks start IDLE, 0.14 unmuted, item `sim-item-1`.
     fn command(&mut self, command: &Value) -> Option<(Vec<Value>, usize)> {
-        Some(match command["command"].as_str()? {
-            "pause" => { self.player["playerState"] = "PAUSED".into(); (vec![self.player.clone(), self.player.clone()], 2) }
-            "play" => { self.player["playerState"] = "PLAYING".into(); (vec![self.player.clone(), self.device.clone(), self.player.clone()], 1) }
-            "setVolume" => { self.device["volume"]["level"] = command.get("level")?.clone(); (vec![self.device.clone()], 1) }
-            "setMute" => { self.device["volume"]["mute"] = command.get("mute")?.clone(); (vec![self.device.clone()], 1) }
-            "seek" => { self.player["progress"] = command.get("position")?.clone(); (vec![self.player.clone()], 1) }
+        let mut player = self.last("notifyPlayerStatusChanged", json!({"command": "notifyPlayerStatusChanged", "duration": 0, "playerState": "IDLE", "progress": 0}));
+        let mut device = self.last("notifyDeviceStatusChanged", json!({"command": "notifyDeviceStatusChanged", "volume": {"level": 0.14, "mute": false}}));
+        let mut media = self.last("notifyMediaChanged", json!({"command": "notifyMediaChanged", "mediaInfo": {"itemId": "sim-item-1", "mediaId": "1"}}));
+        let (state, at) = match command["command"].as_str()? {
+            "pause" => { player["playerState"] = "PAUSED".into(); (vec![player.clone(), player], 2) }
+            "play" => { player["playerState"] = "PLAYING".into(); (vec![player.clone(), device, player], 1) }
+            "setVolume" => { device["volume"]["level"] = command.get("level")?.clone(); (vec![device], 1) }
+            "setMute" => { device["volume"]["mute"] = command.get("mute")?.clone(); (vec![device], 1) }
+            "seek" => { player["progress"] = command.get("position")?.clone(); (vec![player], 1) }
             "next" | "previous" => {
                 self.items += 1;
-                self.media["mediaInfo"]["itemId"] = format!("sim-item-{}", self.items).into();
-                self.player["progress"] = 0.into();
-                (vec![self.media.clone(), self.player.clone()], 2)
+                media["mediaInfo"]["itemId"] = format!("sim-item-{}", self.items).into();
+                player["progress"] = 0.into();
+                (vec![media, player], 2)
             }
             _ => return None,
-        })
+        };
+        for m in &state { self.record(m); }
+        Some((state, at))
     }
 }
 
 struct Shared {
-    config: SimConfig, admit: AtomicBool, reading: AtomicBool, fault: Mutex<Option<Fault>>, playback: Mutex<Playback>,
+    config: SimConfig, admit: AtomicBool, reading: AtomicBool, ignore_pings: AtomicBool, fault: Mutex<Option<Fault>>, playback: Mutex<Playback>,
     received: Mutex<Vec<Value>>, upgrades: AtomicUsize, app_bytes: AtomicUsize, finished: AtomicUsize, closes: AtomicUsize,
     /// Outgoing channel of every upgraded connection; its task writes whatever arrives in order.
     outgoing: Mutex<Vec<Outgoing>>,
@@ -111,6 +119,8 @@ enum Out {
     Send(Message),
     /// Send a Close frame, then keep the TCP connection open until the sim is dropped.
     CloseAndHold,
+    /// Drop the connection without a Close frame.
+    Drop,
 }
 
 impl Shared {
@@ -136,8 +146,8 @@ impl SimReceiver {
             .with_no_client_auth().with_single_cert(vec![cert], key).expect("rcgen key matches its certificate");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
         let addr = listener.local_addr().expect("bound address");
-        let playback = Mutex::new(Playback::new(&config.snapshot));
-        let shared = Arc::new(Shared { config, admit: AtomicBool::new(true), reading: AtomicBool::new(true), fault: Mutex::default(), playback, received: Mutex::default(), upgrades: AtomicUsize::new(0), app_bytes: AtomicUsize::new(0),
+        let playback = Mutex::new(Playback { snapshot: config.snapshot.clone(), items: 1 });
+        let shared = Arc::new(Shared { config, admit: AtomicBool::new(true), reading: AtomicBool::new(true), ignore_pings: AtomicBool::new(false), fault: Mutex::default(), playback, received: Mutex::default(), upgrades: AtomicUsize::new(0), app_bytes: AtomicUsize::new(0),
             finished: AtomicUsize::new(0), closes: AtomicUsize::new(0), outgoing: Mutex::default() });
         let task = tokio::spawn(serve(listener, TlsAcceptor::from(Arc::new(tls)), shared.clone())).abort_handle();
         SimReceiver { addr, pin, shared, task }
@@ -152,8 +162,13 @@ impl SimReceiver {
     pub fn app_bytes(&self) -> usize { self.shared.app_bytes.load(Ordering::SeqCst) }
     /// Connections whose server-side handling has fully ended, failed TLS handshakes included.
     pub fn finished(&self) -> usize { self.shared.finished.load(Ordering::SeqCst) }
-    /// Sends `message` to every connected controller.
-    pub fn broadcast(&self, message: Value) { self.shared.send(|_| true, &[message]); }
+    /// Sends `message` to every connected controller; a state notification also becomes part of
+    /// the snapshot later admissions get.
+    pub fn broadcast(&self, message: Value) {
+        let mut playback = self.shared.playback.lock().unwrap();
+        playback.record(&message);
+        self.shared.send(|_| true, &[message]);
+    }
     /// `false`: stay silent on `startSession` (no `notifySessionStarted`, no snapshot).
     pub fn answer_admission(&self, answer: bool) { self.shared.admit.store(answer, Ordering::SeqCst); }
     /// Close frames received from controllers.
@@ -166,6 +181,12 @@ impl SimReceiver {
     /// Sends a WebSocket Close frame to every connected controller but keeps each TCP connection
     /// open (the controller's Close reply is still read and counted) until the sim is dropped.
     pub fn send_close(&self) { self.shared.post(|_| true, &[Out::CloseAndHold]); }
+    /// While set, Ping frames from controllers are discarded unread, so none is answered.
+    pub fn ignore_pings(&self, ignore: bool) { self.shared.ignore_pings.store(ignore, Ordering::SeqCst); }
+    /// Drops every controller connection without a Close frame.
+    pub fn drop_connections(&self) { self.shared.post(|_| true, &[Out::Drop]); }
+    /// Broadcasts `notifySessionEnded`.
+    pub fn end_session(&self) { self.broadcast(json!({"command": "notifySessionEnded"})); }
 }
 
 impl Drop for SimReceiver { fn drop(&mut self) { self.task.abort(); } }
@@ -192,7 +213,7 @@ async fn connection(acceptor: TlsAcceptor, tcp: TcpStream, shared: Arc<Shared>) 
 
 async fn handle(acceptor: TlsAcceptor, tcp: TcpStream, shared: &Arc<Shared>) {
     let Ok(tls) = acceptor.accept(tcp).await else { return };
-    let Ok(mut ws) = tokio_tungstenite::accept_async(Counted { inner: tls, shared: shared.clone(), upgraded: false }).await else { return };
+    let Ok(mut ws) = tokio_tungstenite::accept_async(Counted { inner: tls, shared: shared.clone(), upgraded: false, raw: Vec::new(), ready: Vec::new() }).await else { return };
     ws.get_mut().upgraded = true;
     shared.upgrades.fetch_add(1, Ordering::SeqCst);
     let (me, mut outgoing) = mpsc::unbounded_channel();
@@ -214,6 +235,7 @@ async fn handle(acceptor: TlsAcceptor, tcp: TcpStream, shared: &Arc<Shared>) {
             Some(out) = outgoing.recv() => match out {
                 Out::Send(message) => if ws.send(message).await.is_err() { break },
                 Out::CloseAndHold => { hold = true; if ws.send(Message::Close(None)).await.is_err() { break } }
+                Out::Drop => return,
             },
         }
     }
@@ -226,11 +248,12 @@ fn on_message(shared: &Shared, me: &Outgoing, value: &Value) {
     if value["command"] == "startSession" {
         if !shared.admit.load(Ordering::SeqCst) { return; }
         let config = &shared.config;
+        let snapshot = &shared.playback.lock().unwrap().snapshot;
         let mut admitted = vec![json!({"command": "notifySessionStarted", "joined": config.joined, "sessionId": config.session_id})];
-        admitted.extend(config.snapshot.iter().cloned());
+        admitted.extend(snapshot.iter().cloned());
         shared.send(|tx| tx.same_channel(me), &admitted);
         // §16.5: the snapshot is re-sent to the controllers already connected.
-        shared.send(|tx| !tx.same_channel(me), &config.snapshot);
+        shared.send(|tx| !tx.same_channel(me), snapshot);
         return;
     }
     let Some(id) = value["requestId"].as_u64() else { return };
@@ -265,19 +288,55 @@ fn on_message(shared: &Shared, me: &Outgoing, value: &Value) {
     }
 }
 
-/// Counts decrypted bytes read from the controller; after the upgrade, reads nothing once `stop_reading` was called.
-struct Counted<S> { inner: S, shared: Arc<Shared>, upgraded: bool }
+/// Counts decrypted bytes read from the controller. After the upgrade it hands on whole frames,
+/// discarding Ping frames while `ignore_pings` is set, and reads nothing once `stop_reading` was called.
+struct Counted<S> { inner: S, shared: Arc<Shared>, upgraded: bool, raw: Vec<u8>, ready: Vec<u8> }
 
-impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
-    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        // Never woken again: stopped for good.
-        if self.upgraded && !self.shared.reading.load(Ordering::SeqCst) { return Poll::Pending }
+impl<S: AsyncRead + Unpin> Counted<S> {
+    fn read_counted(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
         self.shared.app_bytes.fetch_add(buf.filled().len() - before, Ordering::SeqCst);
         poll
     }
 }
+
+impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        if !this.upgraded { return this.read_counted(cx, buf) }
+        // Never woken again: stopped for good.
+        if !this.shared.reading.load(Ordering::SeqCst) { return Poll::Pending }
+        while this.ready.is_empty() {
+            let mut chunk = [0; 8192];
+            let mut raw = ReadBuf::new(&mut chunk);
+            ready!(this.read_counted(cx, &mut raw))?;
+            if raw.filled().is_empty() { break } // EOF; a partial frame is dropped
+            this.raw.extend_from_slice(raw.filled());
+            while let Some(len) = frame_len(&this.raw) {
+                let frame: Vec<u8> = this.raw.drain(..len).collect();
+                if !(frame[0] & 0x0f == 0x9 && this.shared.ignore_pings.load(Ordering::SeqCst)) { this.ready.extend(frame); }
+            }
+        }
+        let n = this.ready.len().min(buf.remaining());
+        buf.put_slice(&this.ready[..n]);
+        this.ready.drain(..n);
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// The length of the first WebSocket frame in `b`, once all of it has arrived (RFC 6455 §5.2).
+fn frame_len(b: &[u8]) -> Option<usize> {
+    let (head, len) = match *b.get(1)? & 0x7f {
+        126 => (4, u64::from(u16::from_be_bytes(b.get(2..4)?.try_into().ok()?))),
+        127 => (10, u64::from_be_bytes(b.get(2..10)?.try_into().ok()?)),
+        n => (2, u64::from(n)),
+    };
+    let mask = if b[1] & 0x80 != 0 { 4 } else { 0 };
+    let total = usize::try_from(len).ok()?.checked_add(head + mask)?;
+    (b.len() >= total).then_some(total)
+}
+
 impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
     fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> { std::pin::Pin::new(&mut self.inner).poll_write(cx, buf) }
     fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { std::pin::Pin::new(&mut self.inner).poll_flush(cx) }
@@ -295,6 +354,22 @@ mod tests {
         assert!(!cert.windows(5).any(|w| w == SAN_OID));
         let with_san = rcgen::CertificateParams::new(vec!["sim.local".to_owned()]).unwrap().self_signed(&rcgen::KeyPair::generate().unwrap()).unwrap();
         assert!(with_san.der().windows(5).any(|w| w == SAN_OID));
+    }
+
+    #[test]
+    fn frame_len_waits_for_the_whole_frame() {
+        assert_eq!(frame_len(&[0x89, 0x84, 1, 2, 3, 4, 0, 0, 0, 0]), Some(10));
+        assert_eq!(frame_len(&[0x89, 0x84, 1, 2, 3, 4, 0, 0, 0]), None);
+        assert_eq!(frame_len(&[0x8a, 0x00]), Some(2));
+        assert_eq!(frame_len(&[0x81]), None);
+        let mut f = vec![0x81, 0xfe, 0x01, 0x00, 0, 0, 0, 0];
+        f.extend([0; 256]);
+        assert_eq!((frame_len(&f), frame_len(&f[..263])), (Some(264), None));
+        let mut f = vec![0x81, 0xff];
+        f.extend(70000u64.to_be_bytes());
+        f.extend(vec![0; 4 + 70000]);
+        assert_eq!((frame_len(&f), frame_len(&f[..70013])), (Some(70014), None));
+        assert_eq!(frame_len(&[0x81, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]), None, "no overflow");
     }
 
     #[test]

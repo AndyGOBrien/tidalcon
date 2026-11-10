@@ -38,3 +38,8 @@ required-features = ["sim"]
 name = "commands"
 path = "tests/commands.rs"
 required-features = ["sim"]
+
+[[test]]
+name = "closure"
+path = "tests/closure.rs"
+required-features = ["sim"]

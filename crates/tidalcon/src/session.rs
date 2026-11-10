@@ -214,9 +214,12 @@ enum Finish { Handshake, FlushReply, Drop }
 /// The session task: the only owner of the socket. Ends at the first close reason.
 /// Notifications processed after a command's entry was inserted count as fresh for it.
 /// Every write is bounded: a command's by its deadline, a ping's by `ping_timeout`; one that does
-/// not finish closes the connection as `Transport`.
+/// not finish closes the connection as `Transport`. A ping left without a pong for `ping_timeout`
+/// closes it as `PingTimeout` (§6.3, §14.2); any pong answers every ping sent before it.
 async fn run(mut ws: Ws, state: watch::Sender<State>, mut requests: mpsc::Receiver<Request>, options: Options) {
     let mut ping = tokio::time::interval_at(Instant::now() + options.ping_interval, options.ping_interval);
+    // When the oldest ping still waiting for a pong was sent.
+    let mut unanswered: Option<Instant> = None;
     let mut end = Ending { state, pending: HashMap::new() };
     let pending = &mut end.pending;
     let (reason, finish) = loop {
@@ -235,7 +238,8 @@ async fn run(mut ws: Ws, state: watch::Sender<State>, mut requests: mpsc::Receiv
                 // tungstenite queued the Close reply; it still has to be flushed.
                 Some(Ok(Message::Close(_))) => break (CloseReason::Transport, Finish::FlushReply),
                 Some(Err(_)) | None => break (CloseReason::Transport, Finish::Drop),
-                Some(Ok(_)) => {} // Task 7: a Pong here records the time of the last pong.
+                Some(Ok(Message::Pong(_))) => unanswered = None,
+                Some(Ok(_)) => {}
             },
             // A dropped `Session` detaches too.
             request = requests.recv() => match request {
@@ -248,8 +252,9 @@ async fn run(mut ws: Ws, state: watch::Sender<State>, mut requests: mpsc::Receiv
                 Some(Request::Detach) | None => break (CloseReason::Detached, Finish::Handshake),
             },
             _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => settle(pending, Instant::now()),
+            _ = tokio::time::sleep_until(unanswered.unwrap_or_else(Instant::now) + options.ping_timeout), if unanswered.is_some() => break (CloseReason::PingTimeout, Finish::Drop),
             _ = ping.tick() => {
-                // Task 7: the ping timeout check (no pong for `ping_timeout` → PingTimeout) goes here.
+                unanswered.get_or_insert_with(Instant::now);
                 if !write(&mut ws, Message::Ping(Bytes::from_static(&[0; 4])), Instant::now() + options.ping_timeout).await { break (CloseReason::Transport, Finish::Drop) }
             }
         }

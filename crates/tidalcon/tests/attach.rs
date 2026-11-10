@@ -133,12 +133,14 @@ async fn two_sessions_see_broadcasts_and_the_resent_snapshot() {
     let sim = SimReceiver::start(SimConfig::default()).await;
     let a = Session::attach(sim.addr(), sim.pin(), USER).await.unwrap();
     wait_for(&a, |s| parts(s) == [true; 4]).await;
-    sim.broadcast(player("PLAYING", 7000, 200000));
-    wait_for(&a, |s| s.player.as_ref().is_some_and(|p| p.state == PlayerState::Playing)).await;
-    // B's admission makes the sim re-send its snapshot (player PAUSED) to A
+    // a new queue id clears A's media until the next media message (§11.2) ...
+    sim.broadcast(queue());
+    wait_for(&a, |s| s.media.is_none() && s.queue.as_ref().is_some_and(|q| q.queue_id == "q-1")).await;
+    // ... and B's admission makes the sim re-send its current snapshot, media included, to A
     let b = Session::attach(sim.addr(), sim.pin(), USER).await.unwrap();
-    wait_for(&a, |s| s.player.as_ref().is_some_and(|p| p.state == PlayerState::Paused)).await;
-    wait_for(&b, |s| parts(s) == [true; 4]).await;
+    wait_for(&a, |s| s.media.is_some()).await;
+    // the current snapshot carries the broadcast queue, not the configured one
+    assert_eq!(wait_for(&b, |s| parts(s) == [true; 4]).await.queue.unwrap().queue_id, "q-1");
     sim.broadcast(device(0.5));
     for session in [&a, &b] { wait_for(session, |s| s.device.as_ref().is_some_and(|d| d.level == 0.5)).await; }
 }
@@ -337,4 +339,18 @@ async fn close_frame_after_admission_is_answered() {
     sim.send_close();
     wait_for(&session, |s| s.connection == Connection::Closed(CloseReason::Transport)).await;
     until(|| sim.closes() == 1).await; // the Close reply reached the sim, which keeps TCP open
+}
+
+#[tokio::test]
+async fn admission_snapshot_is_the_current_state() {
+    let mut config = SimConfig::default();
+    config.snapshot[3] = player("PLAYING", 1000, 200000);
+    let sim = SimReceiver::start(config).await;
+    let a = Session::attach(sim.addr(), sim.pin(), USER).await.unwrap();
+    wait_for(&a, |s| parts(s) == [true; 4]).await;
+    assert_eq!(tokio::time::timeout(WAIT, a.pause()).await.unwrap().unwrap(), tidalcon::Outcome::Confirmed);
+    tokio::time::timeout(WAIT, a.detach()).await.unwrap();
+    let b = Session::attach(sim.addr(), sim.pin(), USER).await.unwrap();
+    let state = wait_for(&b, |s| parts(s) == [true; 4]).await; // the player status comes last
+    assert_eq!(state.player.unwrap().state, PlayerState::Paused);
 }
