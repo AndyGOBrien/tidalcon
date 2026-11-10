@@ -2,9 +2,15 @@
 
 pub mod discovery;
 pub mod protocol;
+#[cfg(feature = "sim")]
+pub mod sim;
 pub mod state;
+mod transport;
 
 pub use discovery::{Receiver, Record, discover, select};
+pub use transport::enroll;
+
+use std::{fmt, str::FromStr};
 
 #[derive(Debug, thiserror::Error)] #[non_exhaustive]
 pub enum Error {
@@ -17,4 +23,24 @@ pub enum Error {
     #[error("the session was ended by the receiver")] SessionEnded,
     #[error("the connection is closed")] Closed,
     #[error("invalid argument")] InvalidArgument,
+}
+
+/// SHA-256 of a receiver's leaf certificate DER (protocol §5.3). Shown as 64 lowercase hex digits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Pin(pub [u8; 32]);
+
+impl fmt::Display for Pin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.iter().try_for_each(|b| write!(f, "{b:02x}")) }
+}
+impl fmt::Debug for Pin { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { fmt::Display::fmt(self, f) } }
+
+impl FromStr for Pin {
+    type Err = Error;
+    /// Exactly 64 hex digits, either case.
+    fn from_str(s: &str) -> Result<Pin, Error> {
+        if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(Error::InvalidArgument); }
+        let mut pin = [0; 32];
+        for (i, b) in pin.iter_mut().enumerate() { *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|_| Error::InvalidArgument)?; }
+        Ok(Pin(pin))
+    }
 }

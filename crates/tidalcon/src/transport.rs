@@ -1,0 +1,125 @@
+//! Pinned TLS and the WebSocket upgrade (protocol §5, §6.1, §16.4).
+
+use crate::{Error, Pin};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{CertificateError, DigitallySignedStruct, SignatureScheme};
+use sha2::{Digest, Sha256};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::net::TcpStream;
+use tokio::time::{Instant, timeout_at};
+use tokio_rustls::{TlsConnector, client::TlsStream};
+
+#[allow(dead_code)] // used by the session (plan Task 5)
+pub(crate) type Ws = tokio_tungstenite::WebSocketStream<TlsStream<TcpStream>>;
+
+/// Bound on TCP + TLS + WebSocket upgrade.
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Pins the leaf instead of chain and hostname validation, but keeps the handshake
+/// signature checks that prove possession of the pinned key (§5.3). Records the leaf
+/// hash it saw; with `expect` set, any other leaf fails the handshake.
+#[derive(Debug)]
+struct Pinned { expect: Option<Pin>, seen: Mutex<Option<Pin>>, provider: Arc<CryptoProvider> }
+
+impl ServerCertVerifier for Pinned {
+    fn verify_server_cert(&self, end_entity: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, rustls::Error> {
+        let pin = Pin(Sha256::digest(end_entity).into());
+        *self.seen.lock().unwrap() = Some(pin);
+        match self.expect {
+            Some(expect) if expect != pin => Err(rustls::Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure)),
+            _ => Ok(ServerCertVerified::assertion()),
+        }
+    }
+    fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+    fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> { self.provider.signature_verification_algorithms.supported_schemes() }
+}
+
+/// TCP connect and TLS handshake (TLS 1.2+, ring, no ALPN; an IP server name sends no SNI).
+/// Returns the stream and the leaf pin. A leaf other than `expect` is `PinMismatch`.
+async fn handshake(addr: SocketAddr, expect: Option<Pin>, deadline: Instant) -> Result<(TlsStream<TcpStream>, Pin), Error> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(Pinned { expect, seen: Mutex::new(None), provider: provider.clone() });
+    let config = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().expect("ring supports the default versions")
+        .dangerous().with_custom_certificate_verifier(verifier.clone()).with_no_client_auth();
+    let tls = async {
+        let tcp = TcpStream::connect(addr).await.ok()?;
+        TlsConnector::from(Arc::new(config)).connect(ServerName::IpAddress(addr.ip().into()), tcp).await.ok()
+    };
+    let stream = timeout_at(deadline, tls).await.ok().flatten();
+    let seen = *verifier.seen.lock().unwrap();
+    match (stream, seen) {
+        (Some(stream), Some(pin)) => Ok((stream, pin)),
+        (None, Some(pin)) if expect.is_some_and(|e| e != pin) => Err(Error::PinMismatch),
+        _ => Err(Error::Tls),
+    }
+}
+
+/// Pinned TLS, then the WebSocket upgrade on `/` (no subprotocol, no extensions).
+/// A pin mismatch fails inside the TLS handshake, before any HTTP is sent.
+#[allow(dead_code)] // used by the session (plan Task 5)
+pub(crate) async fn connect(addr: SocketAddr, pin: Pin) -> Result<Ws, Error> {
+    let deadline = Instant::now() + TIMEOUT;
+    let (tls, _) = handshake(addr, Some(pin), deadline).await?;
+    match timeout_at(deadline, tokio_tungstenite::client_async(format!("wss://{addr}/"), tls)).await {
+        Ok(Ok((ws, _))) => Ok(ws),
+        _ => Err(Error::WebSocket),
+    }
+}
+
+/// Fetches the receiver's leaf pin: TLS handshake only (signatures still verified), then close.
+/// Sends nothing over the connection and does not upgrade to WebSocket.
+pub async fn enroll(addr: SocketAddr) -> Result<Pin, Error> {
+    handshake(addr, None, Instant::now() + TIMEOUT).await.map(|(_, pin)| pin)
+}
+
+#[cfg(all(test, feature = "sim"))]
+mod tests {
+    use super::*;
+    use crate::sim::{SimConfig, SimReceiver};
+    use futures_util::SinkExt;
+    use std::io::Write;
+    use tokio_tungstenite::tungstenite::Message;
+
+    #[tokio::test]
+    async fn right_pin_upgrades_and_sim_records_text() {
+        let sim = SimReceiver::start(SimConfig::default()).await;
+        let mut ws = connect(sim.addr(), sim.pin()).await.unwrap();
+        assert_eq!(sim.upgrades(), 1);
+        ws.send(Message::text(r#"{"command": "pause", "requestId": 1}"#)).await.unwrap();
+        for _ in 0..100 { if !sim.received().is_empty() { break } tokio::time::sleep(Duration::from_millis(10)).await; }
+        assert_eq!(sim.received(), vec![serde_json::json!({"command": "pause", "requestId": 1})]);
+    }
+
+    #[tokio::test]
+    async fn wrong_pin_fails_before_upgrade() {
+        let sim = SimReceiver::start(SimConfig::default()).await;
+        let mut wrong = sim.pin();
+        wrong.0[0] ^= 1;
+        assert!(matches!(connect(sim.addr(), wrong).await, Err(Error::PinMismatch)));
+        assert_eq!(sim.upgrades(), 0);
+        assert!(sim.received().is_empty());
+    }
+
+    #[tokio::test]
+    async fn closed_port_is_tls_error() {
+        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        assert!(matches!(connect(addr, Pin([0; 32])).await, Err(Error::Tls)));
+    }
+
+    #[tokio::test]
+    async fn garbage_listener_is_tls_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || { let _ = listener.accept().unwrap().0.write_all(b"HTTP/1.1 400 nope\r\n\r\ngarbage"); });
+        assert!(matches!(connect(addr, Pin([0; 32])).await, Err(Error::Tls)));
+    }
+}
