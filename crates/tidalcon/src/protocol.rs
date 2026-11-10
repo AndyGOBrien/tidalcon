@@ -69,7 +69,7 @@ pub struct QueueRef { pub queue_id: String, pub repeat_mode: String, pub shuffle
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeviceStatus { pub level: f64, pub mute: bool }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Incoming {
     SessionStarted { joined: bool, session_id: String },
     SessionEnded,
@@ -78,6 +78,22 @@ pub enum Incoming {
     PlayerStatus(PlayerStatus), Media(Media), Queue(QueueRef), Device(DeviceStatus),
     /// Unknown command, missing required field, or not a JSON object.
     Unknown,
+}
+
+impl fmt::Debug for Incoming {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Incoming::SessionStarted { joined, .. } => f.debug_struct("SessionStarted").field("joined", joined).field("session_id", &"<redacted>").finish(),
+            Incoming::SessionEnded => f.write_str("SessionEnded"),
+            Incoming::SessionError { code } => f.debug_struct("SessionError").field("code", code).finish(),
+            Incoming::RequestResult { request_id, result_code } => f.debug_struct("RequestResult").field("request_id", request_id).field("result_code", result_code).finish(),
+            Incoming::PlayerStatus(p) => f.debug_tuple("PlayerStatus").field(p).finish(),
+            Incoming::Media(m) => f.debug_tuple("Media").field(m).finish(),
+            Incoming::Queue(q) => f.debug_tuple("Queue").field(q).finish(),
+            Incoming::Device(d) => f.debug_tuple("Device").field(d).finish(),
+            Incoming::Unknown => f.write_str("Unknown"),
+        }
+    }
 }
 
 /// Parses one incoming text frame. Never panics; anything unrecognized is `Unknown`.
@@ -165,6 +181,18 @@ mod tests {
         assert_eq!(parse(r#"{"command": "notifySessionStarted", "joined": true, "sessionId": "777"}"#),
             Incoming::SessionStarted { joined: true, session_id: "777".into() });
         assert_eq!(parse(r#"{"command": "notifySessionStarted", "joined": false}"#), Incoming::Unknown);
+    }
+
+    #[test]
+    fn session_started_debug_redacts_session_id() {
+        let m = Incoming::SessionStarted { joined: true, session_id: "fake-sid-90817".into() };
+        for s in [format!("{m:?}"), format!("{m:#?}")] {
+            assert!(!s.contains("fake-sid-90817"), "{s}");
+            assert!(s.contains("<redacted>") && s.contains("joined"), "{s}");
+        }
+        assert_eq!(format!("{:?}", Incoming::SessionEnded), "SessionEnded");
+        assert_eq!(format!("{:?}", Incoming::RequestResult { request_id: 1, result_code: 0 }), "RequestResult { request_id: 1, result_code: 0 }");
+        assert_eq!(format!("{:?}", Incoming::Device(DeviceStatus { level: 0.5, mute: false })), "Device(DeviceStatus { level: 0.5, mute: false })");
     }
 
     #[test]

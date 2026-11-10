@@ -81,7 +81,7 @@ pub struct QueueRef { pub queue_id: String, pub repeat_mode: String, pub shuffle
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeviceStatus { pub level: f64, pub mute: bool }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Incoming {
     SessionStarted { joined: bool, session_id: String },
     SessionEnded,
@@ -90,6 +90,7 @@ pub enum Incoming {
     PlayerStatus(PlayerStatus), Media(Media), Queue(QueueRef), Device(DeviceStatus),
     Unknown,                                  // unknown command, missing required field, or not a JSON object
 }
+// Debug for Incoming is hand-written: SessionStarted prints session_id as "<redacted>"; other variants as derived.
 pub fn parse(text: &str) -> Incoming;         // never panics, never errors
 ```
 
