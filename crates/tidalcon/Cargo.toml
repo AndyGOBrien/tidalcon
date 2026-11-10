@@ -33,3 +33,8 @@ required-features = ["sim"]
 name = "attach"
 path = "tests/attach.rs"
 required-features = ["sim"]
+
+[[test]]
+name = "commands"
+path = "tests/commands.rs"
+required-features = ["sim"]

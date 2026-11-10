@@ -10,7 +10,7 @@ mod transport;
 
 pub use discovery::{Receiver, Record, discover, select};
 pub use protocol::{DeviceStatus, Media, PlayerState, PlayerStatus, QueueRef};
-pub use session::{Options, Session};
+pub use session::{Options, Outcome, Session};
 pub use state::{CloseReason, Connection, State};
 pub use transport::enroll;
 

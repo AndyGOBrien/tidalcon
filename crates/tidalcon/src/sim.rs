@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::task::{Context, Poll};
+use std::time::Duration;
 use std::{fmt, io};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -41,8 +42,63 @@ impl fmt::Debug for SimConfig {
     }
 }
 
+/// A deviation from the default reply, for the next command only.
+#[derive(Debug, Clone)]
+pub enum Fault {
+    /// State notifications only.
+    NoResult,
+    /// The result arrives this long after the state.
+    LateResult(Duration),
+    /// Only a result with this code; the state does not change.
+    ResultCode(i64),
+    /// Only result 0; the state does not change.
+    NoState,
+    /// The result before the state notifications.
+    ResultBeforeState,
+    /// `{not json` to the requester before the normal reply.
+    MalformedJson,
+    /// `{"command": "notifySomethingNew"}` to the requester before the normal reply.
+    UnknownCommand,
+}
+
+/// What the receiver currently reports: the last player, device and media notifications.
+#[derive(Clone)]
+struct Playback { player: Value, device: Value, media: Value, items: u64 }
+
+impl Playback {
+    /// From the configured snapshot; parts it lacks start IDLE, 0.14 unmuted, item `sim-item-1`.
+    fn new(snapshot: &[Value]) -> Playback {
+        let last = |command: &str, default: Value| snapshot.iter().rev().find(|m| m["command"] == command).cloned().unwrap_or(default);
+        Playback {
+            player: last("notifyPlayerStatusChanged", json!({"command": "notifyPlayerStatusChanged", "duration": 0, "playerState": "IDLE", "progress": 0})),
+            device: last("notifyDeviceStatusChanged", json!({"command": "notifyDeviceStatusChanged", "volume": {"level": 0.14, "mute": false}})),
+            media: last("notifyMediaChanged", json!({"command": "notifyMediaChanged", "mediaInfo": {"itemId": "sim-item-1", "mediaId": "1"}})),
+            items: 1,
+        }
+    }
+
+    /// Applies one command (§9.1–9.3 orderings): the notifications to broadcast and the index
+    /// among them where the result goes. `None` for anything that is not a known command.
+    fn command(&mut self, command: &Value) -> Option<(Vec<Value>, usize)> {
+        Some(match command["command"].as_str()? {
+            "pause" => { self.player["playerState"] = "PAUSED".into(); (vec![self.player.clone(), self.player.clone()], 2) }
+            "play" => { self.player["playerState"] = "PLAYING".into(); (vec![self.player.clone(), self.device.clone(), self.player.clone()], 1) }
+            "setVolume" => { self.device["volume"]["level"] = command.get("level")?.clone(); (vec![self.device.clone()], 1) }
+            "setMute" => { self.device["volume"]["mute"] = command.get("mute")?.clone(); (vec![self.device.clone()], 1) }
+            "seek" => { self.player["progress"] = command.get("position")?.clone(); (vec![self.player.clone()], 1) }
+            "next" | "previous" => {
+                self.items += 1;
+                self.media["mediaInfo"]["itemId"] = format!("sim-item-{}", self.items).into();
+                self.player["progress"] = 0.into();
+                (vec![self.media.clone(), self.player.clone()], 2)
+            }
+            _ => return None,
+        })
+    }
+}
+
 struct Shared {
-    config: SimConfig, admit: AtomicBool,
+    config: SimConfig, admit: AtomicBool, fault: Mutex<Option<Fault>>, playback: Mutex<Playback>,
     received: Mutex<Vec<Value>>, upgrades: AtomicUsize, app_bytes: AtomicUsize, finished: AtomicUsize, closes: AtomicUsize,
     /// Outgoing channel of every upgraded connection; its task writes whatever arrives in order.
     outgoing: Mutex<Vec<Outgoing>>,
@@ -69,7 +125,8 @@ impl SimReceiver {
             .with_no_client_auth().with_single_cert(vec![cert], key).expect("rcgen key matches its certificate");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
         let addr = listener.local_addr().expect("bound address");
-        let shared = Arc::new(Shared { config, admit: AtomicBool::new(true), received: Mutex::default(), upgrades: AtomicUsize::new(0), app_bytes: AtomicUsize::new(0),
+        let playback = Mutex::new(Playback::new(&config.snapshot));
+        let shared = Arc::new(Shared { config, admit: AtomicBool::new(true), fault: Mutex::default(), playback, received: Mutex::default(), upgrades: AtomicUsize::new(0), app_bytes: AtomicUsize::new(0),
             finished: AtomicUsize::new(0), closes: AtomicUsize::new(0), outgoing: Mutex::default() });
         let task = tokio::spawn(serve(listener, TlsAcceptor::from(Arc::new(tls)), shared.clone())).abort_handle();
         SimReceiver { addr, pin, shared, task }
@@ -90,6 +147,8 @@ impl SimReceiver {
     pub fn answer_admission(&self, answer: bool) { self.shared.admit.store(answer, Ordering::SeqCst); }
     /// Close frames received from controllers.
     pub fn closes(&self) -> usize { self.shared.closes.load(Ordering::SeqCst) }
+    /// Applies `fault` to the next command from any controller, then reverts to the default.
+    pub fn fault(&self, fault: Fault) { *self.shared.fault.lock().unwrap() = Some(fault); }
 }
 
 impl Drop for SimReceiver { fn drop(&mut self) { self.task.abort(); } }
@@ -139,14 +198,47 @@ async fn handle(acceptor: TlsAcceptor, tcp: TcpStream, shared: &Arc<Shared>) {
 }
 
 /// The receiver's reply to one controller message. `me` is the sender's outgoing channel.
+/// State notifications go to every controller, results only to the requester (§7.2).
 fn on_message(shared: &Shared, me: &Outgoing, value: &Value) {
-    if value["command"] == "startSession" && shared.admit.load(Ordering::SeqCst) {
+    if value["command"] == "startSession" {
+        if !shared.admit.load(Ordering::SeqCst) { return; }
         let config = &shared.config;
         let mut admitted = vec![json!({"command": "notifySessionStarted", "joined": config.joined, "sessionId": config.session_id})];
         admitted.extend(config.snapshot.iter().cloned());
         shared.send(|tx| tx.same_channel(me), &admitted);
         // §16.5: the snapshot is re-sent to the controllers already connected.
         shared.send(|tx| !tx.same_channel(me), &config.snapshot);
+        return;
+    }
+    let Some(id) = value["requestId"].as_u64() else { return };
+    // Held while replying, so concurrent commands from several controllers stay coherent.
+    let mut playback = shared.playback.lock().unwrap();
+    let mut next = playback.clone();
+    let Some((state, at)) = next.command(value) else { return };
+    let fault = shared.fault.lock().unwrap().take();
+    let result = |code: i64| json!({"command": "notifyRequestResult", "requestId": id, "resultCode": code});
+    let all = |messages: &[Value]| shared.send(|_| true, messages);
+    let mine = |messages: &[Value]| shared.send(|tx| tx.same_channel(me), messages);
+    match fault {
+        Some(Fault::ResultCode(code)) => return mine(&[result(code)]),
+        Some(Fault::NoState) => return mine(&[result(0)]),
+        _ => *playback = next,
+    }
+    match fault {
+        Some(Fault::NoResult) => all(&state),
+        Some(Fault::LateResult(delay)) => {
+            all(&state);
+            let (me, late) = (me.clone(), Message::text(result(0).to_string()));
+            tokio::spawn(async move { tokio::time::sleep(delay).await; let _ = me.send(late); });
+        }
+        Some(Fault::ResultBeforeState) => { mine(&[result(0)]); all(&state); }
+        fault => {
+            if matches!(fault, Some(Fault::MalformedJson)) { let _ = me.send(Message::text("{not json")); }
+            if matches!(fault, Some(Fault::UnknownCommand)) { mine(&[json!({"command": "notifySomethingNew"})]); }
+            all(&state[..at]);
+            mine(&[result(0)]);
+            all(&state[at..]);
+        }
     }
 }
 

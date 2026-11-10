@@ -1,0 +1,202 @@
+//! Commands and their outcomes against the simulated receiver (command_timeout 300 ms).
+
+use serde_json::{Value, json};
+use std::future::Future;
+use std::time::{Duration, Instant};
+use tidalcon::sim::{Fault, SimConfig, SimReceiver};
+use tidalcon::{CloseReason, Connection, Error, Options, Outcome, PlayerState, Session, State};
+
+const USER: &str = "12345";
+const WAIT: Duration = Duration::from_secs(5);
+const TIMEOUT: Duration = Duration::from_millis(300);
+
+/// Any wait in this file: at most 5 s, so a broken settle rule cannot hang the suite.
+async fn bounded<T>(f: impl Future<Output = T>) -> T { tokio::time::timeout(WAIT, f).await.expect("settled within 5 s") }
+
+async fn wait_for(session: &Session, done: impl Fn(&State) -> bool) -> State {
+    let mut rx = session.state();
+    let reached = tokio::time::timeout(WAIT, rx.wait_for(|s| done(s))).await.ok().and_then(|r| r.ok()).map(|s| s.clone());
+    reached.unwrap_or_else(|| panic!("state not reached within 5 s; last: {:?}", *rx.borrow()))
+}
+
+/// Attaches and waits for the whole default snapshot, so no snapshot message can count as fresh.
+async fn attach(sim: &SimReceiver, command_timeout: Duration) -> Session {
+    let options = Options { command_timeout, ..Options::default() };
+    let session = Session::attach_with(sim.addr(), sim.pin(), USER, options).await.unwrap();
+    wait_for(&session, |s| s.player.is_some() && s.media.is_some() && s.queue.is_some() && s.device.is_some()).await;
+    session
+}
+
+async fn setup() -> (SimReceiver, Session) {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let session = attach(&sim, TIMEOUT).await;
+    (sim, session)
+}
+
+/// Everything the sim received except `startSession`.
+fn commands(sim: &SimReceiver) -> Vec<Value> { sim.received().into_iter().filter(|m| m["command"] != "startSession").collect() }
+
+fn playing(s: &State) -> bool { s.player.as_ref().is_some_and(|p| p.state == PlayerState::Playing) }
+fn paused(s: &State) -> bool { s.player.as_ref().is_some_and(|p| p.state == PlayerState::Paused) }
+
+#[tokio::test]
+async fn each_command_settles_and_sends_the_documented_json() {
+    let (sim, s) = setup().await;
+    assert_eq!(bounded(s.play()).await.unwrap(), Outcome::Confirmed);
+    assert_eq!(bounded(s.pause()).await.unwrap(), Outcome::Confirmed);
+    assert_eq!(bounded(s.next()).await.unwrap(), Outcome::Acknowledged);
+    assert_eq!(bounded(s.previous()).await.unwrap(), Outcome::Acknowledged);
+    assert_eq!(bounded(s.seek(Duration::from_millis(144309))).await.unwrap(), Outcome::Acknowledged);
+    assert_eq!(bounded(s.set_volume(0.3)).await.unwrap(), Outcome::Confirmed);
+    assert_eq!(bounded(s.set_mute(true)).await.unwrap(), Outcome::Confirmed);
+    let want = [json!({"command": "play"}), json!({"command": "pause"}), json!({"command": "next"}), json!({"command": "previous"}),
+        json!({"command": "seek", "position": 144309}), json!({"command": "setVolume", "level": 0.3}), json!({"command": "setMute", "mute": true})];
+    let sent = commands(&sim);
+    assert_eq!(sent.len(), want.len(), "{sent:?}");
+    let mut ids = vec![];
+    for (mut m, want) in sent.into_iter().zip(want) {
+        let id = m.as_object_mut().unwrap().remove("requestId").and_then(|v| v.as_u64()).expect("integer requestId");
+        assert!(id > 0);
+        ids.push(id);
+        assert_eq!(m, want);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 7, "request ids are distinct");
+}
+
+#[tokio::test]
+async fn the_watch_reflects_the_new_state() {
+    let (_sim, s) = setup().await;
+    assert_eq!(bounded(s.play()).await.unwrap(), Outcome::Confirmed);
+    assert!(playing(&s.state().borrow()), "Confirmed means the target state is already mirrored");
+    assert_eq!(bounded(s.set_volume(0.3)).await.unwrap(), Outcome::Confirmed);
+    assert_eq!(s.state().borrow().device.as_ref().unwrap().level, 0.3);
+    assert_eq!(bounded(s.set_mute(true)).await.unwrap(), Outcome::Confirmed);
+    assert!(s.state().borrow().device.as_ref().unwrap().mute);
+    bounded(s.seek(Duration::from_secs(5))).await.unwrap();
+    wait_for(&s, |st| st.player.as_ref().is_some_and(|p| p.progress_ms == 5000 && p.state == PlayerState::Playing)).await;
+    bounded(s.next()).await.unwrap();
+    wait_for(&s, |st| st.media.as_ref().is_some_and(|m| m.item_id != "sim-item-1") && st.player.as_ref().is_some_and(|p| p.progress_ms == 0)).await;
+}
+
+#[tokio::test]
+async fn result_before_state_is_still_confirmed() {
+    let (sim, s) = setup().await;
+    sim.fault(Fault::ResultBeforeState);
+    assert_eq!(bounded(s.play()).await.unwrap(), Outcome::Confirmed);
+    sim.fault(Fault::ResultBeforeState);
+    assert_eq!(bounded(s.set_volume(0.8)).await.unwrap(), Outcome::Confirmed);
+}
+
+#[tokio::test]
+async fn nonzero_result_is_rejected_immediately() {
+    let (sim, s) = setup().await;
+    sim.fault(Fault::ResultCode(1002));
+    let started = Instant::now();
+    assert_eq!(bounded(s.pause()).await.unwrap(), Outcome::Rejected(1002));
+    assert!(started.elapsed() < Duration::from_millis(250), "rejection does not wait for the timeout");
+}
+
+#[tokio::test]
+async fn result_without_state_is_acknowledged_at_the_timeout() {
+    let (sim, s) = setup().await;
+    sim.fault(Fault::NoState);
+    let started = Instant::now();
+    assert_eq!(bounded(s.pause()).await.unwrap(), Outcome::Acknowledged);
+    assert!(started.elapsed() >= TIMEOUT, "waited for the target until the timeout");
+}
+
+#[tokio::test]
+async fn no_result_is_unconfirmed_and_not_retried() {
+    let (sim, s) = setup().await;
+    sim.fault(Fault::NoResult);
+    let started = Instant::now();
+    assert_eq!(bounded(s.pause()).await.unwrap(), Outcome::Unconfirmed);
+    assert!(started.elapsed() >= TIMEOUT);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(commands(&sim).len(), 1, "sent exactly once");
+}
+
+#[tokio::test]
+async fn a_late_result_does_not_affect_the_next_command() {
+    let (sim, s) = setup().await;
+    sim.fault(Fault::LateResult(Duration::from_millis(600)));
+    let started = Instant::now();
+    assert_eq!(bounded(s.pause()).await.unwrap(), Outcome::Unconfirmed);
+    // The next command is pending (registered ~450 ms, deadline ~750 ms) when the late result lands at ~600 ms.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    sim.fault(Fault::NoResult);
+    assert_eq!(bounded(s.pause()).await.unwrap(), Outcome::Unconfirmed);
+    assert!(started.elapsed() > Duration::from_millis(600));
+    // and a later default command is untouched too
+    assert_eq!(bounded(s.play()).await.unwrap(), Outcome::Confirmed);
+}
+
+#[tokio::test]
+async fn malformed_json_and_unknown_notifications_do_not_disturb() {
+    let (sim, s) = setup().await;
+    sim.fault(Fault::MalformedJson);
+    assert_eq!(bounded(s.pause()).await.unwrap(), Outcome::Confirmed);
+    sim.fault(Fault::UnknownCommand);
+    assert_eq!(bounded(s.play()).await.unwrap(), Outcome::Confirmed);
+}
+
+#[tokio::test]
+async fn target_seen_before_the_result_is_latched() {
+    // A longer timeout here only so that the late result (300 ms) is far from the deadline on a loaded machine.
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let a = attach(&sim, Duration::from_secs(2)).await;
+    let b = attach(&sim, TIMEOUT).await;
+    sim.fault(Fault::LateResult(Duration::from_millis(300)));
+    let other = async {
+        wait_for(&a, paused).await;
+        // another controller resumes before A's result arrives
+        assert_eq!(b.play().await.unwrap(), Outcome::Confirmed);
+        wait_for(&a, playing).await;
+    };
+    let (outcome, ()) = bounded(async { tokio::join!(a.pause(), other) }).await;
+    assert_eq!(outcome.unwrap(), Outcome::Confirmed);
+    assert!(playing(&a.state().borrow()));
+}
+
+#[tokio::test]
+async fn invalid_volume_sends_nothing() {
+    let (sim, s) = setup().await;
+    for bad in [1.5, f32::NAN, -0.01, f32::INFINITY] {
+        assert!(matches!(s.set_volume(bad).await, Err(Error::InvalidArgument)), "{bad}");
+    }
+    assert!(commands(&sim).is_empty());
+}
+
+#[tokio::test]
+async fn concurrent_commands_settle_independently() {
+    let (sim, s) = setup().await;
+    sim.fault(Fault::NoResult); // the first command sent (pause) only
+    let started = Instant::now();
+    let (pause, volume) = bounded(async { tokio::join!(s.pause(), async {
+        let outcome = s.set_volume(0.6).await;
+        (outcome, started.elapsed())
+    }) }).await;
+    assert_eq!(pause.unwrap(), Outcome::Unconfirmed);
+    assert_eq!(volume.0.unwrap(), Outcome::Confirmed);
+    assert!(volume.1 < TIMEOUT, "the volume command did not wait for the pause");
+    assert_eq!(commands(&sim).iter().map(|m| m["command"].as_str().unwrap()).collect::<Vec<_>>(), ["pause", "setVolume"]);
+}
+
+#[tokio::test]
+async fn close_settles_pending_and_refuses_later_commands() {
+    let (sim, s) = setup().await;
+    sim.fault(Fault::NoResult);
+    let started = Instant::now();
+    let end = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        sim.broadcast(json!({"command": "notifySessionEnded"}));
+    };
+    let (outcome, ()) = bounded(async { tokio::join!(s.pause(), end) }).await;
+    assert_eq!(outcome.unwrap(), Outcome::Unconfirmed);
+    assert!(started.elapsed() < TIMEOUT, "settled by the close, not the timeout");
+    assert_eq!(s.state().borrow().connection, Connection::Closed(CloseReason::SessionEnded));
+    assert!(matches!(bounded(s.play()).await, Err(Error::Closed)));
+    assert_eq!(commands(&sim).len(), 1);
+}
