@@ -13,7 +13,6 @@ use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout_at};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
-#[allow(dead_code)] // used by the session (plan Task 5)
 pub(crate) type Ws = tokio_tungstenite::WebSocketStream<TlsStream<TcpStream>>;
 
 /// Bound on TCP + TLS + WebSocket upgrade.
@@ -65,7 +64,6 @@ async fn handshake(addr: SocketAddr, expect: Option<Pin>, deadline: Instant) -> 
 
 /// Pinned TLS, then the WebSocket upgrade on `/` (no subprotocol, no extensions).
 /// A pin mismatch fails inside the TLS handshake, before any HTTP is sent.
-#[allow(dead_code)] // used by the session (plan Task 5)
 pub(crate) async fn connect(addr: SocketAddr, pin: Pin) -> Result<Ws, Error> {
     let deadline = Instant::now() + TIMEOUT;
     let (tls, _) = handshake(addr, Some(pin), deadline).await?;

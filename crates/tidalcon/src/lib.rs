@@ -2,12 +2,16 @@
 
 pub mod discovery;
 pub mod protocol;
+mod session;
 #[cfg(feature = "sim")]
 pub mod sim;
 pub mod state;
 mod transport;
 
 pub use discovery::{Receiver, Record, discover, select};
+pub use protocol::{DeviceStatus, Media, PlayerState, PlayerStatus, QueueRef};
+pub use session::{Options, Session};
+pub use state::{CloseReason, Connection, State};
 pub use transport::enroll;
 
 use std::{fmt, str::FromStr};

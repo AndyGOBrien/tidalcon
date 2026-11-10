@@ -2,17 +2,18 @@
 //! A simulator pass proves consistency with the protocol document only.
 
 use crate::Pin;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::task::{Context, Poll};
 use std::{fmt, io};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::Message;
@@ -40,15 +41,27 @@ impl fmt::Debug for SimConfig {
     }
 }
 
-#[derive(Default)]
-struct Shared { received: Mutex<Vec<Value>>, upgrades: AtomicUsize, app_bytes: AtomicUsize, finished: AtomicUsize }
+struct Shared {
+    config: SimConfig, admit: AtomicBool,
+    received: Mutex<Vec<Value>>, upgrades: AtomicUsize, app_bytes: AtomicUsize, finished: AtomicUsize, closes: AtomicUsize,
+    /// Outgoing channel of every upgraded connection; its task writes whatever arrives in order.
+    outgoing: Mutex<Vec<Outgoing>>,
+}
+type Outgoing = mpsc::UnboundedSender<Message>;
+
+impl Shared {
+    /// Queues `messages` on every connection `to` selects; prunes ended connections.
+    fn send(&self, to: impl Fn(&Outgoing) -> bool, messages: &[Value]) {
+        self.outgoing.lock().unwrap().retain(|tx| !to(tx) || messages.iter().all(|m| tx.send(Message::text(m.to_string())).is_ok()));
+    }
+}
 
 /// Listens on `127.0.0.1`; dropping it closes the listener and every connection.
 pub struct SimReceiver { addr: SocketAddr, pin: Pin, shared: Arc<Shared>, task: AbortHandle }
 
 impl SimReceiver {
     /// Binds `127.0.0.1:0` with a fresh self-signed certificate that has no SAN (protocol §5.2).
-    pub async fn start(_config: SimConfig) -> SimReceiver {
+    pub async fn start(config: SimConfig) -> SimReceiver {
         let (cert, key) = certificate();
         let pin = Pin(Sha256::digest(&cert).into());
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -56,7 +69,8 @@ impl SimReceiver {
             .with_no_client_auth().with_single_cert(vec![cert], key).expect("rcgen key matches its certificate");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
         let addr = listener.local_addr().expect("bound address");
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared { config, admit: AtomicBool::new(true), received: Mutex::default(), upgrades: AtomicUsize::new(0), app_bytes: AtomicUsize::new(0),
+            finished: AtomicUsize::new(0), closes: AtomicUsize::new(0), outgoing: Mutex::default() });
         let task = tokio::spawn(serve(listener, TlsAcceptor::from(Arc::new(tls)), shared.clone())).abort_handle();
         SimReceiver { addr, pin, shared, task }
     }
@@ -70,6 +84,12 @@ impl SimReceiver {
     pub fn app_bytes(&self) -> usize { self.shared.app_bytes.load(Ordering::SeqCst) }
     /// Connections whose server-side handling has fully ended, failed TLS handshakes included.
     pub fn finished(&self) -> usize { self.shared.finished.load(Ordering::SeqCst) }
+    /// Sends `message` to every connected controller.
+    pub fn broadcast(&self, message: Value) { self.shared.send(|_| true, &[message]); }
+    /// `false`: stay silent on `startSession` (no `notifySessionStarted`, no snapshot).
+    pub fn answer_admission(&self, answer: bool) { self.shared.admit.store(answer, Ordering::SeqCst); }
+    /// Close frames received from controllers.
+    pub fn closes(&self) -> usize { self.shared.closes.load(Ordering::SeqCst) }
 }
 
 impl Drop for SimReceiver { fn drop(&mut self) { self.task.abort(); } }
@@ -98,10 +118,35 @@ async fn handle(acceptor: TlsAcceptor, tcp: TcpStream, shared: &Arc<Shared>) {
     let Ok(tls) = acceptor.accept(tcp).await else { return };
     let Ok(mut ws) = tokio_tungstenite::accept_async(Counted { inner: tls, shared: shared.clone() }).await else { return };
     shared.upgrades.fetch_add(1, Ordering::SeqCst);
-    while let Some(Ok(msg)) = ws.next().await {
-        if let Message::Text(text) = msg {
-            shared.received.lock().unwrap().push(serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text.to_string())));
+    let (me, mut outgoing) = mpsc::unbounded_channel();
+    shared.outgoing.lock().unwrap().push(me.clone());
+    // tungstenite answers Ping frames with Pong and completes the close handshake itself.
+    loop {
+        tokio::select! {
+            msg = ws.next() => match msg {
+                Some(Ok(Message::Text(text))) => {
+                    let value = serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text.to_string()));
+                    shared.received.lock().unwrap().push(value.clone());
+                    on_message(shared, &me, &value);
+                }
+                Some(Ok(Message::Close(_))) => { shared.closes.fetch_add(1, Ordering::SeqCst); }
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => return,
+            },
+            Some(out) = outgoing.recv() => if ws.send(out).await.is_err() { return },
         }
+    }
+}
+
+/// The receiver's reply to one controller message. `me` is the sender's outgoing channel.
+fn on_message(shared: &Shared, me: &Outgoing, value: &Value) {
+    if value["command"] == "startSession" && shared.admit.load(Ordering::SeqCst) {
+        let config = &shared.config;
+        let mut admitted = vec![json!({"command": "notifySessionStarted", "joined": config.joined, "sessionId": config.session_id})];
+        admitted.extend(config.snapshot.iter().cloned());
+        shared.send(|tx| tx.same_channel(me), &admitted);
+        // §16.5: the snapshot is re-sent to the controllers already connected.
+        shared.send(|tx| !tx.same_channel(me), &config.snapshot);
     }
 }
 
