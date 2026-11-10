@@ -1,0 +1,169 @@
+# `tidalcon` crate and Perigee `peri connect` spike — design
+
+2026-11-10. Approved by the user ("approved, go go"). Milestone 3, amended scope
+(see MILESTONES.md 2026-11-10 outcome). Protocol facts come from
+[the protocol reference](../../tidal-connect-protocol.md) and
+[ADR 0001](../../adr/0001-controller-boundaries.md); this document only decides
+what to build.
+
+## Goal
+
+1. A self-contained Rust library, `tidalcon`, that any project can depend on to
+   act as a TIDAL Connect controller for the measured subset: discover receivers,
+   enroll a certificate pin, attach to a session, mirror state, send transport and
+   volume commands, detach.
+2. A proof of concept that consumes it: `peri connect` commands in Perigee.
+
+Everything is test-driven, with unit tests and end-to-end tests against a
+simulated receiver.
+
+## Non-goals (v1)
+
+- Starting playback (cloud queue, `loadCloudQueue`, credential delegation/renewal): unproven.
+- Auto-reconnect. A lost connection ends the session with a reason; the caller re-attaches.
+- `endSession`, `resumeSession`, queue edits, shuffle/repeat, Denon-specific behavior.
+- Named controller presence (UNMET in research).
+- Perigee GUI integration and any `perigee-domain` change.
+
+## Repository 1: `/home/andyo/projects/tidalcon`
+
+New git repository, Cargo workspace with one member `crates/tidalcon` (edition 2024,
+MIT OR Apache-2.0). No Perigee dependency. Copied in from `tidalcon-poc`:
+`docs/tidal-connect-protocol.md` and `evidence/sanitized/fixtures/` (as
+`fixtures/`). Never `cargo fmt`; clippy `-D warnings` is the linter.
+
+Dependencies: `tokio`, `tokio-tungstenite` (rustls), `rustls`, `serde`,
+`serde_json`, `thiserror`, `sha2`, `mdns-sd`, `futures-util`. `sim` feature adds
+`rcgen`. Versions are chosen at implementation time and recorded in the README.
+
+### Public API
+
+```rust
+pub struct Receiver { pub id: String, pub name: String, pub addr: SocketAddr, pub txt: BTreeMap<String,String> }
+pub struct Pin(pub [u8; 32]);            // SHA-256 of the leaf certificate DER; hex Display/FromStr
+
+pub async fn discover(timeout: Duration) -> Result<Vec<Receiver>, Error>;
+pub async fn enroll(addr: SocketAddr) -> Result<Pin, Error>;   // TLS handshake only; nothing sent
+
+pub struct Session;                      // cheap to share by reference; owns one connection
+impl Session {
+    pub async fn attach(addr: SocketAddr, pin: Pin, user_id: &str) -> Result<Session, Error>;
+    pub fn joined(&self) -> bool;
+    pub fn session_id(&self) -> &str;
+    pub fn state(&self) -> tokio::sync::watch::Receiver<State>;
+    pub async fn play(&self) -> Result<Outcome, Error>;
+    pub async fn pause(&self) -> Result<Outcome, Error>;
+    pub async fn seek(&self, position: Duration) -> Result<Outcome, Error>;
+    pub async fn next(&self) -> Result<Outcome, Error>;
+    pub async fn previous(&self) -> Result<Outcome, Error>;
+    pub async fn set_volume(&self, level: f32) -> Result<Outcome, Error>;   // 0.0..=1.0
+    pub async fn set_mute(&self, mute: bool) -> Result<Outcome, Error>;
+    pub async fn detach(self);           // close handshake, bounded; never sends endSession
+}
+
+pub struct State {                       // every part is None until the receiver reports it
+    pub player: Option<PlayerStatus>,    // state enum (+Unknown(String)), progress, duration
+    pub media: Option<Media>,            // item id, title, artists, album, duration as reported
+    pub queue: Option<QueueRef>,         // opaque queue id / item id
+    pub device: Option<DeviceStatus>,    // volume level, mute
+    pub connection: Connection,          // Attached | Closed(CloseReason)
+}
+pub enum Outcome { Confirmed, Acknowledged, Unconfirmed, Rejected(i64) }
+#[non_exhaustive] pub enum Error { Discovery, Ambiguous, Tls, PinMismatch, WebSocket, AdmissionTimeout, SessionEnded, Closed, InvalidArgument }
+```
+
+Rules the implementation must keep (from the conformance checklist, protocol §16.6):
+
+- The pin is verified during the TLS handshake by a custom rustls
+  `ServerCertVerifier` that compares SHA-256 of the end-entity certificate and
+  delegates signature verification to the crypto provider. A mismatch aborts
+  before any WebSocket upgrade or credential send. No hostname check, no SNI for
+  IP literals, no ALPN.
+- WebSocket upgrade on `/`, no subprotocol, no compression, text frames only.
+  Ping every 5 s; 15 s without a pong closes the session (`CloseReason::PingTimeout`).
+- `startSession` carries exactly `appId`, `appName`, `command`, `sessionCredential`.
+  15 s admission timeout.
+- State is built from notifications in any order; IDs are opaque strings; unknown
+  fields and commands are ignored.
+- `requestId`s are process-unique. A pending entry is registered before the write.
+- `Confirmed` = result code 0 and a fresh state notification matching the intent
+  (for play/pause: the player state; for volume/mute: the device status), in either
+  order, within 15 s. Result 0 with no matching state by the deadline =
+  `Acknowledged`. No result by the deadline = `Unconfirmed`. Nonzero =
+  `Rejected(code)`. seek/next/previous have no single target state:
+  result 0 = `Acknowledged`. Nothing is ever retried or replayed.
+- `notifySessionEnded` or socket loss sets `connection = Closed(reason)`; pending
+  commands settle `Unconfirmed`; later calls return `Error::Closed`.
+- `Debug`/`Display` of errors and public types never include the user ID, session
+  IDs, or raw payloads. The user ID field is redacted in `Debug`.
+
+Exact command and notification shapes are taken from protocol §§8–10 and the
+observed fixtures. Where the protocol document marks a shape unknown, the
+implementer stops and reports rather than guessing.
+
+### Modules
+
+| Module | Does | Depends on |
+| --- | --- | --- |
+| `protocol` | serde types for outgoing commands and incoming notifications; `parse(&str) -> Incoming` with an `Unknown` arm | serde |
+| `state` | `State` and `apply(&mut State, &Incoming)` — pure | protocol |
+| `discovery` | pure `select(records) -> Vec<Receiver>` (TXT parse, dedupe, ambiguity) plus a thin `mdns-sd` browse feeding it | mdns-sd |
+| `transport` | pin verifier, `connect(addr, pin) -> WebSocketStream`, `enroll` | rustls, tokio-tungstenite |
+| `session` | `Session`: one task owning the socket (reader, serialized writes, keepalive, request tracker, state `watch`) | all above |
+| `sim` (feature `sim`) | `SimReceiver`: loopback TLS WebSocket server for tests, in this crate and in consumers | rcgen, tokio-tungstenite |
+
+### Simulated receiver
+
+`SimReceiver::start(SimConfig) -> SimReceiver` binds `127.0.0.1:0` with a
+self-signed certificate that has no SAN. It exposes `addr()`, `pin()`, and a
+handle to script behavior:
+
+- admission: `joined` true/false, snapshot contents and order (the four orders in protocol §8.3);
+- commands: default behavior per protocol §16.5 (pause → two PAUSED then result; play → PLAYING, device status, result), broadcast notifications to all connections, results only to the requester;
+- faults: no result, late result, nonzero code, drop connection, stop answering pings, malformed JSON, unknown command, `notifySessionEnded`;
+- inspection: every message received, in order, for assertions.
+
+A simulator pass proves consistency with the protocol document only.
+
+### Tests and coverage
+
+- Unit tests live beside each module. Fixture-driven tests parse every observed fixture message.
+- End-to-end tests in `crates/tidalcon/tests/` drive the public API against `SimReceiver` over real loopback TLS: every public method, every `Outcome`, every `Error` and `CloseReason`, snapshot orders, pin mismatch (asserting the sim received no bytes after the handshake), two controllers on one sim.
+- TDD: each task records the failing run before the implementation.
+- Coverage by `cargo llvm-cov`: 100% lines in `protocol`, `state`, `session`, `transport`, and `discovery::select`; ≥90% for the crate. Only the `mdns-sd` browse loop may be uncovered.
+- One `#[ignore]` live test and `docs/live-test.md` for the WiiM. Not run without the user's go-ahead.
+
+## Repository 2: Perigee spike
+
+Worktree `/home/andyo/projects/worktrees/perigee/tidal-connect`, branch
+`spike/tidal-connect` off `origin/develop`. `perigee-cli` gains a path dependency
+on `tidalcon` (dev-dependency with feature `sim` for tests). The branch is a
+spike: not mergeable until `tidalcon` has a remote.
+
+```
+peri connect list                      # discovered receivers: id, name, address, enrolled?
+peri connect enroll <id>               # fetch and store the pin; prints the fingerprint
+peri connect status <id>               # attach, print joined + state once, detach
+peri connect watch <id>                # attach, print state changes until Ctrl-C
+peri connect play|pause|next|previous <id>
+peri connect seek <id> <seconds>
+peri connect volume <id> <0-100>
+peri connect mute <id> on|off
+```
+
+- User ID: from Perigee's existing session (`SessionInfo.user_id`, after the one `access_token().await` hydration). Not logged in → the existing "not signed in" error.
+- Pins: `~/.config/perigee/connect-pins.toml` (id → hex pin), 0600, separate from the session store. Unenrolled receiver → error telling the user to run `enroll`.
+- Hidden `--addr <ip:port>` test seam on each subcommand bypasses mDNS so end-to-end tests can target the simulator.
+- Command logic lives in `commands/connect.rs`, output in `render.rs`, following the existing commands. No `perigee-domain` change, no ADR.
+- Tests: unit tests in the existing CLI style; end-to-end tests running each subcommand against `tidalcon::sim`.
+- Gates: `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo run -p xtask -- secret-scan`. No `cargo fmt`. User-facing copy is minimal and spike-only; no PM copy review until this heads for merge.
+
+## Workflow
+
+Fable orchestrates. Each bite-sized task: a fresh Opus agent implements
+test-first and commits; a fresh Astra agent (`codex exec`, read-only sandbox,
+xhigh, with `~/.local/share/tidalcon-poc` and `~/.config/perigee` hidden by
+bwrap) reviews the task's commit range; findings are fixed by a fresh Opus agent;
+the orchestrator runs the gates before the next task. All builds use
+`/home/andyo/.local/bin/run-limited` on CPUs 12–15 with 4 jobs. Commits are local
+only: no pushes or PRs. `tidalcon-poc` stays uncommitted.

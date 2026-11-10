@@ -1,0 +1,886 @@
+{
+  "classification": "observed sanitized schema excerpts; non-executable aliases",
+  "receiver": "WiiM Amp Pro / 5.2.830031",
+  "scope": "One message per command/direction/window; omissions prohibit sequence or timing conclusions",
+  "sanitization": "Stable typed identity aliases within this file; credentials/metadata/unknown values removed; embedded JSON retains its wire string type",
+  "windows": [
+    {
+      "reference": "windows",
+      "version": "2.43.2.0",
+      "source": "20261003T220658Z-m2-stage3-live/e22-windows-admission/decoded.jsonl",
+      "source_sha256": "45788e6b3805054776cc3b621400de045ec06c45a61655d8714648c3fd5f9295",
+      "messages": [
+        {
+          "source_line": 1,
+          "direction": "out",
+          "message": {
+            "appId": "tidal",
+            "appName": "<VALUE_REDACTED>",
+            "command": "startSession",
+            "sessionCredential": "<ACCOUNT_1>"
+          }
+        },
+        {
+          "source_line": 2,
+          "direction": "in",
+          "message": {
+            "command": "notifySessionStarted",
+            "joined": false,
+            "sessionId": "<SESSION_1>"
+          }
+        },
+        {
+          "source_line": 3,
+          "direction": "in",
+          "message": {
+            "command": "notifyDeviceStatusChanged",
+            "volume": {
+              "level": 0.14,
+              "mute": false
+            }
+          }
+        },
+        {
+          "source_line": 5,
+          "direction": "out",
+          "message": {
+            "autoplay": true,
+            "command": "loadCloudQueue",
+            "contentServerInfo": {
+              "authInfo": {
+                "oauthServerInfo": {
+                  "authInfo": {
+                    "headerAuth": "<CREDENTIAL_REDACTED>",
+                    "oauthParameters": {
+                      "accessToken": "<CREDENTIAL_REDACTED>",
+                      "refreshToken": "<CREDENTIAL_REDACTED>"
+                    }
+                  },
+                  "formParameters": {
+                    "grant_type": "<VALUE_REDACTED>",
+                    "scope": "<VALUE_REDACTED>"
+                  },
+                  "httpHeaderFields": [],
+                  "serverUrl": "<VALUE_REDACTED>"
+                }
+              },
+              "httpHeaderFields": [],
+              "queryParameters": {
+                "<UNREVIEWED_KEY_0>": "<VALUE_REDACTED>",
+                "<UNREVIEWED_KEY_1>": "<VALUE_REDACTED>"
+              },
+              "serverUrl": "<VALUE_REDACTED>"
+            },
+            "currentMediaInfo": {
+              "itemId": "<ITEM_1>",
+              "mediaId": "<MEDIA_1>",
+              "mediaType": 0,
+              "metadata": {
+                "albumTitle": "<VALUE_REDACTED>",
+                "artists": [
+                  "<VALUE_REDACTED>",
+                  "<VALUE_REDACTED>"
+                ],
+                "duration": 408000,
+                "images": {
+                  "high": {
+                    "height": "<VALUE_REDACTED>",
+                    "url": "<VALUE_REDACTED>",
+                    "width": "<VALUE_REDACTED>"
+                  },
+                  "low": {
+                    "height": "<VALUE_REDACTED>",
+                    "url": "<VALUE_REDACTED>",
+                    "width": "<VALUE_REDACTED>"
+                  },
+                  "medium": {
+                    "height": "<VALUE_REDACTED>",
+                    "url": "<VALUE_REDACTED>",
+                    "width": "<VALUE_REDACTED>"
+                  }
+                },
+                "title": "<VALUE_REDACTED>"
+              }
+            },
+            "position": 0,
+            "queueInfo": {
+              "maxAfterSize": 10,
+              "maxBeforeSize": 10,
+              "queueId": "<QUEUE_1>",
+              "repeatMode": "off",
+              "shuffled": false
+            },
+            "queueServerInfo": {
+              "authInfo": {
+                "oauthServerInfo": {
+                  "authInfo": {
+                    "headerAuth": "<CREDENTIAL_REDACTED>",
+                    "oauthParameters": {
+                      "accessToken": "<CREDENTIAL_REDACTED>",
+                      "refreshToken": "<CREDENTIAL_REDACTED>"
+                    }
+                  },
+                  "formParameters": {
+                    "grant_type": "<VALUE_REDACTED>",
+                    "scope": "<VALUE_REDACTED>"
+                  },
+                  "httpHeaderFields": [],
+                  "serverUrl": "<VALUE_REDACTED>"
+                }
+              },
+              "httpHeaderFields": [],
+              "queryParameters": {},
+              "serverUrl": "<VALUE_REDACTED>"
+            },
+            "requestId": 0
+          }
+        },
+        {
+          "source_line": 6,
+          "direction": "in",
+          "message": {
+            "command": "notifyQueueChanged",
+            "queueInfo": {
+              "maxAfterSize": 10,
+              "maxBeforeSize": 10,
+              "queueId": "<QUEUE_1>",
+              "repeatMode": "OFF",
+              "shuffled": false
+            }
+          }
+        },
+        {
+          "source_line": 7,
+          "direction": "in",
+          "message": {
+            "command": "notifyMediaChanged",
+            "mediaInfo": {
+              "itemId": "<ITEM_1>",
+              "mediaId": "<MEDIA_1>",
+              "mediaType": 0,
+              "metadata": {
+                "albumTitle": "<VALUE_REDACTED>",
+                "artists": [
+                  "<VALUE_REDACTED>",
+                  "<VALUE_REDACTED>"
+                ],
+                "duration": 408000,
+                "images": {
+                  "high": {
+                    "height": "<VALUE_REDACTED>",
+                    "url": "<VALUE_REDACTED>",
+                    "width": "<VALUE_REDACTED>"
+                  },
+                  "low": {
+                    "height": "<VALUE_REDACTED>",
+                    "url": "<VALUE_REDACTED>",
+                    "width": "<VALUE_REDACTED>"
+                  },
+                  "medium": {
+                    "height": "<VALUE_REDACTED>",
+                    "url": "<VALUE_REDACTED>",
+                    "width": "<VALUE_REDACTED>"
+                  }
+                },
+                "title": "<VALUE_REDACTED>"
+              }
+            }
+          }
+        },
+        {
+          "source_line": 8,
+          "direction": "in",
+          "message": {
+            "command": "notifyPlayerStatusChanged",
+            "duration": 408000,
+            "playerState": "PAUSED",
+            "progress": 0
+          }
+        },
+        {
+          "source_line": 10,
+          "direction": "in",
+          "message": {
+            "command": "notifyRequestResult",
+            "requestId": 0,
+            "resultCode": 0
+          }
+        }
+      ]
+    },
+    {
+      "reference": "windows",
+      "version": "2.43.2.0",
+      "source": "20261003T220658Z-m2-stage3-live/e22-windows-play/decoded.jsonl",
+      "source_sha256": "be9a6cc74615e826b8e4430f98fc4ef5826bd7a7c88f76ba5ed0667cbc304623",
+      "messages": [
+        {
+          "source_line": 1,
+          "direction": "out",
+          "message": {
+            "command": "play",
+            "requestId": 1
+          }
+        },
+        {
+          "source_line": 2,
+          "direction": "in",
+          "message": {
+            "command": "notifyPlayerStatusChanged",
+            "duration": 408000,
+            "playerState": "PLAYING",
+            "progress": 43189
+          }
+        },
+        {
+          "source_line": 3,
+          "direction": "in",
+          "message": {
+            "command": "notifyRequestResult",
+            "requestId": 1,
+            "resultCode": 0
+          }
+        },
+        {
+          "source_line": 6,
+          "direction": "in",
+          "message": {
+            "command": "notifyDeviceStatusChanged",
+            "volume": {
+              "level": 0.14,
+              "mute": false
+            }
+          }
+        }
+      ]
+    },
+    {
+      "reference": "windows",
+      "version": "2.43.2.0",
+      "source": "20261003T220658Z-m2-stage3-live/e22-windows-pause/decoded.jsonl",
+      "source_sha256": "30b81ba4a88b6b65a02de5fd2ae881b8be655dfb54088837eaf91e2f2e8b1c49",
+      "messages": [
+        {
+          "source_line": 1,
+          "direction": "in",
+          "message": {
+            "command": "notifyPlayerStatusChanged",
+            "duration": 408000,
+            "playerState": "PLAYING",
+            "progress": 50248
+          }
+        },
+        {
+          "source_line": 2,
+          "direction": "out",
+          "message": {
+            "command": "pause",
+            "requestId": 2
+          }
+        },
+        {
+          "source_line": 5,
+          "direction": "in",
+          "message": {
+            "command": "notifyRequestResult",
+            "requestId": 2,
+            "resultCode": 0
+          }
+        }
+      ]
+    },
+    {
+      "reference": "windows",
+      "version": "2.43.2.0",
+      "source": "20261003T220658Z-m2-stage3-live/e22-windows-seek/decoded.jsonl",
+      "source_sha256": "042cdf388bc7cddd9fb805902d219f703a1725ee5680912c2dd4f9d6ac972b48",
+      "messages": [
+        {
+          "source_line": 1,
+          "direction": "out",
+          "message": {
+            "command": "seek",
+            "position": 144309.59999999998,
+            "requestId": 3
+          }
+        },
+        {
+          "source_line": 2,
+          "direction": "in",
+          "message": {
+            "command": "notifyRequestResult",
+            "requestId": 3,
+            "resultCode": 0
+          }
+        },
+        {
+          "source_line": 3,
+          "direction": "in",
+          "message": {
+            "command": "notifyPlayerStatusChanged",
+            "duration": 408000,
+            "playerState": "PAUSED",
+            "progress": 144309
+          }
+        }
+      ]
+    },
+    {
+      "reference": "windows",
+      "version": "2.43.2.0",
+      "source": "20261003T220658Z-m2-stage3-live/e22-windows-next/decoded.jsonl",
+      "source_sha256": "229816f88516356457e5988868410611be2980ad7017cbaed43d51fefb4039a2",
+      "messages": [
+        {
+          "source_line": 1,
+          "direction": "out",
+          "message": {
+            "command": "next",
+            "requestId": 4
+          }
+        },
+        {
+          "source_line": 2,
+          "direction": "in",
+          "message": {
+            "command": "notifyRequestResult",
+            "requestId": 4,
+            "resultCode": 0
+          }
+        },
+        {
+          "source_line": 3,
+          "direction": "in",
+          "message": {
+            "command": "notifyPlayerStatusChanged",
+            "duration": 0,
+            "playerState": "IDLE",
+            "progress": 0
+          }
+        },
+        {
+          "source_line": 4,
+          "direction": "in",
+          "message": {
+            "command": "notifyMediaChanged",
+            "mediaInfo": {
+              "itemId": "<ITEM_2>",
+              "mediaId": "<MEDIA_2>",
+              "mediaType": 0,
+              "metadata": {
+                "albumTitle": "<VALUE_REDACTED>",
+                "artists": [
+                  "<VALUE_REDACTED>"
+                ],
+                "duration": 227000,
+                "images": {
+                  "high": {
+                    "height": "<VALUE_REDACTED>",
+                    "url": "<VALUE_REDACTED>",
+                    "width": "<VALUE_REDACTED>"
+                  },
+                  "low": {
+                    "height": "<VALUE_REDACTED>",
+                    "url": "<VALUE_REDACTED>",
+                    "width": "<VALUE_REDACTED>"
+                  },
+                  "medium": {
+                    "height": "<VALUE_REDACTED>",
+                    "url": "<VALUE_REDACTED>",
+                    "width": "<VALUE_REDACTED>"
+                  }
+                },
+                "title": "<VALUE_REDACTED>"
+              },
+              "properties": {
+                "active": "<VALUE_REDACTED>",
+                "original_order": "<VALUE_REDACTED>",
+                "source_id": "<SOURCE_1>",
+                "source_type": "<VALUE_REDACTED>"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "reference": "windows",
+      "version": "2.43.2.0",
+      "source": "20261003T220658Z-m2-stage3-live/e22-windows-previous/decoded.jsonl",
+      "source_sha256": "ca49909d91b279a5261d08369baad715e9db88f8507690c082bf9e35928f7475",
+      "messages": [
+        {
+          "source_line": 1,
+          "direction": "out",
+          "message": {
+            "command": "previous",
+            "requestId": 5
+          }
+        },
+        {
+          "source_line": 2,
+          "direction": "in",
+          "message": {
+            "command": "notifyRequestResult",
+            "requestId": 5,
+            "resultCode": 0
+          }
+        },
+        {
+          "source_line": 3,
+          "direction": "in",
+          "message": {
+            "command": "notifyPlayerStatusChanged",
+            "duration": 0,
+            "playerState": "IDLE",
+            "progress": 0
+          }
+        },
+        {
+          "source_line": 4,
+          "direction": "in",
+          "message": {
+            "command": "notifyMediaChanged",
+            "mediaInfo": {
+              "itemId": "<ITEM_1>",
+              "mediaId": "<MEDIA_1>",
+              "mediaType": 0,
+              "metadata": {
+                "albumTitle": "<VALUE_REDACTED>",
+                "artists": [
+                  "<VALUE_REDACTED>",
+                  "<VALUE_REDACTED>"
+                ],
+                "duration": 408000,
+                "images": {
+                  "high": {
+                    "height": "<VALUE_REDACTED>",
+                    "url": "<VALUE_REDACTED>",
+                    "width": "<VALUE_REDACTED>"
+                  },
+                  "low": {
+                    "height": "<VALUE_REDACTED>",
+                    "url": "<VALUE_REDACTED>",
+                    "width": "<VALUE_REDACTED>"
+                  },
+                  "medium": {
+                    "height": "<VALUE_REDACTED>",
+                    "url": "<VALUE_REDACTED>",
+                    "width": "<VALUE_REDACTED>"
+                  }
+                },
+                "title": "<VALUE_REDACTED>"
+              },
+              "properties": {
+                "active": "<VALUE_REDACTED>",
+                "original_order": "<VALUE_REDACTED>",
+                "source_id": "<SOURCE_1>",
+                "source_type": "<VALUE_REDACTED>"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "reference": "windows",
+      "version": "2.43.2.0",
+      "source": "20261003T220658Z-m2-stage3-live/e22-windows-shuffle/decoded.jsonl",
+      "source_sha256": "754e5c940db699c982bb69a8a374f008ca1e33e3de721fd8102b7c51253f0eec",
+      "messages": [
+        {
+          "source_line": 1,
+          "direction": "out",
+          "message": {
+            "command": "setShuffle",
+            "requestId": 6,
+            "shuffle": true
+          }
+        },
+        {
+          "source_line": 2,
+          "direction": "in",
+          "message": {
+            "command": "notifyQueueItemsChanged",
+            "queueInfo": {
+              "maxAfterSize": 10,
+              "maxBeforeSize": 10,
+              "queueId": "<QUEUE_1>",
+              "repeatMode": "OFF",
+              "shuffled": true
+            },
+            "reason": "<VALUE_REDACTED>"
+          }
+        },
+        {
+          "source_line": 3,
+          "direction": "in",
+          "message": {
+            "command": "notifyRequestResult",
+            "requestId": 6,
+            "resultCode": 0
+          }
+        }
+      ]
+    },
+    {
+      "reference": "windows",
+      "version": "2.43.2.0",
+      "source": "20261003T220658Z-m2-stage3-live/e22-windows-repeat/decoded.jsonl",
+      "source_sha256": "07ce7ae4e50bfd7141ea04742d1894f05d737fc370e37fb27aa2fd4b5184bea2",
+      "messages": [
+        {
+          "source_line": 1,
+          "direction": "out",
+          "message": {
+            "command": "setRepeatMode",
+            "repeatMode": "ALL",
+            "requestId": 7
+          }
+        },
+        {
+          "source_line": 2,
+          "direction": "in",
+          "message": {
+            "command": "notifyQueueItemsChanged",
+            "queueInfo": {
+              "maxAfterSize": 10,
+              "maxBeforeSize": 10,
+              "queueId": "<QUEUE_1>",
+              "repeatMode": "ALL",
+              "shuffled": false
+            },
+            "reason": "<VALUE_REDACTED>"
+          }
+        },
+        {
+          "source_line": 3,
+          "direction": "in",
+          "message": {
+            "command": "notifyRequestResult",
+            "requestId": 7,
+            "resultCode": 0
+          }
+        }
+      ]
+    },
+    {
+      "reference": "windows",
+      "version": "2.43.2.0",
+      "source": "20261003T220658Z-m2-stage3-live/e22-windows-mute/decoded.jsonl",
+      "source_sha256": "3eda7479ed2869a91d94331247a1b0f3a0fa2582e97bfd1654cf4a4f7f2210a2",
+      "messages": [
+        {
+          "source_line": 1,
+          "direction": "out",
+          "message": {
+            "command": "setMute",
+            "mute": true,
+            "requestId": 10
+          }
+        },
+        {
+          "source_line": 2,
+          "direction": "out",
+          "message": {
+            "command": "setVolume",
+            "level": 0,
+            "requestId": 11
+          }
+        },
+        {
+          "source_line": 3,
+          "direction": "in",
+          "message": {
+            "command": "notifyRequestResult",
+            "requestId": 10,
+            "resultCode": 0
+          }
+        }
+      ]
+    },
+    {
+      "reference": "android",
+      "version": "2.212.0 (10016)",
+      "source": "20261003T220658Z-m2-stage3-live/e22-android-load/decoded.jsonl",
+      "source_sha256": "7a9d47819a877705b811d84f52795af658ff3fbdcdd9ff5bb12faad0c2ac41d8",
+      "messages": [
+        {
+          "source_line": 1,
+          "direction": "out",
+          "message": {
+            "autoplay": true,
+            "command": "loadCloudQueue",
+            "contentServerInfo": {
+              "authInfo": {
+                "headerAuth": "<CREDENTIAL_REDACTED>",
+                "oauthServerInfo": {
+                  "authInfo": {
+                    "oauthParameters": {
+                      "accessToken": "<CREDENTIAL_REDACTED>",
+                      "refreshToken": "<CREDENTIAL_REDACTED>"
+                    }
+                  },
+                  "formParameters": {
+                    "grant_type": "<VALUE_REDACTED>",
+                    "scope": "<VALUE_REDACTED>"
+                  },
+                  "serverUrl": "<VALUE_REDACTED>"
+                }
+              },
+              "queryParameters": {
+                "<UNREVIEWED_KEY_0>": "<VALUE_REDACTED>"
+              },
+              "serverUrl": "<VALUE_REDACTED>"
+            },
+            "currentMediaInfo": {
+              "customData": "{\"enableTrackRadio\":\"<VALUE_REDACTED>\",\"enableAudioNormalization\":\"<VALUE_REDACTED>\",\"countryCode\":\"<VALUE_REDACTED>\"}",
+              "itemId": "<ITEM_3>",
+              "mediaId": "<MEDIA_1>",
+              "mediaType": 0,
+              "metadata": {
+                "albumTitle": "<VALUE_REDACTED>",
+                "artists": [
+                  "<VALUE_REDACTED>",
+                  "<VALUE_REDACTED>"
+                ],
+                "duration": 408000,
+                "images": {
+                  "high": {
+                    "url": "<VALUE_REDACTED>"
+                  },
+                  "low": {
+                    "url": "<VALUE_REDACTED>"
+                  },
+                  "medium": {
+                    "url": "<VALUE_REDACTED>"
+                  }
+                },
+                "title": "<VALUE_REDACTED>"
+              }
+            },
+            "position": 0,
+            "queueInfo": {
+              "maxAfterSize": 10,
+              "maxBeforeSize": 10,
+              "queueId": "<QUEUE_2>",
+              "repeatMode": "OFF",
+              "shuffled": false
+            },
+            "queueServerInfo": {
+              "authInfo": {
+                "headerAuth": "<CREDENTIAL_REDACTED>"
+              },
+              "serverUrl": "<VALUE_REDACTED>"
+            },
+            "requestId": 1
+          }
+        },
+        {
+          "source_line": 2,
+          "direction": "in",
+          "message": {
+            "command": "notifyPlayerStatusChanged",
+            "duration": 0,
+            "playerState": "IDLE",
+            "progress": 0
+          }
+        },
+        {
+          "source_line": 3,
+          "direction": "in",
+          "message": {
+            "command": "notifyQueueChanged",
+            "queueInfo": {
+              "maxAfterSize": 10,
+              "maxBeforeSize": 10,
+              "queueId": "<QUEUE_2>",
+              "repeatMode": "OFF",
+              "shuffled": false
+            }
+          }
+        },
+        {
+          "source_line": 4,
+          "direction": "out",
+          "message": {
+            "command": "refreshQueue",
+            "queueId": "<QUEUE_2>",
+            "requestId": 2
+          }
+        },
+        {
+          "source_line": 5,
+          "direction": "in",
+          "message": {
+            "command": "notifyRequestResult",
+            "requestId": 1,
+            "resultCode": 1003
+          }
+        },
+        {
+          "source_line": 6,
+          "direction": "in",
+          "message": {
+            "command": "notifyMediaChanged",
+            "mediaInfo": {
+              "customData": "{\"enableTrackRadio\":\"<VALUE_REDACTED>\",\"enableAudioNormalization\":\"<VALUE_REDACTED>\",\"countryCode\":\"<VALUE_REDACTED>\"}",
+              "itemId": "<ITEM_3>",
+              "mediaId": "<MEDIA_1>",
+              "mediaType": 0,
+              "metadata": {
+                "albumTitle": "<VALUE_REDACTED>",
+                "artists": [
+                  "<VALUE_REDACTED>",
+                  "<VALUE_REDACTED>"
+                ],
+                "duration": 408000,
+                "images": {
+                  "high": {
+                    "url": "<VALUE_REDACTED>"
+                  },
+                  "low": {
+                    "url": "<VALUE_REDACTED>"
+                  },
+                  "medium": {
+                    "url": "<VALUE_REDACTED>"
+                  }
+                },
+                "title": "<VALUE_REDACTED>"
+              }
+            }
+          }
+        },
+        {
+          "source_line": 13,
+          "direction": "in",
+          "message": {
+            "command": "notifyDeviceStatusChanged",
+            "volume": {
+              "level": 0.14,
+              "mute": false
+            }
+          }
+        }
+      ]
+    },
+    {
+      "reference": "android",
+      "version": "2.212.0 (10016)",
+      "source": "20261003T220658Z-m2-stage3-live/e22-android-seek/decoded.jsonl",
+      "source_sha256": "393e266133c8e9523d4505b6981d44f051a82e4cf9fd8fe9511c8cc1664a3694",
+      "messages": [
+        {
+          "source_line": 3,
+          "direction": "out",
+          "message": {
+            "command": "seek",
+            "position": 181297,
+            "requestId": 6
+          }
+        },
+        {
+          "source_line": 4,
+          "direction": "in",
+          "message": {
+            "command": "notifyRequestResult",
+            "requestId": 6,
+            "resultCode": 0
+          }
+        },
+        {
+          "source_line": 5,
+          "direction": "in",
+          "message": {
+            "command": "notifyPlayerStatusChanged",
+            "duration": 408000,
+            "playerState": "PAUSED",
+            "progress": 181297
+          }
+        }
+      ]
+    },
+    {
+      "reference": "android",
+      "version": "2.212.0 (10016)",
+      "source": "20261003T220658Z-m2-stage3-live/e22-android-shuffle/decoded.jsonl",
+      "source_sha256": "ca09e38ef42195203777c8581731252a9fd0fbc381a5773d6cd3798fbaa2dbb9",
+      "messages": [
+        {
+          "source_line": 1,
+          "direction": "out",
+          "message": {
+            "command": "setShuffle",
+            "requestId": 9,
+            "shuffle": true
+          }
+        },
+        {
+          "source_line": 2,
+          "direction": "in",
+          "message": {
+            "command": "notifyQueueItemsChanged",
+            "queueInfo": {
+              "maxAfterSize": 10,
+              "maxBeforeSize": 10,
+              "queueId": "<QUEUE_2>",
+              "repeatMode": "OFF",
+              "shuffled": true
+            },
+            "reason": "<VALUE_REDACTED>"
+          }
+        },
+        {
+          "source_line": 3,
+          "direction": "in",
+          "message": {
+            "command": "notifyRequestResult",
+            "requestId": 9,
+            "resultCode": 0
+          }
+        }
+      ]
+    },
+    {
+      "reference": "android",
+      "version": "2.212.0 (10016)",
+      "source": "20261003T220658Z-m2-stage3-live/e22-android-repeat/decoded.jsonl",
+      "source_sha256": "33068736041b8aa705408ba8d62f99533cc5ca19a4167c3d6629c948ef618edc",
+      "messages": [
+        {
+          "source_line": 3,
+          "direction": "out",
+          "message": {
+            "command": "setRepeatMode",
+            "repeatMode": "ALL",
+            "requestId": 10
+          }
+        },
+        {
+          "source_line": 4,
+          "direction": "in",
+          "message": {
+            "command": "notifyQueueItemsChanged",
+            "queueInfo": {
+              "maxAfterSize": 10,
+              "maxBeforeSize": 10,
+              "queueId": "<QUEUE_2>",
+              "repeatMode": "ALL",
+              "shuffled": false
+            },
+            "reason": "<VALUE_REDACTED>"
+          }
+        },
+        {
+          "source_line": 5,
+          "direction": "in",
+          "message": {
+            "command": "notifyRequestResult",
+            "requestId": 10,
+            "resultCode": 0
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,157 @@
+{
+  "classification": "observed sanitized schema excerpts; probe vs official origin explicit",
+  "receiver": "WiiM Amp Pro / 5.2.830031",
+  "scope": "One message per selected command; not an event-sequence record",
+  "messages": [
+    {
+      "source": "20261003T165020Z-m2-stage2-core/e5-queue-select/decoded.jsonl",
+      "source_line": 1,
+      "source_sha256": "966b54d3571b7a6d08ab05b6bd7e97bf935eb90da408535c61ebcd33bc9ff715",
+      "reference": "Android2.212.0",
+      "direction": "out",
+      "message": {
+        "command": "selectQueueItem",
+        "mediaInfo": {
+          "customData": "{\"enableTrackRadio\":\"<VALUE_REDACTED>\",\"enableAudioNormalization\":\"<VALUE_REDACTED>\",\"countryCode\":\"<VALUE_REDACTED>\"}",
+          "itemId": "<ITEM_1>",
+          "mediaId": "<MEDIA_1>",
+          "mediaType": 0,
+          "metadata": {
+            "albumTitle": "<VALUE_REDACTED>",
+            "artists": [
+              "<VALUE_REDACTED>"
+            ],
+            "duration": 227000,
+            "images": {
+              "high": {
+                "url": "<VALUE_REDACTED>"
+              },
+              "low": {
+                "url": "<VALUE_REDACTED>"
+              },
+              "medium": {
+                "url": "<VALUE_REDACTED>"
+              }
+            },
+            "title": "<VALUE_REDACTED>"
+          }
+        },
+        "requestId": 5
+      }
+    },
+    {
+      "source": "20261003T165020Z-m2-stage2-core/e15-disconnect/decoded.jsonl",
+      "source_line": 1,
+      "source_sha256": "c4505cd91098948961d15338555ae7cdbd9ef4a39a6de7e78117272449d585dc",
+      "reference": "Android2.212.0",
+      "direction": "out",
+      "message": {
+        "command": "endSession",
+        "sessionId": "<SESSION_1>",
+        "stopCasting": true
+      }
+    },
+    {
+      "source": "20261003T165020Z-m2-stage2-core/e15-disconnect/decoded.jsonl",
+      "source_line": 2,
+      "source_sha256": "c4505cd91098948961d15338555ae7cdbd9ef4a39a6de7e78117272449d585dc",
+      "reference": "Android2.212.0",
+      "direction": "in",
+      "message": {
+        "command": "notifySessionEnded",
+        "sessionId": "<SESSION_1>",
+        "suspended": false
+      }
+    },
+    {
+      "source": "20261003T232831Z-m2-stage3c/e15-resume-loaded/valid-raw.jsonl",
+      "source_line": 1,
+      "source_sha256": "1d0f59f42ba6b73ae808545db38b7fb0f9024f697c9f9b00112111aaba952da2",
+      "reference": "probe using Windows static schema",
+      "direction": "out",
+      "message": {
+        "command": "resumeSession",
+        "sessionId": "<SESSION_2>"
+      }
+    },
+    {
+      "source": "20261003T232831Z-m2-stage3c/e15-resume-loaded/valid-raw.jsonl",
+      "source_line": 2,
+      "source_sha256": "1d0f59f42ba6b73ae808545db38b7fb0f9024f697c9f9b00112111aaba952da2",
+      "reference": "probe using Windows static schema",
+      "direction": "in",
+      "message": {
+        "command": "notifySessionResumed",
+        "sessionId": "<SESSION_2>"
+      }
+    },
+    {
+      "source": "20261003T232831Z-m2-stage3c/e15-resume-loaded/invalid-raw.jsonl",
+      "source_line": 2,
+      "source_sha256": "b88f9961fe361e9533574338b523a28e1f939d9013549c56f142cea2f0e25ed7",
+      "reference": "probe using Windows static schema",
+      "direction": "in",
+      "message": {
+        "command": "notifySessionError",
+        "errorCode": 1102,
+        "requestedCommand": "<VALUE_REDACTED>"
+      }
+    },
+    {
+      "source": "20261004T002549Z-m2-stage3d/e9-idle/probe/raw.jsonl",
+      "source_line": 7,
+      "source_sha256": "7f14b233c48a270e6a249250f336f9cfaef8e0983daa59f8d64a9becb514f015",
+      "reference": "probe using Windows static schema",
+      "direction": "out",
+      "message": {
+        "command": "stop",
+        "requestId": 1
+      }
+    },
+    {
+      "source": "20261004T002549Z-m2-stage3d/e22-windows-queue-select-play/decoded.jsonl",
+      "source_line": 5,
+      "source_sha256": "713faa0c065b811158634582b538761936a8153c9a765ebe734aaf565a33cd65",
+      "reference": "Windows2.43.2.0",
+      "direction": "out",
+      "message": {
+        "command": "selectQueueItem",
+        "mediaInfo": {
+          "itemId": "<ITEM_2>",
+          "mediaId": "<MEDIA_2>",
+          "mediaType": 0,
+          "metadata": {
+            "albumTitle": "<VALUE_REDACTED>",
+            "artists": [
+              "<VALUE_REDACTED>"
+            ],
+            "duration": 188000,
+            "images": {
+              "high": {
+                "height": "<VALUE_REDACTED>",
+                "url": "<VALUE_REDACTED>",
+                "width": "<VALUE_REDACTED>"
+              },
+              "low": {
+                "height": "<VALUE_REDACTED>",
+                "url": "<VALUE_REDACTED>",
+                "width": "<VALUE_REDACTED>"
+              },
+              "medium": {
+                "height": "<VALUE_REDACTED>",
+                "url": "<VALUE_REDACTED>",
+                "width": "<VALUE_REDACTED>"
+              }
+            },
+            "title": "<VALUE_REDACTED>"
+          }
+        },
+        "policy": {
+          "canNext": "<VALUE_REDACTED>",
+          "canPrevious": "<VALUE_REDACTED>"
+        },
+        "requestId": 8
+      }
+    }
+  ]
+}
