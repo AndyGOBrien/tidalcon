@@ -124,10 +124,15 @@ pub fn apply(state: &mut State, msg: &Incoming) -> bool;   // true if state chan
 `apply` replaces the matching part wholesale for PlayerStatus/Media/Queue/Device;
 `SessionEnded` sets `Closed(SessionEnded)`; everything else returns false. A player
 status of IDLE does **not** clear media or queue (no observation says it does).
+A `Queue` whose `queue_id` differs from the stored one (stored `Some`) clears `media`
+to `None` until the next media message (§11.2); a first queue or the same id does not.
+`Closed(_)` is final: `apply` never overwrites an existing `Closed(reason)` (e.g.
+`SessionEnded` after `Closed(Detached)` returns false and leaves it).
 
 **Tests:** the four snapshot orders of §8.3 produce identical final state where the
 same messages are involved; partial snapshot leaves other parts `None`; duplicate
-message returns false; media replacement drops absent optional fields; SessionEnded.
+message returns false; media replacement drops absent optional fields; SessionEnded;
+queue id change clears media (first/same id does not); Closed is final.
 
 ### Task 3: `discovery`
 

@@ -18,13 +18,18 @@ impl Default for State { fn default() -> State { State::new() } }
 
 /// Applies one notification; returns true if the state changed.
 /// Each notification replaces its whole part (§10.3, §11.2); IDLE clears nothing.
+/// A new queue id clears media until the next media message (§11.2). `Closed` is final.
 pub fn apply(state: &mut State, msg: &Incoming) -> bool {
     fn set<T: PartialEq>(part: &mut T, new: T) -> bool { if *part == new { false } else { *part = new; true } }
     match msg {
         Incoming::PlayerStatus(p) => set(&mut state.player, Some(p.clone())),
         Incoming::Media(m) => set(&mut state.media, Some(m.clone())),
-        Incoming::Queue(q) => set(&mut state.queue, Some(q.clone())),
+        Incoming::Queue(q) => {
+            if state.queue.as_ref().is_some_and(|old| old.queue_id != q.queue_id) { state.media = None; }
+            set(&mut state.queue, Some(q.clone()))
+        }
         Incoming::Device(d) => set(&mut state.device, Some(d.clone())),
+        Incoming::SessionEnded if matches!(state.connection, Connection::Closed(_)) => false,
         Incoming::SessionEnded => set(&mut state.connection, Connection::Closed(CloseReason::SessionEnded)),
         _ => false,
     }
@@ -110,5 +115,26 @@ mod tests {
         assert_eq!(s.connection, Connection::Closed(CloseReason::SessionEnded));
         assert!(s.device.is_some());
         assert!(!apply(&mut s, &Incoming::SessionEnded));
+    }
+
+    #[test]
+    fn queue_change_clears_media() {
+        // First queue and same queue id keep media; a new queue id clears it (§11.2).
+        let mut s = run(&[MEDIA, QUEUE]);
+        assert!(s.media.is_some());
+        assert!(apply(&mut s, &parse(&QUEUE.replace("\"OFF\"", "\"ALL\""))));
+        assert!(s.media.is_some());
+        assert!(apply(&mut s, &parse(&QUEUE.replace("q-1", "q-2"))));
+        assert_eq!(s.queue.as_ref().unwrap().queue_id, "q-2");
+        assert_eq!(s.media, None);
+        assert!(apply(&mut s, &parse(MEDIA)));
+        assert!(s.media.is_some());
+    }
+
+    #[test]
+    fn closed_is_final() {
+        let mut s = State { connection: Connection::Closed(CloseReason::Detached), ..State::new() };
+        assert!(!apply(&mut s, &Incoming::SessionEnded));
+        assert_eq!(s.connection, Connection::Closed(CloseReason::Detached));
     }
 }
