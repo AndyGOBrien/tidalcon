@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Line-coverage gate (docs/plan.md, Task 7): 100% for protocol.rs, state.rs, session.rs and
+# transport.rs; >=90% for the crate; discovery.rs may miss only lines inside `discover`.
+# Every cargo invocation runs on at most four CPUs via run-limited.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+limited=(/home/andyo/.local/bin/run-limited env CARGO_BUILD_JOBS=4)
+out=target/coverage
+mkdir -p "$out"
+"${limited[@]}" cargo llvm-cov --all-features -j 4 --json --summary-only --output-path "$out/summary.json" -- --test-threads=4
+# Same profile data, no rebuild: per-line hits for the discovery.rs rule.
+"${limited[@]}" cargo llvm-cov report --lcov --output-path "$out/lcov.info"
+python3 -I - "$out/summary.json" "$out/lcov.info" crates/tidalcon/src/discovery.rs <<'EOF'
+import json, re, sys
+summary, lcov, discovery = sys.argv[1:]
+data = json.load(open(summary))["data"][0]
+files = {f["filename"].rsplit("/src/", 1)[-1]: f["summary"]["lines"] for f in data["files"] if "/crates/tidalcon/src/" in f["filename"]}
+ok = True
+def fail(msg):
+    global ok
+    ok = False
+    print("FAIL:", msg)
+print(f"{'file':<14}{'lines':>7}{'missed':>8}{'cover':>9}")
+for name, l in sorted(files.items()):
+    print(f"{name:<14}{l['count']:>7}{l['count'] - l['covered']:>8}{l['percent']:>8.2f}%")
+total = data["totals"]["lines"]
+print(f"{'TOTAL':<14}{total['count']:>7}{total['count'] - total['covered']:>8}{total['percent']:>8.2f}%")
+for name in ["protocol.rs", "state.rs", "session.rs", "transport.rs"]:
+    l = files.get(name)
+    if l is None: fail(f"{name}: no coverage data")
+    elif l["covered"] != l["count"]: fail(f"{name}: {l['count'] - l['covered']} line(s) not covered")
+if total["percent"] < 90: fail(f"total {total['percent']:.2f}% < 90%")
+# `discover`: from its signature to the closing brace at column 0.
+src = open(discovery).read().splitlines()
+start = next(i for i, s in enumerate(src, 1) if s.startswith("pub async fn discover("))
+end = next(i for i, s in enumerate(src, 1) if i > start and s == "}")
+missed, current = [], None
+for line in open(lcov).read().splitlines():
+    if line.startswith("SF:"): current = line[3:]
+    elif current and current.endswith("/crates/tidalcon/src/discovery.rs") and (m := re.match(r"DA:(\d+),(\d+)", line)) and m[2] == "0":
+        missed.append(int(m[1]))
+outside = [n for n in missed if not start <= n <= end]
+if outside: fail(f"discovery.rs: line(s) outside `discover` not covered: {outside}")
+print("coverage gate:", "PASS" if ok else "FAIL")
+sys.exit(0 if ok else 1)
+EOF

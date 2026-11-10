@@ -169,6 +169,30 @@ mod tests {
     }
 
     #[test]
+    fn json11_separates_array_items_too() {
+        let mut out = Vec::new();
+        json!({"a": [1, 2, 3]}).serialize(&mut serde_json::Serializer::with_formatter(&mut out, Json11)).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), r#"{"a": [1, 2, 3]}"#);
+    }
+
+    #[test]
+    fn debug_shows_each_variant() {
+        let commands = [(Command::Play { request_id: 1 }, "Play { request_id: 1 }"), (Command::Pause { request_id: 2 }, "Pause { request_id: 2 }"),
+            (Command::Next { request_id: 3 }, "Next { request_id: 3 }"), (Command::Previous { request_id: 4 }, "Previous { request_id: 4 }"),
+            (Command::Seek { position_ms: 9, request_id: 5 }, "Seek { position_ms: 9, request_id: 5 }"),
+            (Command::SetVolume { level: 0.5, request_id: 6 }, "SetVolume { level: 0.5, request_id: 6 }"),
+            (Command::SetMute { mute: true, request_id: 7 }, "SetMute { mute: true, request_id: 7 }")];
+        for (c, want) in commands { assert_eq!(format!("{c:?}"), want); }
+        let player = PlayerStatus { state: PlayerState::Paused, progress_ms: 1, duration_ms: 2 };
+        let media = Media { item_id: "i".into(), media_id: "m".into(), title: None, artists: vec![], album: None, duration_ms: None, image_url: None };
+        let queue = QueueRef { queue_id: "q".into(), repeat_mode: "OFF".into(), shuffled: false };
+        let incoming = [(Incoming::SessionError { code: Some(1102) }, "SessionError { code: Some(1102) }".to_owned()),
+            (Incoming::PlayerStatus(player.clone()), format!("PlayerStatus({player:?})")), (Incoming::Media(media.clone()), format!("Media({media:?})")),
+            (Incoming::Queue(queue.clone()), format!("Queue({queue:?})")), (Incoming::Unknown, "Unknown".to_owned())];
+        for (m, want) in incoming { assert_eq!(format!("{m:?}"), want); }
+    }
+
+    #[test]
     fn start_session_debug_redacts_user_id() {
         let s = format!("{:?}", Command::StartSession { user_id: "12345".into() });
         assert!(!s.contains("12345"), "{s}");

@@ -50,7 +50,7 @@ async fn attach_to_default_sim() {
 
 #[tokio::test]
 async fn joined_false() {
-    let sim = SimReceiver::start(SimConfig { joined: false, session_id: "fake-sid-2".into(), snapshot: vec![device(0.2)] }).await;
+    let sim = SimReceiver::start(SimConfig { joined: false, session_id: "fake-sid-2".into(), snapshot: vec![device(0.2)], tls12_only: false }).await;
     let session = Session::attach(sim.addr(), sim.pin(), USER).await.unwrap();
     assert!(!session.joined());
     assert_eq!(session.session_id(), "fake-sid-2");
@@ -353,4 +353,68 @@ async fn admission_snapshot_is_the_current_state() {
     let b = Session::attach(sim.addr(), sim.pin(), USER).await.unwrap();
     let state = wait_for(&b, |s| parts(s) == [true; 4]).await; // the player status comes last
     assert_eq!(state.player.unwrap().state, PlayerState::Paused);
+}
+
+#[tokio::test]
+async fn tls12_only_receiver_attaches() {
+    let sim = SimReceiver::start(SimConfig { tls12_only: true, ..SimConfig::default() }).await;
+    assert_eq!(tidalcon::enroll(sim.addr()).await.unwrap(), sim.pin());
+    let session = Session::attach(sim.addr(), sim.pin(), USER).await.unwrap();
+    assert!(session.joined());
+    wait_for(&session, |s| parts(s) == [true; 4]).await;
+}
+
+#[tokio::test]
+async fn unanswered_upgrade_is_a_websocket_error() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    sim.answer_upgrades(false);
+    let attached = tokio::time::timeout(WAIT, Session::attach(sim.addr(), sim.pin(), USER)).await.expect("bounded");
+    assert!(matches!(attached, Err(Error::WebSocket)), "{attached:?}");
+    assert_eq!(sim.upgrades(), 0);
+}
+
+#[tokio::test]
+async fn reset_during_the_start_session_write_is_a_websocket_error() {
+    // The sim does not read, so the oversized write blocks; dropping the connection with its bytes
+    // unread resets it, and the blocked write fails.
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    sim.stop_reading();
+    let user = "1".repeat(16 << 20);
+    let options = Options { admission_timeout: Duration::from_secs(4), ..Options::default() };
+    let (addr, pin) = (sim.addr(), sim.pin());
+    let attach = tokio::spawn(async move { Session::attach_with(addr, pin, &user, options).await });
+    until(|| sim.upgrades() == 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    sim.drop_connections();
+    let attached = tokio::time::timeout(WAIT, attach).await.expect("bounded").unwrap();
+    assert!(matches!(attached, Err(Error::WebSocket)), "{attached:?}");
+}
+
+#[tokio::test]
+async fn admission_ignores_pings_and_keeps_state_sent_before_the_start() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let attach = during_admission(&sim, Options::default(), || { sim.ping(); sim.broadcast(device(0.5)); sim.broadcast(started()); }).await;
+    let session = tokio::time::timeout(WAIT, attach).await.expect("bounded").unwrap().unwrap();
+    assert_eq!(session.session_id(), "fake-sid-3");
+    assert_eq!(session.state().borrow().device.as_ref().map(|d| d.level), Some(0.5));
+}
+
+#[tokio::test]
+async fn session_ended_during_admission_is_reported() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let attach = during_admission(&sim, Options::default(), || sim.end_session()).await;
+    let attached = tokio::time::timeout(WAIT, attach).await.expect("bounded").unwrap();
+    assert!(matches!(attached, Err(Error::SessionEnded)), "{attached:?}");
+    until(|| sim.closes() == 1).await;
+}
+
+#[tokio::test]
+async fn a_ping_from_the_receiver_changes_nothing() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let session = Session::attach(sim.addr(), sim.pin(), USER).await.unwrap();
+    wait_for(&session, |s| parts(s) == [true; 4]).await;
+    sim.ping();
+    sim.broadcast(device(0.5));
+    let state = wait_for(&session, |s| s.device.as_ref().is_some_and(|d| d.level == 0.5)).await;
+    assert_eq!(state.connection, Connection::Attached);
 }

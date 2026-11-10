@@ -115,6 +115,34 @@ mod tests {
         assert_eq!(select(vec![]).unwrap(), vec![]);
     }
 
+    /// `discover` for real, but only in an empty network namespace (`unshare -rn`: a new user and
+    /// network namespace holding nothing but a down loopback), so no packet can leave the machine.
+    /// The test re-runs itself there, and fails without `unshare` or unprivileged user namespaces.
+    #[tokio::test]
+    async fn discover_in_an_empty_network_namespace() {
+        const NAME: &str = "discovery::tests::discover_in_an_empty_network_namespace";
+        if std::env::var_os("TIDALCON_EMPTY_NETNS").is_some() {
+            let dev = std::fs::read_to_string("/proc/self/net/dev").unwrap();
+            let interfaces: Vec<_> = dev.lines().skip(2).filter_map(|l| Some(l.split_once(':')?.0.trim())).collect();
+            assert_eq!(interfaces, ["lo"], "refusing to browse outside an empty network namespace");
+            assert_eq!(discover(Duration::from_millis(100)).await.unwrap(), vec![]);
+            return;
+        }
+        use std::process::{Command, Stdio};
+        let usable = Command::new("unshare").args(["-rn", "true"]).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+        assert!(usable, "this test needs `unshare -rn` (util-linux, unprivileged user namespaces)");
+        let mut child = Command::new("unshare").arg("-rn").arg(std::env::current_exe().unwrap()).args(["--exact", NAME, "--test-threads=1"])
+            .env("TIDALCON_EMPTY_NETNS", "1").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() >= deadline { let _ = child.kill(); panic!("child did not finish within 10 s") }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&out.stderr));
+    }
+
     #[tokio::test]
     async fn overflowing_timeout_is_invalid_before_any_daemon() {
         assert!(matches!(discover(Duration::MAX).await, Err(Error::InvalidArgument)));

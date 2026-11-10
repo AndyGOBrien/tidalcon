@@ -20,10 +20,14 @@ use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::Message;
 
 #[derive(Clone)]
-pub struct SimConfig { pub joined: bool, pub session_id: String, pub snapshot: Vec<Value> }
+pub struct SimConfig {
+    pub joined: bool, pub session_id: String, pub snapshot: Vec<Value>,
+    /// Offer TLS 1.2 only, so controllers verify a TLS 1.2 handshake signature (default: 1.2 and 1.3).
+    pub tls12_only: bool,
+}
 
 impl Default for SimConfig {
-    /// Joined session "1"; snapshot: queue, device (0.14, unmuted), media, player PAUSED 1000/200000.
+    /// Joined session "1"; snapshot: queue, device (0.14, unmuted), media, player PAUSED 1000/200000; TLS 1.2 and 1.3.
     fn default() -> SimConfig {
         SimConfig { joined: true, session_id: "1".into(), snapshot: vec![
             json!({"command": "notifyQueueChanged", "queueInfo": {"maxAfterSize": 10, "maxBeforeSize": 10, "queueId": "sim-queue-1", "repeatMode": "OFF", "shuffled": false}}),
@@ -31,14 +35,14 @@ impl Default for SimConfig {
             json!({"command": "notifyMediaChanged", "mediaInfo": {"itemId": "sim-item-1", "mediaId": "1",
                 "metadata": {"albumTitle": "Sim Album", "artists": ["Sim Artist"], "duration": 200000, "title": "Sim Title"}}}),
             json!({"command": "notifyPlayerStatusChanged", "duration": 200000, "playerState": "PAUSED", "progress": 1000}),
-        ] }
+        ], tls12_only: false }
     }
 }
 
-/// Shows only `joined` and the snapshot length: never the session id or payloads.
+/// Shows only `joined`, the snapshot length and `tls12_only`: never the session id or payloads.
 impl fmt::Debug for SimConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SimConfig").field("joined", &self.joined).field("snapshot_len", &self.snapshot.len()).finish_non_exhaustive()
+        f.debug_struct("SimConfig").field("joined", &self.joined).field("snapshot_len", &self.snapshot.len()).field("tls12_only", &self.tls12_only).finish_non_exhaustive()
     }
 }
 
@@ -109,7 +113,7 @@ impl Playback {
 }
 
 struct Shared {
-    config: SimConfig, admit: AtomicBool, reading: AtomicBool, ignore_pings: AtomicBool, fault: Mutex<Option<Fault>>, playback: Mutex<Playback>,
+    config: SimConfig, upgrade: AtomicBool, admit: AtomicBool, reading: AtomicBool, ignore_pings: AtomicBool, fault: Mutex<Option<Fault>>, playback: Mutex<Playback>,
     received: Mutex<Vec<Value>>, upgrades: AtomicUsize, app_bytes: AtomicUsize, finished: AtomicUsize, closes: AtomicUsize,
     /// Outgoing channel of every upgraded connection; its task writes whatever arrives in order.
     outgoing: Mutex<Vec<Outgoing>>,
@@ -146,13 +150,14 @@ impl SimReceiver {
     pub async fn start(config: SimConfig) -> SimReceiver {
         let (cert, key) = certificate();
         let pin = Pin(Sha256::digest(&cert).into());
+        let versions: &[_] = if config.tls12_only { &[&rustls::version::TLS12] } else { rustls::DEFAULT_VERSIONS };
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions().expect("ring supports the default versions")
+            .with_protocol_versions(versions).expect("ring supports TLS 1.2 and 1.3")
             .with_no_client_auth().with_single_cert(vec![cert], key).expect("rcgen key matches its certificate");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
         let addr = listener.local_addr().expect("bound address");
         let playback = Mutex::new(Playback { snapshot: config.snapshot.clone(), items: 1 });
-        let shared = Arc::new(Shared { config, admit: AtomicBool::new(true), reading: AtomicBool::new(true), ignore_pings: AtomicBool::new(false), fault: Mutex::default(), playback, received: Mutex::default(), upgrades: AtomicUsize::new(0), app_bytes: AtomicUsize::new(0),
+        let shared = Arc::new(Shared { config, upgrade: AtomicBool::new(true), admit: AtomicBool::new(true), reading: AtomicBool::new(true), ignore_pings: AtomicBool::new(false), fault: Mutex::default(), playback, received: Mutex::default(), upgrades: AtomicUsize::new(0), app_bytes: AtomicUsize::new(0),
             finished: AtomicUsize::new(0), closes: AtomicUsize::new(0), outgoing: Mutex::default(), held: Mutex::default() });
         let task = tokio::spawn(serve(listener, TlsAcceptor::from(Arc::new(tls)), shared.clone())).abort_handle();
         SimReceiver { addr, pin, shared, task }
@@ -174,6 +179,9 @@ impl SimReceiver {
         playback.record(&message);
         self.shared.send(|_| true, &[message]);
     }
+    /// `false`: drop each new connection once its TLS handshake is done, without answering the
+    /// WebSocket upgrade.
+    pub fn answer_upgrades(&self, answer: bool) { self.shared.upgrade.store(answer, Ordering::SeqCst); }
     /// `false`: stay silent on `startSession` (no `notifySessionStarted`, no snapshot).
     pub fn answer_admission(&self, answer: bool) { self.shared.admit.store(answer, Ordering::SeqCst); }
     /// Close frames received from controllers.
@@ -188,6 +196,8 @@ impl SimReceiver {
     pub fn send_close(&self) { self.shared.post(|_| true, &[Out::CloseAndHold]); }
     /// While set, Ping frames from controllers are discarded unread, so none is answered.
     pub fn ignore_pings(&self, ignore: bool) { self.shared.ignore_pings.store(ignore, Ordering::SeqCst); }
+    /// Sends a Ping frame (empty payload) to every connected controller.
+    pub fn ping(&self) { self.shared.post(|_| true, &[Out::Send(Message::Ping(Default::default()))]); }
     /// Drops every controller connection without a Close frame.
     pub fn drop_connections(&self) { self.shared.post(|_| true, &[Out::Drop]); }
     /// Broadcasts `notifySessionEnded`.
@@ -222,6 +232,7 @@ async fn connection(acceptor: TlsAcceptor, tcp: TcpStream, shared: Arc<Shared>) 
 
 async fn handle(acceptor: TlsAcceptor, tcp: TcpStream, shared: &Arc<Shared>) {
     let Ok(tls) = acceptor.accept(tcp).await else { return };
+    if !shared.upgrade.load(Ordering::SeqCst) { return }
     let Ok(mut ws) = tokio_tungstenite::accept_async(Counted { inner: tls, shared: shared.clone(), upgraded: false, raw: Vec::new(), ready: Vec::new() }).await else { return };
     ws.get_mut().upgraded = true;
     shared.upgrades.fetch_add(1, Ordering::SeqCst);
@@ -383,11 +394,20 @@ mod tests {
     }
 
     #[test]
+    fn unknown_commands_change_nothing() {
+        let mut playback = Playback { snapshot: SimConfig::default().snapshot, items: 1 };
+        for command in [json!({"command": "endSession", "requestId": 1}), json!({"requestId": 2}), json!({"command": "setVolume", "requestId": 3})] {
+            assert!(playback.command(&command).is_none(), "{command}");
+        }
+        assert_eq!(playback.snapshot, SimConfig::default().snapshot);
+    }
+
+    #[test]
     fn config_debug_hides_session_id_and_snapshot() {
-        let config = SimConfig { joined: false, session_id: "fake-sid-90210".into(), snapshot: vec![json!({"command": "notifyX", "secret": "snapshot-marker-31337"}), json!({})] };
+        let config = SimConfig { joined: false, session_id: "fake-sid-90210".into(), snapshot: vec![json!({"command": "notifyX", "secret": "snapshot-marker-31337"}), json!({})], tls12_only: true };
         for text in [format!("{config:?}"), format!("{config:#?}")] {
             assert!(!text.contains("90210") && !text.contains("31337") && !text.contains("notifyX"), "{text}");
-            assert!(text.contains("joined: false") && text.contains('2'), "{text}");
+            assert!(text.contains("joined: false") && text.contains('2') && text.contains("tls12_only: true"), "{text}");
         }
     }
 }
