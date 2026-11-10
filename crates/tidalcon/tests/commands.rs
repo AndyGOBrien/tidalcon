@@ -37,7 +37,6 @@ async fn setup() -> (SimReceiver, Session) {
 fn commands(sim: &SimReceiver) -> Vec<Value> { sim.received().into_iter().filter(|m| m["command"] != "startSession").collect() }
 
 fn playing(s: &State) -> bool { s.player.as_ref().is_some_and(|p| p.state == PlayerState::Playing) }
-fn paused(s: &State) -> bool { s.player.as_ref().is_some_and(|p| p.state == PlayerState::Paused) }
 
 #[tokio::test]
 async fn each_command_settles_and_sends_the_documented_json() {
@@ -144,20 +143,39 @@ async fn malformed_json_and_unknown_notifications_do_not_disturb() {
 
 #[tokio::test]
 async fn target_seen_before_the_result_is_latched() {
-    // A longer timeout here only so that the late result (300 ms) is far from the deadline on a loaded machine.
     let sim = SimReceiver::start(SimConfig::default()).await;
-    let a = attach(&sim, Duration::from_secs(2)).await;
+    // A's deadline is far away, so only the latch can make its outcome Confirmed.
+    let a = attach(&sim, Duration::from_secs(3)).await;
     let b = attach(&sim, TIMEOUT).await;
-    sim.fault(Fault::LateResult(Duration::from_millis(300)));
-    let other = async {
-        wait_for(&a, paused).await;
-        // another controller resumes before A's result arrives
+    sim.fault(Fault::HeldResult);
+    let mut pause = std::pin::pin!(a.pause());
+    let others = async {
+        // A's pause is registered and on the wire; the sim answers it with nothing yet.
+        bounded(async { while commands(&sim).is_empty() { tokio::time::sleep(Duration::from_millis(5)).await } }).await;
+        // B supplies the PAUSED A is waiting for, then overwrites it.
+        assert_eq!(b.pause().await.unwrap(), Outcome::Confirmed);
         assert_eq!(b.play().await.unwrap(), Outcome::Confirmed);
         wait_for(&a, playing).await;
     };
-    let (outcome, ()) = bounded(async { tokio::join!(a.pause(), other) }).await;
-    assert_eq!(outcome.unwrap(), Outcome::Confirmed);
+    bounded(async { tokio::select! { outcome = &mut pause => panic!("A settled before its result: {outcome:?}"), () = others => {} } }).await;
     assert!(playing(&a.state().borrow()));
+    sim.release();
+    assert_eq!(bounded(pause).await.unwrap(), Outcome::Confirmed);
+    assert!(playing(&a.state().borrow()), "Confirmed although the mirror has moved on");
+    assert_eq!(commands(&sim).iter().map(|m| m["command"].as_str().unwrap()).collect::<Vec<_>>(), ["pause", "pause", "play"]);
+}
+
+#[tokio::test]
+async fn next_never_repeats_the_configured_item_id() {
+    let mut config = SimConfig::default();
+    config.snapshot[2]["mediaInfo"]["itemId"] = "sim-item-2".into();
+    let sim = SimReceiver::start(config).await;
+    let s = attach(&sim, TIMEOUT).await;
+    assert_eq!(bounded(s.next()).await.unwrap(), Outcome::Acknowledged);
+    let first = s.state().borrow().media.as_ref().unwrap().item_id.clone();
+    assert_ne!(first, "sim-item-2");
+    assert_eq!(bounded(s.previous()).await.unwrap(), Outcome::Acknowledged);
+    assert_ne!(s.state().borrow().media.as_ref().unwrap().item_id, first);
 }
 
 #[tokio::test]

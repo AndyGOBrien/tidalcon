@@ -59,6 +59,8 @@ pub enum Fault {
     MalformedJson,
     /// `{"command": "notifySomethingNew"}` to the requester before the normal reply.
     UnknownCommand,
+    /// Nothing until `SimReceiver::release`, which sends only result 0; the state does not change.
+    HeldResult,
 }
 
 /// The notification kinds a snapshot is made of.
@@ -93,8 +95,9 @@ impl Playback {
             "setMute" => { device["volume"]["mute"] = command.get("mute")?.clone(); (vec![device], 1) }
             "seek" => { player["progress"] = command.get("position")?.clone(); (vec![player], 1) }
             "next" | "previous" => {
-                self.items += 1;
-                media["mediaInfo"]["itemId"] = format!("sim-item-{}", self.items).into();
+                // Never the current item, whatever id the configured snapshot started with.
+                let item = loop { self.items += 1; let id = format!("sim-item-{}", self.items); if media["mediaInfo"]["itemId"] != id.as_str() { break id } };
+                media["mediaInfo"]["itemId"] = item.into();
                 player["progress"] = 0.into();
                 (vec![media, player], 2)
             }
@@ -110,6 +113,8 @@ struct Shared {
     received: Mutex<Vec<Value>>, upgrades: AtomicUsize, app_bytes: AtomicUsize, finished: AtomicUsize, closes: AtomicUsize,
     /// Outgoing channel of every upgraded connection; its task writes whatever arrives in order.
     outgoing: Mutex<Vec<Outgoing>>,
+    /// Results withheld by `Fault::HeldResult`, with the requester's channel.
+    held: Mutex<Vec<(Outgoing, Value)>>,
 }
 type Outgoing = mpsc::UnboundedSender<Out>;
 
@@ -148,7 +153,7 @@ impl SimReceiver {
         let addr = listener.local_addr().expect("bound address");
         let playback = Mutex::new(Playback { snapshot: config.snapshot.clone(), items: 1 });
         let shared = Arc::new(Shared { config, admit: AtomicBool::new(true), reading: AtomicBool::new(true), ignore_pings: AtomicBool::new(false), fault: Mutex::default(), playback, received: Mutex::default(), upgrades: AtomicUsize::new(0), app_bytes: AtomicUsize::new(0),
-            finished: AtomicUsize::new(0), closes: AtomicUsize::new(0), outgoing: Mutex::default() });
+            finished: AtomicUsize::new(0), closes: AtomicUsize::new(0), outgoing: Mutex::default(), held: Mutex::default() });
         let task = tokio::spawn(serve(listener, TlsAcceptor::from(Arc::new(tls)), shared.clone())).abort_handle();
         SimReceiver { addr, pin, shared, task }
     }
@@ -187,6 +192,10 @@ impl SimReceiver {
     pub fn drop_connections(&self) { self.shared.post(|_| true, &[Out::Drop]); }
     /// Broadcasts `notifySessionEnded`.
     pub fn end_session(&self) { self.broadcast(json!({"command": "notifySessionEnded"})); }
+    /// Sends every result withheld by `Fault::HeldResult` to its requester.
+    pub fn release(&self) {
+        for (to, result) in self.shared.held.lock().unwrap().drain(..) { let _ = to.send(Out::Send(Message::text(result.to_string()))); }
+    }
 }
 
 impl Drop for SimReceiver { fn drop(&mut self) { self.task.abort(); } }
@@ -268,6 +277,7 @@ fn on_message(shared: &Shared, me: &Outgoing, value: &Value) {
     match fault {
         Some(Fault::ResultCode(code)) => return mine(&[result(code)]),
         Some(Fault::NoState) => return mine(&[result(0)]),
+        Some(Fault::HeldResult) => return shared.held.lock().unwrap().push((me.clone(), result(0))),
         _ => *playback = next,
     }
     match fault {

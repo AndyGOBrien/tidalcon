@@ -83,10 +83,32 @@ impl Pending {
     }
 }
 
-/// Sends and removes every pending entry that has settled by `now`.
-fn settle(pending: &mut HashMap<u64, Pending>, now: Instant) {
-    let done: Vec<_> = pending.iter().filter_map(|(&id, p)| Some((id, p.outcome(now)?))).collect();
-    for (id, outcome) in done { if let Some(p) = pending.remove(&id) { let _ = p.reply.send(outcome); } }
+/// The commands awaiting an outcome, by request id. Pure: every step is given the time it happens at.
+#[derive(Default)]
+struct Tracker(HashMap<u64, Pending>);
+
+impl Tracker {
+    fn insert(&mut self, id: u64, target: Option<Target>, deadline: Instant, reply: oneshot::Sender<Outcome>) { self.0.insert(id, Pending { target, seen: false, result: None, deadline, reply }); }
+    fn next_deadline(&self) -> Option<Instant> { self.0.values().map(|p| p.deadline).min() }
+
+    /// Sends and removes every entry that has settled by `now`.
+    fn settle(&mut self, now: Instant) {
+        let done: Vec<_> = self.0.iter().filter_map(|(&id, p)| Some((id, p.outcome(now)?))).collect();
+        for (id, outcome) in done { if let Some(p) = self.0.remove(&id) { let _ = p.reply.send(outcome); } }
+    }
+
+    /// Settles what is overdue at `now` first, so a result or state arriving at or after a deadline
+    /// cannot count for that command; then counts `msg` for the rest and settles again.
+    /// A result for an unknown (settled or foreign) id is ignored.
+    fn incoming(&mut self, msg: &Incoming, now: Instant) {
+        self.settle(now);
+        if let Incoming::RequestResult { request_id, result_code } = *msg && let Some(p) = self.0.get_mut(&request_id) { p.result = Some(result_code); }
+        for p in self.0.values_mut() { if p.target.is_some_and(|t| t.met(msg)) { p.seen = true; } }
+        self.settle(now);
+    }
+
+    /// Settles every entry `Unconfirmed` (it may have reached the receiver).
+    fn close(&mut self) { for (_, p) in self.0.drain() { let _ = p.reply.send(Outcome::Unconfirmed); } }
 }
 
 pub struct Session { joined: bool, session_id: String, state: watch::Receiver<State>, requests: mpsc::Sender<Request>, task: JoinHandle<()> }
@@ -194,14 +216,14 @@ async fn write(ws: &mut Ws, message: Message, deadline: Instant) -> bool { match
 /// The task's terminal duties, run exactly once: from `end` on a normal exit, or from `Drop` when the
 /// task is aborted (by `detach`) or otherwise dropped. Lives as long as the task, so the watch sender
 /// drops when the task ends.
-struct Ending { state: watch::Sender<State>, pending: HashMap<u64, Pending> }
+struct Ending { state: watch::Sender<State>, pending: Tracker }
 
 impl Ending {
     /// Publishes `Closed(reason)` unless already closed, and settles every pending command
     /// `Unconfirmed` (it may have reached the receiver).
     fn end(&mut self, reason: CloseReason) {
         self.state.send_if_modified(|s| !matches!(s.connection, Connection::Closed(_)) && { s.connection = Connection::Closed(reason); true });
-        for (_, p) in self.pending.drain() { let _ = p.reply.send(Outcome::Unconfirmed); }
+        self.pending.close();
     }
 }
 
@@ -212,7 +234,7 @@ impl Drop for Ending { fn drop(&mut self) { self.end(CloseReason::Detached); } }
 enum Finish { Handshake, FlushReply, Drop }
 
 /// The session task: the only owner of the socket. Ends at the first close reason.
-/// Notifications processed after a command's entry was inserted count as fresh for it.
+/// Notifications processed after a command's entry was inserted, and before its deadline, count as fresh for it.
 /// Every write is bounded: a command's by its deadline, a ping's by `ping_timeout`; one that does
 /// not finish closes the connection as `Transport`. A ping left without a pong for `ping_timeout`
 /// closes it as `PingTimeout` (§6.3, §14.2); any pong answers every ping sent before it.
@@ -220,19 +242,17 @@ async fn run(mut ws: Ws, state: watch::Sender<State>, mut requests: mpsc::Receiv
     let mut ping = tokio::time::interval_at(Instant::now() + options.ping_interval, options.ping_interval);
     // When the oldest ping still waiting for a pong was sent.
     let mut unanswered: Option<Instant> = None;
-    let mut end = Ending { state, pending: HashMap::new() };
+    let mut end = Ending { state, pending: Tracker::default() };
     let pending = &mut end.pending;
     let (reason, finish) = loop {
-        let deadline = pending.values().map(|p| p.deadline).min();
+        let deadline = pending.next_deadline();
         tokio::select! {
             frame = ws.next() => match frame {
                 Some(Ok(Message::Text(text))) => {
                     let msg = parse(&text);
+                    let now = Instant::now();
                     end.state.send_if_modified(|s| apply(s, &msg));
-                    // A result for an unknown (settled or foreign) id is ignored.
-                    if let Incoming::RequestResult { request_id, result_code } = msg && let Some(p) = pending.get_mut(&request_id) { p.result = Some(result_code); }
-                    for p in pending.values_mut() { if p.target.is_some_and(|t| t.met(&msg)) { p.seen = true; } }
-                    settle(pending, Instant::now());
+                    pending.incoming(&msg, now);
                     if matches!(msg, Incoming::SessionEnded) { break (CloseReason::SessionEnded, Finish::Handshake) }
                 }
                 // tungstenite queued the Close reply; it still has to be flushed.
@@ -246,12 +266,12 @@ async fn run(mut ws: Ws, state: watch::Sender<State>, mut requests: mpsc::Receiv
                 Some(Request::Command { id, command, target, reply }) => {
                     // Registered before the write; a failed write leaves it to settle Unconfirmed below.
                     let deadline = Instant::now() + options.command_timeout;
-                    pending.insert(id, Pending { target, seen: false, result: None, deadline, reply });
+                    pending.insert(id, target, deadline, reply);
                     if !write(&mut ws, Message::text(command.to_json()), deadline).await { break (CloseReason::Transport, Finish::Drop) }
                 }
                 Some(Request::Detach) | None => break (CloseReason::Detached, Finish::Handshake),
             },
-            _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => settle(pending, Instant::now()),
+            _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => pending.settle(Instant::now()),
             _ = tokio::time::sleep_until(unanswered.unwrap_or_else(Instant::now) + options.ping_timeout), if unanswered.is_some() => break (CloseReason::PingTimeout, Finish::Drop),
             _ = ping.tick() => {
                 unanswered.get_or_insert_with(Instant::now);
@@ -267,5 +287,83 @@ async fn run(mut ws: Ws, state: watch::Sender<State>, mut requests: mpsc::Receiv
         Finish::Handshake => { let _ = timeout(CLOSE_TIMEOUT, async { if ws.close(None).await.is_ok() { while let Some(Ok(_)) = ws.next().await {} } }).await; }
         Finish::FlushReply => { let _ = timeout(CLOSE_TIMEOUT, ws.flush()).await; }
         Finish::Drop => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{DeviceStatus, PlayerStatus};
+
+    const D: Duration = Duration::from_secs(15);
+
+    fn result(request_id: u64, result_code: i64) -> Incoming { Incoming::RequestResult { request_id, result_code } }
+    fn player(state: PlayerState) -> Incoming { Incoming::PlayerStatus(PlayerStatus { state, progress_ms: 0, duration_ms: 0 }) }
+
+    /// A tracker holding command 1 with `target`, registered at `t0`; and its reply.
+    fn one(target: Option<Target>, t0: Instant) -> (Tracker, oneshot::Receiver<Outcome>) {
+        let (reply, rx) = oneshot::channel();
+        let mut tracker = Tracker::default();
+        tracker.insert(1, target, t0 + D, reply);
+        (tracker, rx)
+    }
+
+    #[test]
+    fn settles_by_the_rules() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let (mut t, mut rx) = one(Some(Target::Paused), t0);
+        t.incoming(&player(PlayerState::Paused), t0 + ms(1));
+        assert!(rx.try_recv().is_err(), "a state alone does not settle");
+        t.incoming(&player(PlayerState::Playing), t0 + ms(2));
+        t.incoming(&result(1, 0), t0 + ms(3));
+        assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed), "latched");
+        let (mut t, mut rx) = one(Some(Target::Level(0.3)), t0);
+        t.incoming(&result(1, 0), t0 + ms(1));
+        t.incoming(&Incoming::Device(DeviceStatus { level: 0.3, mute: false }), t0 + ms(2));
+        assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed), "result first");
+        let (mut t, mut rx) = one(None, t0);
+        t.incoming(&result(2, 0), t0 + ms(1));
+        assert!(rx.try_recv().is_err(), "another id");
+        t.incoming(&result(1, 0), t0 + ms(2));
+        assert_eq!(rx.try_recv(), Ok(Outcome::Acknowledged));
+        let (mut t, mut rx) = one(Some(Target::Mute(true)), t0);
+        t.incoming(&result(1, 1002), t0 + ms(1));
+        assert_eq!(rx.try_recv(), Ok(Outcome::Rejected(1002)));
+        let (mut t, mut rx) = one(Some(Target::Mute(true)), t0);
+        t.incoming(&result(1, 0), t0 + ms(1));
+        assert_eq!(t.next_deadline(), Some(t0 + D));
+        t.settle(t0 + D - ms(1));
+        assert!(rx.try_recv().is_err());
+        t.settle(t0 + D);
+        assert_eq!(rx.try_recv(), Ok(Outcome::Acknowledged));
+        assert_eq!(t.next_deadline(), None);
+        let (mut t, mut rx) = one(Some(Target::Playing), t0);
+        t.settle(t0 + D);
+        assert_eq!(rx.try_recv(), Ok(Outcome::Unconfirmed));
+        let (mut t, mut rx) = one(Some(Target::Playing), t0);
+        t.close();
+        assert_eq!(rx.try_recv(), Ok(Outcome::Unconfirmed));
+    }
+
+    #[test]
+    fn a_result_after_the_deadline_does_not_count() {
+        let t0 = Instant::now();
+        let late = t0 + D + Duration::from_millis(1);
+        for (target, code) in [(Some(Target::Paused), 0), (None, 0), (Some(Target::Paused), 1002)] {
+            let (mut t, mut rx) = one(target, t0);
+            t.incoming(&player(PlayerState::Paused), t0 + Duration::from_millis(1));
+            t.incoming(&result(1, code), late);
+            assert_eq!(rx.try_recv(), Ok(Outcome::Unconfirmed), "result {code} at t > deadline");
+        }
+    }
+
+    #[test]
+    fn a_state_after_the_deadline_does_not_count() {
+        let t0 = Instant::now();
+        let (mut t, mut rx) = one(Some(Target::Paused), t0);
+        t.incoming(&result(1, 0), t0 + Duration::from_millis(1));
+        t.incoming(&player(PlayerState::Paused), t0 + D + Duration::from_millis(1));
+        assert_eq!(rx.try_recv(), Ok(Outcome::Acknowledged));
     }
 }
