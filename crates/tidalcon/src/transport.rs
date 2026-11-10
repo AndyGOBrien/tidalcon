@@ -89,11 +89,17 @@ mod tests {
     use std::io::Write;
     use tokio_tungstenite::tungstenite::Message;
 
+    /// Waits up to 5 s for `done`; a failure cannot hang the suite.
+    async fn until(done: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async { while !done() { tokio::time::sleep(Duration::from_millis(5)).await } }).await.expect("condition within 5 s");
+    }
+
     #[tokio::test]
     async fn right_pin_upgrades_and_sim_records_text() {
         let sim = SimReceiver::start(SimConfig::default()).await;
         let mut ws = connect(sim.addr(), sim.pin()).await.unwrap();
-        assert_eq!(sim.upgrades(), 1);
+        until(|| sim.upgrades() == 1).await;
+        assert!(sim.app_bytes() > 0);
         ws.send(Message::text(r#"{"command": "pause", "requestId": 1}"#)).await.unwrap();
         for _ in 0..100 { if !sim.received().is_empty() { break } tokio::time::sleep(Duration::from_millis(10)).await; }
         assert_eq!(sim.received(), vec![serde_json::json!({"command": "pause", "requestId": 1})]);
@@ -105,7 +111,8 @@ mod tests {
         let mut wrong = sim.pin();
         wrong.0[0] ^= 1;
         assert!(matches!(connect(sim.addr(), wrong).await, Err(Error::PinMismatch)));
-        assert_eq!(sim.upgrades(), 0);
+        until(|| sim.finished() == 1).await;
+        assert_eq!((sim.app_bytes(), sim.upgrades()), (0, 0));
         assert!(sim.received().is_empty());
     }
 

@@ -191,8 +191,8 @@ pub(crate) type Ws = tokio_tungstenite::WebSocketStream<tokio_rustls::client::Tl
 pub(crate) async fn connect(addr: SocketAddr, pin: Pin) -> Result<Ws, Error>;
 pub async fn enroll(addr: SocketAddr) -> Result<Pin, Error>;          // TLS handshake, hash leaf, close; no WebSocket upgrade
 // sim.rs (feature "sim")
-#[derive(Debug, Clone)]
-pub struct SimConfig { pub joined: bool, pub session_id: String, pub snapshot: Vec<serde_json::Value> }
+#[derive(Clone)]
+pub struct SimConfig { pub joined: bool, pub session_id: String, pub snapshot: Vec<serde_json::Value> }   // hand-written Debug: only joined and snapshot length
 impl Default for SimConfig;   // joined: true, session_id: "1", snapshot: queue, device(0.14,false), media, player PAUSED 1000/200000
 pub struct SimReceiver;
 impl SimReceiver {
@@ -200,7 +200,9 @@ impl SimReceiver {
     pub fn addr(&self) -> SocketAddr;
     pub fn pin(&self) -> Pin;
     pub fn received(&self) -> Vec<serde_json::Value>;        // every text message from any controller, arrival order
-    pub fn upgrades(&self) -> usize;                         // completed WebSocket upgrades
+    pub fn upgrades(&self) -> usize;                         // completed WebSocket upgrades (counted after the server-side accept returns Ok)
+    pub fn app_bytes(&self) -> usize;                        // decrypted application bytes read from controllers
+    pub fn finished(&self) -> usize;                         // connections whose server-side handling has ended, failed handshakes included
 }
 ```
 

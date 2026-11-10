@@ -7,15 +7,17 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
+use std::task::{Context, Poll};
+use std::{fmt, io};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SimConfig { pub joined: bool, pub session_id: String, pub snapshot: Vec<Value> }
 
 impl Default for SimConfig {
@@ -31,8 +33,15 @@ impl Default for SimConfig {
     }
 }
 
+/// Shows only `joined` and the snapshot length: never the session id or payloads.
+impl fmt::Debug for SimConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SimConfig").field("joined", &self.joined).field("snapshot_len", &self.snapshot.len()).finish_non_exhaustive()
+    }
+}
+
 #[derive(Default)]
-struct Shared { received: Mutex<Vec<Value>>, upgrades: AtomicUsize }
+struct Shared { received: Mutex<Vec<Value>>, upgrades: AtomicUsize, app_bytes: AtomicUsize, finished: AtomicUsize }
 
 /// Listens on `127.0.0.1`; dropping it closes the listener and every connection.
 pub struct SimReceiver { addr: SocketAddr, pin: Pin, shared: Arc<Shared>, task: AbortHandle }
@@ -55,8 +64,12 @@ impl SimReceiver {
     pub fn pin(&self) -> Pin { self.pin }
     /// Every text message from any controller, in arrival order (non-JSON text as a JSON string).
     pub fn received(&self) -> Vec<Value> { self.shared.received.lock().unwrap().clone() }
-    /// WebSocket upgrade requests accepted (counted before the 101 response is written).
+    /// Completed WebSocket upgrades (counted once the server side of the upgrade returned).
     pub fn upgrades(&self) -> usize { self.shared.upgrades.load(Ordering::SeqCst) }
+    /// Decrypted application bytes read from all controllers (HTTP upgrade included).
+    pub fn app_bytes(&self) -> usize { self.shared.app_bytes.load(Ordering::SeqCst) }
+    /// Connections whose server-side handling has fully ended, failed TLS handshakes included.
+    pub fn finished(&self) -> usize { self.shared.finished.load(Ordering::SeqCst) }
 }
 
 impl Drop for SimReceiver { fn drop(&mut self) { self.task.abort(); } }
@@ -77,15 +90,36 @@ async fn serve(listener: TcpListener, acceptor: TlsAcceptor, shared: Arc<Shared>
 }
 
 async fn connection(acceptor: TlsAcceptor, tcp: TcpStream, shared: Arc<Shared>) {
+    handle(acceptor, tcp, &shared).await;
+    shared.finished.fetch_add(1, Ordering::SeqCst);
+}
+
+async fn handle(acceptor: TlsAcceptor, tcp: TcpStream, shared: &Arc<Shared>) {
     let Ok(tls) = acceptor.accept(tcp).await else { return };
-    #[allow(clippy::result_large_err)] // the signature is tungstenite's `Callback`
-    let count = |_: &Request, response: Response| -> Result<Response, ErrorResponse> { shared.upgrades.fetch_add(1, Ordering::SeqCst); Ok(response) };
-    let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(tls, count).await else { return };
+    let Ok(mut ws) = tokio_tungstenite::accept_async(Counted { inner: tls, shared: shared.clone() }).await else { return };
+    shared.upgrades.fetch_add(1, Ordering::SeqCst);
     while let Some(Ok(msg)) = ws.next().await {
         if let Message::Text(text) = msg {
             shared.received.lock().unwrap().push(serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text.to_string())));
         }
     }
+}
+
+/// Counts decrypted bytes read from the controller.
+struct Counted<S> { inner: S, shared: Arc<Shared> }
+
+impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        self.shared.app_bytes.fetch_add(buf.filled().len() - before, Ordering::SeqCst);
+        poll
+    }
+}
+impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> { std::pin::Pin::new(&mut self.inner).poll_write(cx, buf) }
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { std::pin::Pin::new(&mut self.inner).poll_flush(cx) }
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { std::pin::Pin::new(&mut self.inner).poll_shutdown(cx) }
 }
 
 #[cfg(test)]
@@ -99,5 +133,14 @@ mod tests {
         assert!(!cert.windows(5).any(|w| w == SAN_OID));
         let with_san = rcgen::CertificateParams::new(vec!["sim.local".to_owned()]).unwrap().self_signed(&rcgen::KeyPair::generate().unwrap()).unwrap();
         assert!(with_san.der().windows(5).any(|w| w == SAN_OID));
+    }
+
+    #[test]
+    fn config_debug_hides_session_id_and_snapshot() {
+        let config = SimConfig { joined: false, session_id: "fake-sid-90210".into(), snapshot: vec![json!({"command": "notifyX", "secret": "snapshot-marker-31337"}), json!({})] };
+        for text in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(!text.contains("90210") && !text.contains("31337") && !text.contains("notifyX"), "{text}");
+            assert!(text.contains("joined: false") && text.contains('2'), "{text}");
+        }
     }
 }

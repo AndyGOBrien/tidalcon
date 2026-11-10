@@ -1,13 +1,20 @@
 //! `enroll` and `Pin` against the simulated receiver over loopback TLS.
 
 use tidalcon::sim::{SimConfig, SimReceiver};
+use std::time::Duration;
 use tidalcon::{Error, Pin, enroll};
+
+/// Waits up to 5 s for `done`; a failure cannot hang the suite.
+async fn until(done: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async { while !done() { tokio::time::sleep(Duration::from_millis(5)).await } }).await.expect("condition within 5 s");
+}
 
 #[tokio::test]
 async fn enroll_returns_the_sim_pin_without_upgrading() {
     let sim = SimReceiver::start(SimConfig::default()).await;
     assert_eq!(enroll(sim.addr()).await.unwrap(), sim.pin());
-    assert_eq!(sim.upgrades(), 0);
+    until(|| sim.finished() == 1).await;
+    assert_eq!((sim.app_bytes(), sim.upgrades()), (0, 0));
     assert!(sim.received().is_empty());
 }
 
