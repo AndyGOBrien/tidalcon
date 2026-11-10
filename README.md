@@ -44,7 +44,8 @@ receiver for tests (here and in consumers).
 
 In scope: pinned TLS (verified during the handshake, before any credential is sent),
 `startSession` admission with a 15 s deadline, state built from notifications in any order,
-commands settled as `Confirmed`/`Acknowledged`/`Unconfirmed`/`Rejected` within 15 s, ping every
+commands settled as `Confirmed`/`Acknowledged`/`Unconfirmed`/`Rejected` by a 15 s deadline
+(settlement itself can be delayed by a stalled socket write, up to that write's bound), ping every
 5 s with a 15 s pong timeout, close on `notifySessionEnded` or socket loss.
 
 Not in scope (v1): starting playback (cloud queue, `loadCloudQueue`, credential delegation),

@@ -107,8 +107,9 @@ impl Tracker {
         self.settle(now);
     }
 
-    /// Settles every entry `Unconfirmed` (it may have reached the receiver).
-    fn close(&mut self) { for (_, p) in self.0.drain() { let _ = p.reply.send(Outcome::Unconfirmed); } }
+    /// Settles what is overdue at `now` by the rules (a stalled write can hold the loop past a
+    /// deadline), then every remaining entry `Unconfirmed` (it may have reached the receiver).
+    fn close(&mut self, now: Instant) { self.settle(now); for (_, p) in self.0.drain() { let _ = p.reply.send(Outcome::Unconfirmed); } }
 }
 
 pub struct Session { joined: bool, session_id: String, state: watch::Receiver<State>, requests: mpsc::Sender<Request>, task: JoinHandle<()> }
@@ -225,11 +226,11 @@ async fn write(ws: &mut Ws, message: Message, deadline: Instant, keepalive: Opti
 struct Ending { state: watch::Sender<State>, pending: Tracker }
 
 impl Ending {
-    /// Publishes `Closed(reason)` unless already closed, and settles every pending command
-    /// `Unconfirmed` (it may have reached the receiver).
+    /// Publishes `Closed(reason)` unless already closed, settles overdue commands by the rules
+    /// and every other pending command `Unconfirmed` (it may have reached the receiver).
     fn end(&mut self, reason: CloseReason) {
         self.state.send_if_modified(|s| !matches!(s.connection, Connection::Closed(_)) && { s.connection = Connection::Closed(reason); true });
-        self.pending.close();
+        self.pending.close(Instant::now());
     }
 }
 
@@ -350,8 +351,23 @@ mod tests {
         t.settle(t0 + D);
         assert_eq!(rx.try_recv(), Ok(Outcome::Unconfirmed));
         let (mut t, mut rx) = one(Some(Target::Playing), t0);
-        t.close();
+        t.close(t0 + ms(1));
         assert_eq!(rx.try_recv(), Ok(Outcome::Unconfirmed));
+    }
+
+    /// A write can stall past a deadline (the loop does not poll deadlines meanwhile): closing
+    /// settles what is overdue by the rules first, then drains the rest `Unconfirmed`.
+    #[test]
+    fn close_settles_overdue_entries_by_the_rules() {
+        let t0 = Instant::now();
+        let (mut t, mut overdue) = one(Some(Target::Paused), t0);
+        let (reply, mut fresh) = oneshot::channel();
+        t.insert(2, Some(Target::Paused), t0 + 2 * D, reply);
+        t.incoming(&result(1, 0), t0 + Duration::from_millis(1));
+        t.incoming(&result(2, 0), t0 + Duration::from_millis(1));
+        t.close(t0 + D + Duration::from_secs(3));
+        assert_eq!(overdue.try_recv(), Ok(Outcome::Acknowledged), "result 0, no target state, past its deadline");
+        assert_eq!(fresh.try_recv(), Ok(Outcome::Unconfirmed), "not yet expired");
     }
 
     #[test]
