@@ -151,8 +151,8 @@ impl SimReceiver {
         let (cert, key) = certificate();
         let pin = Pin(Sha256::digest(&cert).into());
         let versions: &[_] = if config.tls12_only { &[&rustls::version::TLS12] } else { rustls::DEFAULT_VERSIONS };
-        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(versions).expect("ring supports TLS 1.2 and 1.3")
+        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(crate::transport::provider()))
+            .with_protocol_versions(versions).expect("the provider supports TLS 1.2 and 1.3")
             .with_no_client_auth().with_single_cert(vec![cert], key).expect("rcgen key matches its certificate");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
         let addr = listener.local_addr().expect("bound address");

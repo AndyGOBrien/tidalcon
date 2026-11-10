@@ -40,6 +40,19 @@ Public surface: `discover`, `select`, `enroll`, `Pin` (hex `Display`/`FromStr`),
 `CloseReason`. With feature `sim`: `tidalcon::sim::SimReceiver`, a loopback TLS WebSocket
 receiver for tests (here and in consumers).
 
+## Features
+
+- `ring` (default): rustls's ring crypto provider.
+- `aws-lc-rs`: rustls's aws-lc-rs provider instead. A consumer that already uses aws-lc-rs
+  avoids a second crypto library with
+  `tidalcon = { version = "...", default-features = false, features = ["aws-lc-rs"] }`.
+  Building it needs `cmake` and a C compiler.
+- `sim`: the loopback simulator (`tidalcon::sim`), needed by the tests.
+
+One provider is always passed explicitly to rustls; the process default is never installed.
+With both `ring` and `aws-lc-rs` enabled (as `--all-features` does), ring is used; with neither,
+the crate does not compile.
+
 ## Scope and non-goals
 
 In scope: pinned TLS (verified during the handshake, before any credential is sent),
@@ -108,13 +121,14 @@ Exact versions from `Cargo.lock` (rustc 1.96.0, edition 2024):
 | --- | --- | --- |
 | futures-util | 0.3.34 | `sink` |
 | mdns-sd | 0.21.7 | `async` |
-| rustls | 0.23.46 | `ring`, `std`, `tls12` |
+| rustls | 0.23.46 | `std`, `tls12`; plus `ring` and/or `aws_lc_rs` |
 | serde | 1.0.229 | |
 | serde_json | 1.0.154 | |
 | sha2 | 0.11.1 | |
 | thiserror | 2.0.21 | |
 | tokio | 1.54.1 | `macros`, `net`, `rt`, `sync`, `time` |
-| tokio-rustls | 0.26.6 | `ring`, `tls12` |
+| tokio-rustls | 0.26.6 | `tls12`; plus `ring` and/or `aws_lc_rs` |
 | tokio-tungstenite | 0.30.0 | `handshake` (pulls tungstenite 0.30.0) |
-| rcgen | 0.14.10 | optional, feature `sim` |
-| ring | 0.17.14 | via rustls/rcgen |
+| rcgen | 0.14.10 | optional, feature `sim`; `crypto` plus `ring` and/or `aws_lc_rs` |
+| ring | 0.17.14 | via rustls/rcgen, feature `ring` |
+| aws-lc-rs | 1.19.0 | via rustls/rcgen, feature `aws-lc-rs` (pulls aws-lc-sys 0.47.0) |

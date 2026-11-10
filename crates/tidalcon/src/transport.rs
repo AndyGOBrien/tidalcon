@@ -42,12 +42,22 @@ impl ServerCertVerifier for Pinned {
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> { self.provider.signature_verification_algorithms.supported_schemes() }
 }
 
-/// TCP connect and TLS handshake (TLS 1.2+, ring, no ALPN; an IP server name sends no SNI).
+#[cfg(not(any(feature = "ring", feature = "aws-lc-rs")))]
+compile_error!("tidalcon needs a rustls crypto provider: enable feature `ring` (default) or `aws-lc-rs`");
+
+/// The crypto provider, always passed explicitly (never installed as the process default):
+/// ring with feature `ring`, else aws-lc-rs.
+pub(crate) fn provider() -> CryptoProvider {
+    #[cfg(feature = "ring")] return rustls::crypto::ring::default_provider();
+    #[cfg(not(feature = "ring"))] return rustls::crypto::aws_lc_rs::default_provider();
+}
+
+/// TCP connect and TLS handshake (TLS 1.2+, `provider()`, no ALPN; an IP server name sends no SNI).
 /// Returns the stream and the leaf pin. A leaf other than `expect` is `PinMismatch`.
 async fn handshake(addr: SocketAddr, expect: Option<Pin>, deadline: Instant) -> Result<(TlsStream<TcpStream>, Pin), Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(provider());
     let verifier = Arc::new(Pinned { expect, seen: Mutex::new(None), provider: provider.clone() });
-    let config = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().expect("ring supports the default versions")
+    let config = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().expect("the provider supports the default versions")
         .dangerous().with_custom_certificate_verifier(verifier.clone()).with_no_client_auth();
     let tls = async {
         let tcp = TcpStream::connect(addr).await.ok()?;
@@ -101,6 +111,22 @@ mod tests {
         ws.send(Message::text(r#"{"command": "pause", "requestId": 1}"#)).await.unwrap();
         for _ in 0..100 { if !sim.received().is_empty() { break } tokio::time::sleep(Duration::from_millis(10)).await; }
         assert_eq!(sim.received(), vec![serde_json::json!({"command": "pause", "requestId": 1})]);
+    }
+
+    /// Runs in every feature configuration: both ends use `provider()` (ring, or aws-lc-rs without
+    /// `ring`), so the TLS 1.2 and 1.3 handshake signature checks are that provider's.
+    #[tokio::test]
+    async fn attaches_with_the_selected_provider() {
+        #[cfg(feature = "ring")] let expected = rustls::crypto::ring::default_provider();
+        #[cfg(not(feature = "ring"))] let expected = rustls::crypto::aws_lc_rs::default_provider();
+        let names = |p: &CryptoProvider| p.kx_groups.iter().map(|g| g.name()).collect::<Vec<_>>();
+        assert_eq!(names(&provider()), names(&expected));
+        for tls12_only in [true, false] {
+            let sim = SimReceiver::start(SimConfig { tls12_only, ..SimConfig::default() }).await;
+            assert_eq!(enroll(sim.addr()).await.unwrap(), sim.pin());
+            let session = crate::Session::attach(sim.addr(), sim.pin(), "12345").await.unwrap();
+            session.detach().await;
+        }
     }
 
     #[tokio::test]
