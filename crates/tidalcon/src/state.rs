@@ -41,6 +41,7 @@ mod tests {
     use crate::protocol::{PlayerState, parse};
 
     const STARTED: &str = r#"{"command": "notifySessionStarted", "joined": true, "sessionId": "777"}"#;
+    const UNJOINED: &str = r#"{"command": "notifySessionStarted", "joined": false, "sessionId": "fake-sid-1"}"#;
     const QUEUE: &str = r#"{"command": "notifyQueueChanged", "queueInfo": {"maxAfterSize": 10, "maxBeforeSize": 10, "queueId": "q-1", "repeatMode": "OFF", "shuffled": false}}"#;
     const DEVICE: &str = r#"{"command": "notifyDeviceStatusChanged", "volume": {"level": 0.14, "mute": false}}"#;
     const MEDIA: &str = r#"{"command": "notifyMediaChanged", "mediaInfo": {"customData": "{\"audioMode\": \"STEREO\"}", "itemId": "item-1", "mediaId": "42",
@@ -73,7 +74,8 @@ mod tests {
         // IDLE session and joined:false (device only): absent parts stay unknown.
         let idle = run(&[STARTED, DEVICE, IDLE]);
         assert_eq!(idle, State { player: Some(PlayerStatus { state: PlayerState::Idle, progress_ms: 0, duration_ms: 0 }), device: active.device.clone(), ..State::new() });
-        assert_eq!(run(&[DEVICE, DEVICE]), State { device: active.device.clone(), ..State::new() });
+        assert!(matches!(parse(UNJOINED), Incoming::SessionStarted { joined: false, .. }));
+        assert_eq!(run(&[UNJOINED, DEVICE, DEVICE]), State { device: active.device.clone(), ..State::new() });
     }
 
     #[test]

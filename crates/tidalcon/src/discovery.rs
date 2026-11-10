@@ -32,16 +32,17 @@ pub async fn discover(timeout: Duration) -> Result<Vec<Receiver>, Error> {
     let daemon = mdns_sd::ServiceDaemon::new().map_err(|_| Error::Discovery)?;
     let events = daemon.browse("_tidalconnect._tcp.local.").map_err(|_| Error::Discovery)?;
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut records = Vec::new();
+    // Latest resolution per service instance: a re-announce replaces, never disagrees with, itself.
+    let mut records = BTreeMap::new();
     while let Ok(Ok(event)) = tokio::time::timeout_at(deadline, events.recv_async()).await {
         if let mdns_sd::ServiceEvent::ServiceResolved(s) = event {
             let mut addrs: Vec<IpAddr> = s.addresses.iter().map(|a| a.to_ip_addr()).collect();
             addrs.sort();
-            records.push(Record { txt: s.txt_properties.into_property_map_str().into_iter().collect(), target: s.host, port: s.port, addrs });
+            records.insert(s.fullname, Record { txt: s.txt_properties.into_property_map_str().into_iter().collect(), target: s.host, port: s.port, addrs });
         }
     }
     let _ = daemon.shutdown();
-    select(records)
+    select(records.into_values().collect())
 }
 
 #[cfg(test)]
