@@ -20,7 +20,8 @@ pub fn select(records: Vec<Record>) -> Result<Vec<Receiver>, Error> {
         let first = &group[0];
         if group.iter().any(|r| r.target != first.target || r.port != first.port) { return Err(Error::Ambiguous); }
         let mut addrs = group.iter().flat_map(|r| &r.addrs);
-        let Some(&ip) = addrs.clone().find(|a| a.is_ipv4()).or_else(|| addrs.next()) else { continue };
+        // ponytail: IPv6 link-local scope ids are dropped, so an IPv6-only receiver is unreachable; IPv6 transport is untested in the protocol research. Carry the scope into SocketAddrV6 when a real IPv6-only receiver shows up.
+    let Some(&ip) = addrs.clone().find(|a| a.is_ipv4()).or_else(|| addrs.next()) else { continue };
         let txt = |k: &str| first.txt.get(k).cloned().unwrap_or_default();
         out.push(Receiver { name: txt("fn"), model: txt("mn"), addr: SocketAddr::new(ip, first.port), txt: first.txt.clone(), id });
     }
@@ -28,22 +29,29 @@ pub fn select(records: Vec<Record>) -> Result<Vec<Receiver>, Error> {
 }
 
 /// Browses `_tidalconnect._tcp.local.` for `timeout`, then `select`s the resolved services.
+/// A timeout too large to add to now is `InvalidArgument`; a failed event channel is `Discovery`.
 pub async fn discover(timeout: Duration) -> Result<Vec<Receiver>, Error> {
-    let daemon = mdns_sd::ServiceDaemon::new().map_err(|_| Error::Discovery)?;
-    let events = daemon.browse("_tidalconnect._tcp.local.").map_err(|_| Error::Discovery)?;
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = tokio::time::Instant::now().checked_add(timeout).ok_or(Error::InvalidArgument)?;
+    let daemon = Shutdown(mdns_sd::ServiceDaemon::new().map_err(|_| Error::Discovery)?);
+    let events = daemon.0.browse("_tidalconnect._tcp.local.").map_err(|_| Error::Discovery)?;
     // Latest resolution per service instance: a re-announce replaces, never disagrees with, itself.
     let mut records = BTreeMap::new();
-    while let Ok(Ok(event)) = tokio::time::timeout_at(deadline, events.recv_async()).await {
-        if let mdns_sd::ServiceEvent::ServiceResolved(s) = event {
+    // `timeout_at` polls a ready receive before its deadline, so check the deadline first.
+    while tokio::time::Instant::now() < deadline {
+        let Ok(event) = tokio::time::timeout_at(deadline, events.recv_async()).await else { break };
+        if let mdns_sd::ServiceEvent::ServiceResolved(s) = event.map_err(|_| Error::Discovery)? {
             let mut addrs: Vec<IpAddr> = s.addresses.iter().map(|a| a.to_ip_addr()).collect();
             addrs.sort();
             records.insert(s.fullname, Record { txt: s.txt_properties.into_property_map_str().into_iter().collect(), target: s.host, port: s.port, addrs });
         }
     }
-    let _ = daemon.shutdown();
     select(records.into_values().collect())
 }
+
+/// Asks the mdns-sd worker thread to exit on every path out of `discover`, including
+/// cancellation: the daemon handle is only a command sender and does not stop it on drop.
+struct Shutdown(mdns_sd::ServiceDaemon);
+impl Drop for Shutdown { fn drop(&mut self) { let _ = self.0.shutdown(); } }
 
 #[cfg(test)]
 mod tests {
@@ -105,5 +113,10 @@ mod tests {
         let out = select(ids.iter().map(|id| rec(&[("id", id)], "h.local.", 1, &["192.0.2.1"])).collect()).unwrap();
         assert_eq!(out.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
         assert_eq!(select(vec![]).unwrap(), vec![]);
+    }
+
+    #[tokio::test]
+    async fn overflowing_timeout_is_invalid_before_any_daemon() {
+        assert!(matches!(discover(Duration::MAX).await, Err(Error::InvalidArgument)));
     }
 }
