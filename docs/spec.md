@@ -167,3 +167,65 @@ bwrap) reviews the task's commit range; findings are fixed by a fresh Opus agent
 the orchestrator runs the gates before the next task. All builds use
 `/home/andyo/.local/bin/run-limited` on CPUs 12–15 with 4 jobs. Commits are local
 only: no pushes or PRs. `tidalcon-poc` stays uncommitted.
+
+## Addendum 2026-11-11: starting a track (`Session::play_track`)
+
+Required by the user for the proof-of-concept MVP. Reverses the "starting playback" non-goal
+for the single-track case only. Shapes below are **observed** from the official Android and
+Windows clients (private captures, values masked); whether a third-party access token is
+accepted by the queue service and by the receiver's token exchange is **unknown until the live
+test** and must be documented as such.
+
+### Flow
+
+1. `POST {queue_url}?countryCode=<cc>&locale=en_US&deviceType=DESKTOP`, headers
+   `Authorization: Bearer <access token>`, `Accept: application/json`,
+   `Content-Type: application/json`, body
+   `{"items":[{"media_id":"<track id>","type":"track","properties":{"active":"false","original_order":"0","source_id":"<track id>","source_type":"TRACK"}}],"properties":{"position":0},"repeat_mode":"off","shuffled":false}`.
+   200 → JSON object with string `id` (the queue id). `source_type` for a lone track is a guess
+   (only `PLAYLIST` was observed); keep the body in one function so the live test can correct it.
+2. `GET {queue_url}/<queue id>/items?countryCode=<cc>&locale=en_US&deviceType=DESKTOP&offset=0&limit=100`
+   → `{"items":[{"id":"<item id>","media_id":"…","type":"track","properties":{…}}],"offset":0,"limit":100,"total":1}`.
+   The first item's `id` is the item id.
+3. Send to the receiver (Android shape, the smaller of the two observed):
+
+```json
+{"autoplay":true,"command":"loadCloudQueue",
+ "contentServerInfo":{"authInfo":{"headerAuth":"Bearer <token>","oauthServerInfo":{"authInfo":{"oauthParameters":{"accessToken":"<token>","refreshToken":"NO TOKEN"}},"formParameters":{"grant_type":"switch_client","scope":"r_usr"},"serverUrl":"https://auth.tidal.com/v1/oauth2/token/"}},"queryParameters":{"audioquality":"HI_RES_LOSSLESS"},"serverUrl":"https://api.tidal.com/v1"},
+ "currentMediaInfo":{"itemId":"<item id>","mediaId":"<track id>","mediaType":0,"metadata":{"albumTitle":"…","artists":["…"],"duration":<ms>,"title":"…"}},
+ "position":0,
+ "queueInfo":{"maxAfterSize":10,"maxBeforeSize":10,"queueId":"<queue id>","repeatMode":"off","shuffled":false},
+ "queueServerInfo":{"authInfo":{"headerAuth":"Bearer <token>"},"serverUrl":"<queue_url>"},
+ "requestId":<n>}
+```
+
+   No refresh token is ever sent (the official clients send `"NO TOKEN"` or `""`). Images and
+   `customData` are omitted. `ponytail:` fixed quality string and single-track queue; add a
+   parameter / more items when a consumer needs them.
+
+### API
+
+```rust
+pub struct Account { pub access_token: String, pub country_code: String }   // Debug redacts the token
+pub struct Track { pub id: String, pub title: String, pub artists: Vec<String>, pub album: String, pub duration: Duration }
+impl Session { pub async fn play_track(&self, account: &Account, track: &Track) -> Result<Outcome, Error>; }
+// Options gains queue_url (default https://connectqueue.tidal.com/v1/queues); Error gains Cloud { status: Option<u16> }
+```
+
+- `Confirmed` = result code 0 and, after the send, the mirror shows media for the requested
+  track id **and** player state PLAYING, in any order, within the command timeout. Result 0
+  without both = `Acknowledged`; no result = `Unconfirmed`; nonzero = `Rejected(code)`.
+- A queue-service failure returns `Error::Cloud` before anything is sent to the receiver.
+  The error carries only the HTTP status: never a body, URL, or token. Nothing is retried.
+- The access token never appears in `Debug`/`Display` output, errors, or logs.
+- The simulated receiver answers `loadCloudQueue` by default with `notifyQueueChanged`,
+  `notifyMediaChanged` (from `currentMediaInfo`), BUFFERING then PLAYING, then result 0, and
+  records the message for assertions. The queue service is faked in tests with `wiremock`.
+- HTTP client: `reqwest` (already used by Perigee at 0.13), rustls, following the crate's
+  `ring` / `aws-lc-rs` feature split so a consumer still compiles exactly one provider.
+
+### Live verification (WiiM, volume 0)
+
+Two independent signals, both required: (1) the `Confirmed` outcome plus the player position
+advancing in the mirror; (2) the WiiM's own vendor HTTP status (`getPlayerStatus`) reporting
+play state with an advancing position at volume 0. `scripts/wiim` wraps the vendor calls.
