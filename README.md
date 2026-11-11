@@ -36,8 +36,8 @@ async fn example(user_id: &str) -> Result<(), tidalcon::Error> {
 
 Public surface: `discover`, `select`, `enroll`, `Pin` (hex `Display`/`FromStr`), `Session`
 (`attach`, `attach_with(Options)`, `joined`, `session_id`, `state`, `play`, `pause`, `seek`,
-`next`, `previous`, `set_volume`, `set_mute`, `detach`), `State`, `Outcome`, `Error`,
-`CloseReason`. With feature `sim`: `tidalcon::sim::SimReceiver`, a loopback TLS WebSocket
+`next`, `previous`, `set_volume`, `set_mute`, `play_track`, `detach`), `Options` (timeouts,
+`queue_url`), `Account`, `Track`, `State`, `Outcome`, `Error`, `CloseReason`. With feature `sim`: `tidalcon::sim::SimReceiver`, a loopback TLS WebSocket
 receiver for tests (here and in consumers).
 
 ## Features
@@ -61,24 +61,38 @@ commands settled as `Confirmed`/`Acknowledged`/`Unconfirmed`/`Rejected` by a 15 
 (settlement itself can be delayed by a stalled socket write, up to that write's bound), ping every
 5 s with a 15 s pong timeout, close on `notifySessionEnded` or socket loss.
 
-Not in scope (v1): starting playback (cloud queue, `loadCloudQueue`, credential delegation),
+Starting a single track (`play_track`) exists but is **unproven live**; see below.
+
+Not in scope (v1): starting anything but a single track (playlists, albums, multi-item queues),
 auto-reconnect, `endSession`, `resumeSession`, queue edits, shuffle/repeat, device-specific
 behavior, named controller presence.
 
 ## Starting a track
 
-Work in progress (docs/spec.md, addendum 2026-11-11). So far the crate has `Account` (its `Debug`
-redacts the token), `Track`, `Error::Cloud { status }`, a crate-private client that creates a
-one-track cloud queue over HTTPS (reqwest on the crate's rustls provider, 15 s timeout, no
-redirects, no retries), and the `loadCloudQueue` command message. `Session::play_track` does not
-exist yet. Whether the TIDAL queue service and receivers accept a third-party access token is
-**unproven**: only the fakes in the tests have seen these requests.
+`Session::play_track(&Account, &Track)` (docs/spec.md, addendum 2026-11-11) creates a one-track
+cloud queue at `Options::queue_url` (default `https://connectqueue.tidal.com/v1/queues`; reqwest on
+the crate's rustls provider, 15 s timeout, no redirects) and then sends `loadCloudQueue`.
+
+- **The access token is handed to the receiver** inside `loadCloudQueue`, as the official clients
+  do. No refresh token is ever sent (`"NO TOKEN"`).
+- `Confirmed` = result 0 and, after the send, media with the requested track id **and** PLAYING
+  in the mirror, in any order, within the command timeout; result 0 without both is
+  `Acknowledged`, no result `Unconfirmed`, nonzero `Rejected(code)`.
+- A queue-service failure is `Error::Cloud { status }` (HTTP status only, never a body, URL or
+  token) and nothing is sent to the receiver. An empty track id or token is `InvalidArgument`, a
+  closed session `Closed`; neither makes a request. Nothing is retried.
+- `Account`'s `Debug` redacts the token; so does the command's.
+
+Whether the TIDAL queue service and receivers accept a third-party access token is **unproven**:
+only the fakes in the tests (wiremock, the simulator) have seen these requests. See
+[docs/live-test.md](docs/live-test.md), "Starting a track".
 
 ## Known limits
 
 - **No auto-reconnect.** A lost connection ends the session with a `CloseReason`; the caller
   re-attaches.
-- **No playback start.** A session can only control what an official client started.
+- **Single-track start only, unproven live.** `play_track` starts one track; anything else must
+  be started by an official client.
 - **IPv6 link-local scope is dropped** in discovery, so an IPv6-only receiver on a link-local
   address is unreachable (IPv4 is preferred whenever present).
 - **The user id length is unbounded.** It must be ASCII digits; its length is not checked.
@@ -112,7 +126,7 @@ One test runs `discover` for real inside an empty network namespace, so the suit
 `unshare -rn` (util-linux with unprivileged user namespaces). `tests/live.rs` is `#[ignore]`d
 and is run only per [docs/live-test.md](docs/live-test.md).
 
-`scripts/coverage` runs `cargo llvm-cov` and fails unless `protocol.rs`, `state.rs`,
+`scripts/coverage` runs `cargo llvm-cov` and fails unless `cloud.rs`, `protocol.rs`, `state.rs`,
 `session.rs` and `transport.rs` have 100% line coverage, the crate has at least 90%, and
 `discovery.rs` misses no line outside `discover`. It needs `cargo-llvm-cov` and
 `llvm-tools-preview`:

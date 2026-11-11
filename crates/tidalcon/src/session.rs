@@ -5,7 +5,7 @@
 use crate::protocol::{Command, Incoming, PlayerState, parse};
 use crate::state::{CloseReason, Connection, State, apply};
 use crate::transport::{self, Ws};
-use crate::{Error, Pin};
+use crate::{Account, Error, Pin, Track, cloud};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::fmt;
@@ -20,22 +20,25 @@ use tokio_tungstenite::tungstenite::{Bytes, Message};
 /// Bound on the close handshake, on `detach`, and on each write that has no deadline of its own.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// `queue_url`: the TIDAL cloud queue service `play_track` uses (http or https).
 #[derive(Debug, Clone)]
-pub struct Options { pub admission_timeout: Duration, pub command_timeout: Duration, pub ping_interval: Duration, pub ping_timeout: Duration }
+pub struct Options { pub admission_timeout: Duration, pub command_timeout: Duration, pub ping_interval: Duration, pub ping_timeout: Duration, pub queue_url: String }
 
 impl Default for Options {
-    /// The measured values: 15 s admission and command timeouts, ping every 5 s, 15 s pong timeout.
+    /// The measured values: 15 s admission and command timeouts, ping every 5 s, 15 s pong timeout;
+    /// the queue service the official clients use.
     fn default() -> Options {
         let s = Duration::from_secs;
-        Options { admission_timeout: s(15), command_timeout: s(15), ping_interval: s(5), ping_timeout: s(15) }
+        Options { admission_timeout: s(15), command_timeout: s(15), ping_interval: s(5), ping_timeout: s(15), queue_url: "https://connectqueue.tidal.com/v1/queues".into() }
     }
 }
 
 impl Options {
-    /// Every duration nonzero and usable as an offset from now.
+    /// Every duration nonzero and usable as an offset from now; `queue_url` an http(s) URL.
     fn valid(&self) -> bool {
         let now = Instant::now();
         [self.admission_timeout, self.command_timeout, self.ping_interval, self.ping_timeout].into_iter().all(|d| !d.is_zero() && now.checked_add(d).is_some())
+            && reqwest::Url::parse(&self.queue_url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
     }
 }
 
@@ -48,34 +51,36 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome { Confirmed, Acknowledged, Unconfirmed, Rejected(i64) }
 
-/// The state a command aims for, checked against notifications received after it was registered.
-#[derive(Clone, Copy)]
-enum Target { Playing, Paused, Level(f64), Mute(bool) }
+/// A state a command aims for, checked against notifications received after it was registered.
+enum Target { Playing, Paused, Level(f64), Mute(bool), Media(String) }
 
 impl Target {
-    fn met(self, msg: &Incoming) -> bool {
+    fn met(&self, msg: &Incoming) -> bool {
         match (self, msg) {
             (Target::Playing, Incoming::PlayerStatus(p)) => p.state == PlayerState::Playing,
             (Target::Paused, Incoming::PlayerStatus(p)) => p.state == PlayerState::Paused,
-            (Target::Level(level), Incoming::Device(d)) => (d.level - level).abs() <= 0.005,
-            (Target::Mute(mute), Incoming::Device(d)) => d.mute == mute,
+            (Target::Level(level), Incoming::Device(d)) => (d.level - *level).abs() <= 0.005,
+            (Target::Mute(mute), Incoming::Device(d)) => d.mute == *mute,
+            (Target::Media(id), Incoming::Media(m)) => m.media_id == *id,
             _ => false,
         }
     }
 }
 
 /// What the owner asks the session task to do.
-enum Request { Detach, Command { id: u64, command: Command, target: Option<Target>, reply: oneshot::Sender<Outcome> } }
+/// No targets: a result 0 is `Acknowledged` at once.
+enum Request { Detach, Command { id: u64, command: Command, targets: Vec<Target>, reply: oneshot::Sender<Outcome> } }
 
-struct Pending { target: Option<Target>, seen: bool, result: Option<i64>, deadline: Instant, reply: oneshot::Sender<Outcome> }
+/// `unmet`: the targets not yet seen; one leaves once seen, so a later contrary state cannot undo it.
+struct Pending { targeted: bool, unmet: Vec<Target>, result: Option<i64>, deadline: Instant, reply: oneshot::Sender<Outcome> }
 
 impl Pending {
-    /// The outcome once settled at `now`; `seen` is latched, so a later contrary state cannot undo it.
+    /// The outcome once settled at `now`.
     fn outcome(&self, now: Instant) -> Option<Outcome> {
         match self.result {
             Some(code) if code != 0 => Some(Outcome::Rejected(code)),
-            Some(_) if self.target.is_none() => Some(Outcome::Acknowledged),
-            Some(_) if self.seen => Some(Outcome::Confirmed),
+            Some(_) if !self.targeted => Some(Outcome::Acknowledged),
+            Some(_) if self.unmet.is_empty() => Some(Outcome::Confirmed),
             Some(_) if now >= self.deadline => Some(Outcome::Acknowledged),
             None if now >= self.deadline => Some(Outcome::Unconfirmed),
             _ => None,
@@ -88,7 +93,7 @@ impl Pending {
 struct Tracker(HashMap<u64, Pending>);
 
 impl Tracker {
-    fn insert(&mut self, id: u64, target: Option<Target>, deadline: Instant, reply: oneshot::Sender<Outcome>) { self.0.insert(id, Pending { target, seen: false, result: None, deadline, reply }); }
+    fn insert(&mut self, id: u64, targets: Vec<Target>, deadline: Instant, reply: oneshot::Sender<Outcome>) { self.0.insert(id, Pending { targeted: !targets.is_empty(), unmet: targets, result: None, deadline, reply }); }
     fn next_deadline(&self) -> Option<Instant> { self.0.values().map(|p| p.deadline).min() }
 
     /// Sends and removes every entry that has settled by `now`.
@@ -103,7 +108,7 @@ impl Tracker {
     fn incoming(&mut self, msg: &Incoming, now: Instant) {
         self.settle(now);
         if let Incoming::RequestResult { request_id, result_code } = *msg && let Some(p) = self.0.get_mut(&request_id) { p.result = Some(result_code); }
-        for p in self.0.values_mut() { if p.target.is_some_and(|t| t.met(msg)) { p.seen = true; } }
+        for p in self.0.values_mut() { p.unmet.retain(|t| !t.met(msg)); }
         self.settle(now);
     }
 
@@ -112,7 +117,7 @@ impl Tracker {
     fn close(&mut self, now: Instant) { self.settle(now); for (_, p) in self.0.drain() { let _ = p.reply.send(Outcome::Unconfirmed); } }
 }
 
-pub struct Session { joined: bool, session_id: String, state: watch::Receiver<State>, requests: mpsc::Sender<Request>, task: JoinHandle<()> }
+pub struct Session { joined: bool, session_id: String, queue_url: String, state: watch::Receiver<State>, requests: mpsc::Sender<Request>, task: JoinHandle<()> }
 
 /// Shows only `joined`: never the user id or session id.
 impl fmt::Debug for Session {
@@ -124,7 +129,8 @@ impl Session {
 
     /// Connects with the pin, sends `startSession` and returns once `notifySessionStarted`
     /// arrives; the snapshot keeps arriving into the watch. `user_id` must be ASCII digits and
-    /// every `options` duration nonzero and representable, else `InvalidArgument` before connecting.
+    /// every `options` duration nonzero and representable and `queue_url` an http(s) URL, else
+    /// `InvalidArgument` before connecting.
     /// One `admission_timeout` deadline covers the `startSession` write and the wait (§14.2).
     pub async fn attach_with(addr: SocketAddr, pin: Pin, user_id: &str, options: Options) -> Result<Session, Error> {
         if user_id.is_empty() || !user_id.bytes().all(|b| b.is_ascii_digit()) || !options.valid() { return Err(Error::InvalidArgument); }
@@ -146,8 +152,9 @@ impl Session {
         let (requests, inbox) = mpsc::channel(16);
         // Built before the spawn: a task dropped before its first poll still publishes `Closed`.
         let end = Ending { state: tx, pending: Tracker::default() };
+        let queue_url = options.queue_url.clone();
         let task = tokio::spawn(run(ws, end, inbox, options));
-        Ok(Session { joined, session_id, state: rx, requests, task })
+        Ok(Session { joined, session_id, queue_url, state: rx, requests, task })
     }
 
     /// True if the receiver reported joining an existing session (§8.2).
@@ -156,31 +163,47 @@ impl Session {
     /// The mirror; every part is `None` until the receiver reports it.
     pub fn state(&self) -> watch::Receiver<State> { self.state.clone() }
 
-    pub async fn play(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Play { request_id }, Some(Target::Playing)).await }
-    pub async fn pause(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Pause { request_id }, Some(Target::Paused)).await }
-    pub async fn next(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Next { request_id }, None).await }
-    pub async fn previous(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Previous { request_id }, None).await }
+    pub async fn play(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Play { request_id }, vec![Target::Playing]).await }
+    pub async fn pause(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Pause { request_id }, vec![Target::Paused]).await }
+    pub async fn next(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Next { request_id }, vec![]).await }
+    pub async fn previous(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Previous { request_id }, vec![]).await }
     /// Sent as whole milliseconds (§9.2).
     pub async fn seek(&self, position: Duration) -> Result<Outcome, Error> {
         let position_ms = u64::try_from(position.as_millis()).map_err(|_| Error::InvalidArgument)?;
-        self.command(|request_id| Command::Seek { position_ms, request_id }, None).await
+        self.command(|request_id| Command::Seek { position_ms, request_id }, vec![]).await
     }
     /// `level` in `0.0..=1.0`; anything else (NaN included) is `InvalidArgument` and nothing is sent.
     pub async fn set_volume(&self, level: f32) -> Result<Outcome, Error> {
         if !(0.0..=1.0).contains(&level) { return Err(Error::InvalidArgument); }
         // Via the shortest decimal, so 0.3 goes on the wire as 0.3, not 0.30000001192092896.
         let level: f64 = level.to_string().parse().map_err(|_| Error::InvalidArgument)?;
-        self.command(|request_id| Command::SetVolume { level, request_id }, Some(Target::Level(level))).await
+        self.command(|request_id| Command::SetVolume { level, request_id }, vec![Target::Level(level)]).await
     }
-    pub async fn set_mute(&self, mute: bool) -> Result<Outcome, Error> { self.command(|request_id| Command::SetMute { mute, request_id }, Some(Target::Mute(mute))).await }
+    pub async fn set_mute(&self, mute: bool) -> Result<Outcome, Error> { self.command(|request_id| Command::SetMute { mute, request_id }, vec![Target::Mute(mute)]).await }
+
+    /// Starts `track` alone: creates a one-track cloud queue at `Options::queue_url`, then sends
+    /// `loadCloudQueue`, which hands the access token (never a refresh token) to the receiver.
+    /// `Confirmed` needs result 0 and, after the send, media with the track's id and PLAYING, in any
+    /// order. An empty track id or token is `InvalidArgument`; a closed session `Closed`; a queue
+    /// service failure `Cloud`: all before anything is sent to the receiver. Nothing is retried.
+    pub async fn play_track(&self, account: &Account, track: &Track) -> Result<Outcome, Error> {
+        if track.id.is_empty() || account.access_token.is_empty() { return Err(Error::InvalidArgument); }
+        if self.closed() { return Err(Error::Closed); }
+        let (queue_id, item_id) = cloud::create_queue(&self.queue_url, account, track).await?;
+        let (access_token, queue_url, track_box) = (account.access_token.clone(), self.queue_url.clone(), Box::new(track.clone()));
+        self.command(|request_id| Command::LoadCloudQueue { access_token, queue_url, queue_id, item_id, track: track_box, request_id },
+            vec![Target::Media(track.id.clone()), Target::Playing]).await
+    }
+
+    fn closed(&self) -> bool { matches!(self.state.borrow().connection, Connection::Closed(_)) }
 
     /// Hands the command to the session task and waits for it to settle (bounded by `command_timeout`
     /// there). `Err(Closed)` if the connection closed before the command could be sent.
-    async fn command(&self, make: impl FnOnce(u64) -> Command, target: Option<Target>) -> Result<Outcome, Error> {
-        if matches!(self.state.borrow().connection, Connection::Closed(_)) { return Err(Error::Closed); }
+    async fn command(&self, make: impl FnOnce(u64) -> Command, targets: Vec<Target>) -> Result<Outcome, Error> {
+        if self.closed() { return Err(Error::Closed); }
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (reply, outcome) = oneshot::channel();
-        self.requests.send(Request::Command { id, command: make(id), target, reply }).await.map_err(|_| Error::Closed)?;
+        self.requests.send(Request::Command { id, command: make(id), targets, reply }).await.map_err(|_| Error::Closed)?;
         outcome.await.map_err(|_| Error::Closed)
     }
 
@@ -271,10 +294,10 @@ async fn run(mut ws: Ws, mut end: Ending, mut requests: mpsc::Receiver<Request>,
             },
             // A dropped `Session` detaches too.
             request = requests.recv() => match request {
-                Some(Request::Command { id, command, target, reply }) => {
+                Some(Request::Command { id, command, targets, reply }) => {
                     // Registered before the write; a failed write leaves it to settle Unconfirmed below.
                     let deadline = Instant::now() + options.command_timeout;
-                    pending.insert(id, target, deadline, reply);
+                    pending.insert(id, targets, deadline, reply);
                     if let Some(reason) = write(&mut ws, Message::text(command.to_json()), deadline, keepalive).await { break (reason, Finish::Drop) }
                 }
                 Some(Request::Detach) | None => break (CloseReason::Detached, Finish::Handshake),
@@ -313,7 +336,7 @@ mod tests {
     fn one(target: Option<Target>, t0: Instant) -> (Tracker, oneshot::Receiver<Outcome>) {
         let (reply, rx) = oneshot::channel();
         let mut tracker = Tracker::default();
-        tracker.insert(1, target, t0 + D, reply);
+        tracker.insert(1, target.into_iter().collect(), t0 + D, reply);
         (tracker, rx)
     }
 
@@ -355,6 +378,31 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(Outcome::Unconfirmed));
     }
 
+    /// `play_track`: result 0 plus the requested media id and PLAYING, in any order, each latched.
+    #[test]
+    fn two_targets_need_both() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let media = |id: &str| Incoming::Media(crate::Media { item_id: "i".into(), media_id: id.into(), title: None, artists: vec![], album: None, duration_ms: None, image_url: None });
+        let both = || vec![Target::Media("42".into()), Target::Playing];
+        let (reply, mut rx) = oneshot::channel();
+        let mut t = Tracker::default();
+        t.insert(1, both(), t0 + D, reply);
+        t.incoming(&player(PlayerState::Playing), t0 + ms(1));
+        t.incoming(&player(PlayerState::Paused), t0 + ms(2));
+        t.incoming(&result(1, 0), t0 + ms(3));
+        t.incoming(&media("7"), t0 + ms(4));
+        assert!(rx.try_recv().is_err(), "another media id");
+        t.incoming(&media("42"), t0 + ms(5));
+        assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed), "media last, PLAYING latched");
+        let (reply, mut rx) = oneshot::channel();
+        t.insert(2, both(), t0 + D, reply);
+        t.incoming(&media("42"), t0 + ms(1));
+        t.incoming(&result(2, 0), t0 + ms(2));
+        t.settle(t0 + D);
+        assert_eq!(rx.try_recv(), Ok(Outcome::Acknowledged), "media without PLAYING");
+    }
+
     /// A write can stall past a deadline (the loop does not poll deadlines meanwhile): closing
     /// settles what is overdue by the rules first, then drains the rest `Unconfirmed`.
     #[test]
@@ -362,7 +410,7 @@ mod tests {
         let t0 = Instant::now();
         let (mut t, mut overdue) = one(Some(Target::Paused), t0);
         let (reply, mut fresh) = oneshot::channel();
-        t.insert(2, Some(Target::Paused), t0 + 2 * D, reply);
+        t.insert(2, vec![Target::Paused], t0 + 2 * D, reply);
         t.incoming(&result(1, 0), t0 + Duration::from_millis(1));
         t.incoming(&result(2, 0), t0 + Duration::from_millis(1));
         t.close(t0 + D + Duration::from_secs(3));

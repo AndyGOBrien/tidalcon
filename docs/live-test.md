@@ -46,3 +46,33 @@ sends `endSession`.
 
 Space actions at least 1.5 s apart. Never repeat a failing command blindly: an `unconfirmed`
 outcome may still have reached the receiver. Record the outcomes without identifiers.
+
+## Starting a track
+
+`live_play_track` (also `#[ignore]`d) contacts TIDAL's queue service as well as the receiver. It
+needs three more variables, never printed: `TIDALCON_LIVE_TOKEN` (a TIDAL access token),
+`TIDALCON_LIVE_COUNTRY` (the account's country code), `TIDALCON_LIVE_TRACK_ID`; optionally
+`TIDALCON_LIVE_TITLE`. The token is handed to the receiver; no refresh token is sent.
+
+```
+TIDALCON_LIVE_ADDR=… TIDALCON_LIVE_PIN=… TIDALCON_LIVE_USER_ID=… TIDALCON_LIVE_TOKEN=… \
+  TIDALCON_LIVE_COUNTRY=… TIDALCON_LIVE_TRACK_ID=… \
+  /home/andyo/.local/bin/run-limited env CARGO_BUILD_JOBS=4 \
+  cargo test -j 4 --test live -- --ignored --nocapture --test-threads=1 live_play_track
+```
+
+**Precondition: device volume 0.** Set it to 0 beforehand (official app or the receiver's vendor interface). The
+test refuses to continue, and detaches, unless the mirrored volume is known and exactly 0; it never
+changes the volume itself.
+
+It calls `play_track` once (never retried), prints only the outcome variant and whether the
+player position advanced across ~5 s, then detaches. Two independent signals are required
+(spec addendum, "Live verification"):
+
+1. this controller: outcome `Confirmed` **and** `position advanced: true`;
+2. the receiver's own vendor HTTP status (`getPlayerStatus`; the spec names a `scripts/wiim`
+   wrapper, which is not in this repository yet): play state with an advancing position, still at
+   volume 0.
+
+Record the result without identifiers. An `Acknowledged` or `Unconfirmed` outcome may still have
+started playback: check signal 2 before trying anything again.

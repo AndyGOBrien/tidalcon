@@ -1,5 +1,4 @@
 //! The TIDAL cloud queue service (docs/spec.md, addendum "starting a track", steps 1 and 2).
-#![cfg_attr(not(test), expect(dead_code, reason = "Session::play_track, the next task, is the caller"))]
 
 use crate::{Error, transport::provider};
 use reqwest::{Url, header::ACCEPT, redirect::Policy};

@@ -50,3 +50,8 @@ required-features = ["sim"]
 name = "closure"
 path = "tests/closure.rs"
 required-features = ["sim"]
+
+[[test]]
+name = "play_track"
+path = "tests/play_track.rs"
+required-features = ["sim"]

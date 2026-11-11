@@ -105,6 +105,17 @@ impl Playback {
                 player["progress"] = 0.into();
                 (vec![media, player], 2)
             }
+            // Spec addendum "starting a track": the new queue, its media from `currentMediaInfo`, BUFFERING, PLAYING, then the result.
+            "loadCloudQueue" => {
+                let info = command.get("currentMediaInfo")?.clone();
+                let queue = json!({"command": "notifyQueueChanged", "queueInfo": command.get("queueInfo")?.clone()});
+                player["duration"] = info["metadata"]["duration"].as_u64().unwrap_or(0).into();
+                player["progress"] = 0.into();
+                player["playerState"] = "BUFFERING".into();
+                let buffering = player.clone();
+                player["playerState"] = "PLAYING".into();
+                (vec![queue, json!({"command": "notifyMediaChanged", "mediaInfo": info}), buffering, player], 4)
+            }
             _ => return None,
         };
         for m in &state { self.record(m); }
@@ -164,7 +175,9 @@ impl SimReceiver {
     }
     pub fn addr(&self) -> SocketAddr { self.addr }
     pub fn pin(&self) -> Pin { self.pin }
-    /// Every text message from any controller, in arrival order (non-JSON text as a JSON string).
+    /// Every text message from any controller, in arrival order (non-JSON text as a JSON string),
+    /// verbatim: `startSession`'s user id and `loadCloudQueue`'s access token included. Nothing else
+    /// here (`SimConfig`'s `Debug`, the snapshot later admissions get) carries the token.
     pub fn received(&self) -> Vec<Value> { self.shared.received.lock().unwrap().clone() }
     /// Completed WebSocket upgrades (counted once the server side of the upgrade returned).
     pub fn upgrades(&self) -> usize { self.shared.upgrades.load(Ordering::SeqCst) }
@@ -403,6 +416,21 @@ mod tests {
             assert!(playback.command(&command).is_none(), "{command}");
         }
         assert_eq!(playback.snapshot, SimConfig::default().snapshot);
+    }
+
+    #[test]
+    fn load_cloud_queue_starts_the_track() {
+        let mut playback = Playback { snapshot: SimConfig::default().snapshot, items: 1 };
+        let queue = json!({"maxAfterSize": 10, "maxBeforeSize": 10, "queueId": "q-1", "repeatMode": "off", "shuffled": false});
+        let media = json!({"itemId": "item-9", "mediaId": "42", "mediaType": 0, "metadata": {"duration": 5000, "title": "T"}});
+        let token = format!("fake-token-{}", 4711);
+        let load = json!({"command": "loadCloudQueue", "requestId": 7, "queueInfo": queue, "currentMediaInfo": media, "contentServerInfo": {"authInfo": {"headerAuth": token}}});
+        let player = |state: &str| json!({"command": "notifyPlayerStatusChanged", "duration": 5000, "playerState": state, "progress": 0});
+        let (state, at) = playback.command(&load).unwrap();
+        assert_eq!(state, [json!({"command": "notifyQueueChanged", "queueInfo": queue}), json!({"command": "notifyMediaChanged", "mediaInfo": media}), player("BUFFERING"), player("PLAYING")]);
+        assert_eq!(at, 4, "result last");
+        assert!(!format!("{:?}", playback.snapshot).contains(&token), "the snapshot keeps no token");
+        assert!(playback.command(&json!({"command": "loadCloudQueue", "requestId": 8})).is_none(), "malformed");
     }
 
     #[test]
