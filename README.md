@@ -65,6 +65,15 @@ Not in scope (v1): starting playback (cloud queue, `loadCloudQueue`, credential 
 auto-reconnect, `endSession`, `resumeSession`, queue edits, shuffle/repeat, device-specific
 behavior, named controller presence.
 
+## Starting a track
+
+Work in progress (docs/spec.md, addendum 2026-11-11). So far the crate has `Account` (its `Debug`
+redacts the token), `Track`, `Error::Cloud { status }`, a crate-private client that creates a
+one-track cloud queue over HTTPS (reqwest on the crate's rustls provider, 15 s timeout, no
+redirects, no retries), and the `loadCloudQueue` command message. `Session::play_track` does not
+exist yet. Whether the TIDAL queue service and receivers accept a third-party access token is
+**unproven**: only the fakes in the tests have seen these requests.
+
 ## Known limits
 
 - **No auto-reconnect.** A lost connection ends the session with a `CloseReason`; the caller

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Line-coverage gate (docs/plan.md, Task 7): 100% for protocol.rs, state.rs, session.rs and
+# Line-coverage gate (docs/plan.md, Task 7): 100% for cloud.rs, protocol.rs, state.rs, session.rs and
 # transport.rs; >=90% for the crate; discovery.rs may miss only lines inside `discover`.
 # Every cargo invocation runs on at most four CPUs via run-limited.
 set -euo pipefail
@@ -25,7 +25,7 @@ for name, l in sorted(files.items()):
     print(f"{name:<14}{l['count']:>7}{l['count'] - l['covered']:>8}{l['percent']:>8.2f}%")
 total = data["totals"]["lines"]
 print(f"{'TOTAL':<14}{total['count']:>7}{total['count'] - total['covered']:>8}{total['percent']:>8.2f}%")
-for name in ["protocol.rs", "state.rs", "session.rs", "transport.rs"]:
+for name in ["cloud.rs", "protocol.rs", "state.rs", "session.rs", "transport.rs"]:
     l = files.get(name)
     if l is None: fail(f"{name}: no coverage data")
     elif l["covered"] != l["count"]: fail(f"{name}: {l['count'] - l['covered']} line(s) not covered")

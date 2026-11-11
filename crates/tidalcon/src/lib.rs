@@ -2,12 +2,14 @@
 
 pub mod discovery;
 pub mod protocol;
+mod cloud;
 mod session;
 #[cfg(feature = "sim")]
 pub mod sim;
 pub mod state;
 mod transport;
 
+pub use cloud::{Account, Track};
 pub use discovery::{Receiver, Record, discover, select};
 pub use protocol::{DeviceStatus, Media, PlayerState, PlayerStatus, QueueRef};
 pub use session::{Options, Outcome, Session};
@@ -28,6 +30,8 @@ pub enum Error {
     #[error("the receiver reported a session error")] SessionError,
     #[error("the connection is closed")] Closed,
     #[error("invalid argument")] InvalidArgument,
+    /// The TIDAL queue service failed; carries only the HTTP status, if there was one.
+    #[error("the queue service request failed")] Cloud { status: Option<u16> },
 }
 
 /// SHA-256 of a receiver's leaf certificate DER (protocol §5.3). Shown as 64 lowercase hex digits.

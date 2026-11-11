@@ -1,5 +1,6 @@
 //! Wire messages: outgoing commands and incoming notifications (protocol §7–§10).
 
+use crate::Track;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{fmt, io};
@@ -12,6 +13,7 @@ pub enum Command {
     Seek { position_ms: u64, request_id: u64 },
     SetVolume { level: f64, request_id: u64 },
     SetMute { mute: bool, request_id: u64 },
+    LoadCloudQueue { access_token: String, queue_url: String, queue_id: String, item_id: String, track: Box<Track>, request_id: u64 },
 }
 
 impl Command {
@@ -28,6 +30,21 @@ impl Command {
             Command::Seek { position_ms, request_id } => json!({"command": "seek", "position": position_ms, "requestId": request_id}),
             Command::SetVolume { level, request_id } => json!({"command": "setVolume", "level": level, "requestId": request_id}),
             Command::SetMute { mute, request_id } => json!({"command": "setMute", "mute": mute, "requestId": request_id}),
+            Command::LoadCloudQueue { ref access_token, ref queue_url, ref queue_id, ref item_id, ref track, request_id } => {
+                let bearer = format!("Bearer {access_token}");
+                json!({"autoplay": true, "command": "loadCloudQueue",
+                    "contentServerInfo": {"authInfo": {"headerAuth": bearer, "oauthServerInfo": {
+                        "authInfo": {"oauthParameters": {"accessToken": access_token, "refreshToken": "NO TOKEN"}},
+                        "formParameters": {"grant_type": "switch_client", "scope": "r_usr"}, "serverUrl": "https://auth.tidal.com/v1/oauth2/token/"}},
+                        // ponytail: fixed quality and a one-track queue; add parameters when a consumer needs them.
+                        "queryParameters": {"audioquality": "HI_RES_LOSSLESS"}, "serverUrl": "https://api.tidal.com/v1"},
+                    "currentMediaInfo": {"itemId": item_id, "mediaId": track.id, "mediaType": 0, "metadata": {"albumTitle": track.album,
+                        "artists": track.artists, "duration": u64::try_from(track.duration.as_millis()).unwrap_or(u64::MAX), "title": track.title}},
+                    "position": 0,
+                    "queueInfo": {"maxAfterSize": 10, "maxBeforeSize": 10, "queueId": queue_id, "repeatMode": "off", "shuffled": false},
+                    "queueServerInfo": {"authInfo": {"headerAuth": bearer}, "serverUrl": queue_url},
+                    "requestId": request_id})
+            }
         };
         let mut out = Vec::new();
         v.serialize(&mut serde_json::Serializer::with_formatter(&mut out, Json11)).expect("Value serializes to a Vec");
@@ -54,6 +71,8 @@ impl fmt::Debug for Command {
             Command::Seek { position_ms, request_id } => f.debug_struct("Seek").field("position_ms", position_ms).field("request_id", request_id).finish(),
             Command::SetVolume { level, request_id } => f.debug_struct("SetVolume").field("level", level).field("request_id", request_id).finish(),
             Command::SetMute { mute, request_id } => f.debug_struct("SetMute").field("mute", mute).field("request_id", request_id).finish(),
+            Command::LoadCloudQueue { queue_url, queue_id, item_id, track, request_id, .. } => f.debug_struct("LoadCloudQueue").field("access_token", &"<redacted>")
+                .field("queue_url", queue_url).field("queue_id", queue_id).field("item_id", item_id).field("track", track).field("request_id", request_id).finish(),
         }
     }
 }
@@ -198,6 +217,35 @@ mod tests {
         assert!(!s.contains("12345"), "{s}");
         assert!(s.contains("<redacted>"), "{s}");
         assert!(format!("{:?}", Command::Seek { position_ms: 9, request_id: 1 }).contains("Seek"));
+    }
+
+    fn load() -> Command {
+        let track = crate::Track { id: "42".into(), title: "Title".into(), artists: vec!["A".into(), "B".into()], album: "Album".into(), duration: std::time::Duration::from_millis(366000) };
+        Command::LoadCloudQueue { access_token: format!("fake-token-{}", 4711), queue_url: "https://q.example/v1/queues".into(),
+            queue_id: "q-1".into(), item_id: "item-9".into(), track: Box::new(track), request_id: 3 }
+    }
+
+    #[test]
+    fn load_cloud_queue_serializes_to_the_android_shape() {
+        let auth = json!({"headerAuth": "Bearer fake-token-4711"});
+        assert_eq!(val(&load()), json!({"autoplay": true, "command": "loadCloudQueue",
+            "contentServerInfo": {"authInfo": {"headerAuth": "Bearer fake-token-4711", "oauthServerInfo": {
+                "authInfo": {"oauthParameters": {"accessToken": "fake-token-4711", "refreshToken": "NO TOKEN"}},
+                "formParameters": {"grant_type": "switch_client", "scope": "r_usr"}, "serverUrl": "https://auth.tidal.com/v1/oauth2/token/"}},
+                "queryParameters": {"audioquality": "HI_RES_LOSSLESS"}, "serverUrl": "https://api.tidal.com/v1"},
+            "currentMediaInfo": {"itemId": "item-9", "mediaId": "42", "mediaType": 0,
+                "metadata": {"albumTitle": "Album", "artists": ["A", "B"], "duration": 366000, "title": "Title"}},
+            "position": 0,
+            "queueInfo": {"maxAfterSize": 10, "maxBeforeSize": 10, "queueId": "q-1", "repeatMode": "off", "shuffled": false},
+            "queueServerInfo": {"authInfo": auth, "serverUrl": "https://q.example/v1/queues"},
+            "requestId": 3}));
+    }
+
+    #[test]
+    fn load_cloud_queue_debug_redacts_token() {
+        for s in [format!("{:?}", load()), format!("{:#?}", load())] {
+            assert!(!s.contains("fake-token-4711") && s.contains("<redacted>") && s.contains("LoadCloudQueue") && s.contains("q-1"), "{s}");
+        }
     }
 
     #[test]
