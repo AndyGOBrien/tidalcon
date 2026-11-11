@@ -25,10 +25,11 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 
 const fn cloud(status: Option<u16>) -> Error { Error::Cloud { status } }
 
-/// Step 1's request body. `source_type` for a lone track is a guess (only `PLAYLIST` was observed).
+/// Step 1's request body. `source_type` must be a value the official Android app knows, or that app
+/// cannot display the queue when it joins (measured 2026-11-11: it rejects `TRACK`; `tidalConnect` works).
 fn queue_body(track: &Track) -> Value {
     json!({"items": [{"media_id": track.id, "type": "track",
-        "properties": {"active": "false", "original_order": "0", "source_id": track.id, "source_type": "TRACK"}}],
+        "properties": {"active": "false", "original_order": "0", "source_id": track.id, "source_type": "tidalConnect"}}],
         "properties": {"position": 0}, "repeat_mode": "off", "shuffled": false})
 }
 
@@ -79,7 +80,7 @@ mod tests {
     #[test]
     fn queue_body_is_the_observed_shape() {
         assert_eq!(queue_body(&track()), json!({"items": [{"media_id": "42", "type": "track",
-            "properties": {"active": "false", "original_order": "0", "source_id": "42", "source_type": "TRACK"}}],
+            "properties": {"active": "false", "original_order": "0", "source_id": "42", "source_type": "tidalConnect"}}],
             "properties": {"position": 0}, "repeat_mode": "off", "shuffled": false}));
     }
 

@@ -181,8 +181,8 @@ test; both are now **measured** (see "Live result 2026-11-11" below).
 1. `POST {queue_url}?countryCode=<cc>&locale=en_US&deviceType=DESKTOP`, headers
    `Authorization: Bearer <access token>`, `Accept: application/json`,
    `Content-Type: application/json`, body
-   `{"items":[{"media_id":"<track id>","type":"track","properties":{"active":"false","original_order":"0","source_id":"<track id>","source_type":"TRACK"}}],"properties":{"position":0},"repeat_mode":"off","shuffled":false}`.
-   200 → JSON object with string `id` (the queue id). `source_type: "TRACK"` for a lone track
+   `{"items":[{"media_id":"<track id>","type":"track","properties":{"active":"false","original_order":"0","source_id":"<track id>","source_type":"tidalConnect"}}],"properties":{"position":0},"repeat_mode":"off","shuffled":false}`.
+   200 → JSON object with string `id` (the queue id). `source_type: "tidalConnect"` for a lone track
    was accepted by the queue service in the live test (the official clients were only seen
    sending `PLAYLIST`); the body stays in one function.
 2. `GET {queue_url}/<queue id>/items?countryCode=<cc>&locale=en_US&deviceType=DESKTOP&offset=0&limit=100`
@@ -236,7 +236,7 @@ play state with an advancing position at volume 0. `scripts/wiim` wraps the vend
 One pass, one track, WiiM at volume 0, through `peri connect start`:
 
 - The TIDAL queue service accepted the third-party access token and the single-track body with
-  `source_type: "TRACK"`.
+  `source_type: "tidalConnect"`.
 - The receiver accepted `loadCloudQueue`. Playback was confirmed both ways: the `Confirmed`
   outcome with the mirrored position advancing, and the vendor status reporting `play` at
   volume 0 with the position advancing across three samples and the expected title.
@@ -245,3 +245,21 @@ One pass, one track, WiiM at volume 0, through `peri connect start`:
 
 Still unproven: token expiry and renewal during long playback, multi-track queues, and the
 Denon receiver.
+
+### Official clients alongside (measured 2026-11-11, WiiM at volume 0)
+
+- `source_type` matters to other controllers. With `"TRACK"` the queue service, the WiiM and the
+  Windows app were all satisfied, but the Android app (2.212.0) logged `Unsupported source mime
+  type = TRACK`, kept stale metadata and showed a connection error. Its accepted values are
+  case-sensitive (`playlist`, `album`, `mix`, `artist`, `search`, `items`, `tidalConnect`, …; read
+  from the app's code). With `"tidalConnect"` the Android app joined a track started by this crate
+  without taking over and showed the right title, artist, format and "Playing from TIDAL connect".
+- The Windows app takes over when the WiiM is selected in it: it loads its own queue, replacing
+  the one this crate started (twice out of two). Once connected, it follows tracks started by this
+  crate and shows them in its queue.
+- With both official apps and this crate attached: a start from this crate appeared in both apps;
+  pause from Android and play from Windows reached the receiver and this crate's mirror.
+- Once, with all three attached and `"TRACK"` still in use, the receiver dropped every controller
+  connection at the moment a pause from this crate took effect (outcome `Unconfirmed`, mirror
+  closed with a transport reason, Windows fell back to local output). Not reproduced in two later
+  pauses; cause unknown.
