@@ -33,11 +33,11 @@ fn queue_body(track: &Track) -> Value {
 }
 
 /// rustls with the crate's provider (never the process default) and the platform's roots;
-/// no redirects, no retries.
+/// no redirects, no retries, no pooled connection to replay a request on.
 fn client() -> Result<reqwest::Client, Error> {
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider())).with_safe_default_protocol_versions().expect("the provider supports the default versions")
         .with_platform_verifier().ok().ok_or(cloud(None))?.with_no_client_auth();
-    reqwest::Client::builder().tls_backend_preconfigured(tls).redirect(Policy::none()).timeout(TIMEOUT).build().ok().ok_or(cloud(None))
+    reqwest::Client::builder().tls_backend_preconfigured(tls).redirect(Policy::none()).retry(reqwest::retry::never()).pool_max_idle_per_host(0).timeout(TIMEOUT).build().ok().ok_or(cloud(None))
 }
 
 /// Sends and decodes a JSON reply. The reqwest error is dropped: its `Display` can carry the URL.
@@ -141,7 +141,29 @@ mod tests {
         drop(l);
         assert_cloud(create_queue(&url, &account(), &track()).await, None);
         assert_cloud(create_queue("not a url", &account(), &track()).await, None);
+    }
+
+    #[tokio::test]
+    async fn malformed_token_sends_nothing() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ok(json!({"id": "q-1"}))).mount(&s).await;
+        Mock::given(method("GET")).respond_with(items()).mount(&s).await;
         let bad = Account { access_token: "bad\ntoken".into(), country_code: "NL".into() };
-        assert!(matches!(create_queue(&url, &bad, &track()).await, Err(Error::Cloud { status: None })));
+        assert!(matches!(create_queue(&format!("{}/v1/queues", s.uri()), &bad, &track()).await, Err(Error::Cloud { status: None })));
+        assert!(s.received_requests().await.unwrap().is_empty());
+    }
+
+    /// A server that reads the request and hangs up unanswered gets exactly one connection.
+    #[tokio::test]
+    async fn dropped_request_is_not_replayed() {
+        use std::io::Read;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/queues", l.local_addr().unwrap());
+        let accept = l.try_clone().unwrap();
+        let first = std::thread::spawn(move || { let (mut c, _) = accept.accept().unwrap(); let _ = c.read(&mut [0; 4096]); });
+        assert_cloud(create_queue(&url, &account(), &track()).await, None);
+        first.join().unwrap();
+        l.set_nonblocking(true).unwrap();
+        assert_eq!(l.accept().map(|_| ()).unwrap_err().kind(), std::io::ErrorKind::WouldBlock, "a second connection arrived");
     }
 }
