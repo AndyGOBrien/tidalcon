@@ -173,8 +173,8 @@ only: no pushes or PRs. `tidalcon-poc` stays uncommitted.
 Required by the user for the proof-of-concept MVP. Reverses the "starting playback" non-goal
 for the single-track case only. Shapes below are **observed** from the official Android and
 Windows clients (private captures, values masked); whether a third-party access token is
-accepted by the queue service and by the receiver's token exchange is **unknown until the live
-test** and must be documented as such.
+accepted by the queue service and by the receiver's token exchange was unknown until the live
+test; both are now **measured** (see "Live result 2026-11-11" below).
 
 ### Flow
 
@@ -182,8 +182,9 @@ test** and must be documented as such.
    `Authorization: Bearer <access token>`, `Accept: application/json`,
    `Content-Type: application/json`, body
    `{"items":[{"media_id":"<track id>","type":"track","properties":{"active":"false","original_order":"0","source_id":"<track id>","source_type":"TRACK"}}],"properties":{"position":0},"repeat_mode":"off","shuffled":false}`.
-   200 → JSON object with string `id` (the queue id). `source_type` for a lone track is a guess
-   (only `PLAYLIST` was observed); keep the body in one function so the live test can correct it.
+   200 → JSON object with string `id` (the queue id). `source_type: "TRACK"` for a lone track
+   was accepted by the queue service in the live test (the official clients were only seen
+   sending `PLAYLIST`); the body stays in one function.
 2. `GET {queue_url}/<queue id>/items?countryCode=<cc>&locale=en_US&deviceType=DESKTOP&offset=0&limit=100`
    → `{"items":[{"id":"<item id>","media_id":"…","type":"track","properties":{…}}],"offset":0,"limit":100,"total":1}`.
    The first item's `id` is the item id.
@@ -229,3 +230,18 @@ impl Session { pub async fn play_track(&self, account: &Account, track: &Track) 
 Two independent signals, both required: (1) the `Confirmed` outcome plus the player position
 advancing in the mirror; (2) the WiiM's own vendor HTTP status (`getPlayerStatus`) reporting
 play state with an advancing position at volume 0. `scripts/wiim` wraps the vendor calls.
+
+### Live result 2026-11-11 (measured)
+
+One pass, one track, WiiM at volume 0, through `peri connect start`:
+
+- The TIDAL queue service accepted the third-party access token and the single-track body with
+  `source_type: "TRACK"`.
+- The receiver accepted `loadCloudQueue`. Playback was confirmed both ways: the `Confirmed`
+  outcome with the mirrored position advancing, and the vendor status reporting `play` at
+  volume 0 with the position advancing across three samples and the expected title.
+- A fresh process then attached with `joined: yes` and paused it (`confirmed`; vendor status
+  `pause`).
+
+Still unproven: token expiry and renewal during long playback, multi-track queues, and the
+Denon receiver.

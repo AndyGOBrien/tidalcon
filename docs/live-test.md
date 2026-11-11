@@ -26,7 +26,7 @@ user id (see README, "Logging and privacy").
 ```
 TIDALCON_LIVE_ADDR=… TIDALCON_LIVE_PIN=… TIDALCON_LIVE_USER_ID=… \
   /home/andyo/.local/bin/run-limited env CARGO_BUILD_JOBS=4 \
-  cargo test -j 4 --test live -- --ignored --nocapture --test-threads=1
+  cargo test -j 4 --test live -- --ignored --nocapture --test-threads=1 --exact live_attach_and_detach
 ```
 
 It attaches, prints `joined` and whether each state part (player, media, queue, device) is
@@ -58,21 +58,24 @@ needs three more variables, never printed: `TIDALCON_LIVE_TOKEN` (a TIDAL access
 TIDALCON_LIVE_ADDR=… TIDALCON_LIVE_PIN=… TIDALCON_LIVE_USER_ID=… TIDALCON_LIVE_TOKEN=… \
   TIDALCON_LIVE_COUNTRY=… TIDALCON_LIVE_TRACK_ID=… \
   /home/andyo/.local/bin/run-limited env CARGO_BUILD_JOBS=4 \
-  cargo test -j 4 --test live -- --ignored --nocapture --test-threads=1 live_play_track
+  cargo test -j 4 --test live -- --ignored --nocapture --test-threads=1 --exact live_play_track
 ```
 
-**Precondition: device volume 0.** Set it to 0 beforehand (official app or the receiver's vendor interface). The
+**Precondition: device volume 0.** Set it to 0 beforehand: `scripts/wiim <ip> vol0` (or the
+official app), and check it with `scripts/wiim <ip> status`. The
 test refuses to continue, and detaches, unless the mirrored volume is known and exactly 0; it never
 changes the volume itself.
 
 It calls `play_track` once (never retried), prints only the outcome variant and whether the
-player position advanced across ~5 s, then detaches. Two independent signals are required
+player position advanced across ~5 s, detaches, and then fails unless the outcome is `Confirmed`
+and the position advanced. Two independent signals are required
 (spec addendum, "Live verification"):
 
 1. this controller: outcome `Confirmed` **and** `position advanced: true`;
-2. the receiver's own vendor HTTP status (`getPlayerStatus`; the spec names a `scripts/wiim`
-   wrapper, which is not in this repository yet): play state with an advancing position, still at
-   volume 0.
+2. the receiver's own vendor HTTP status: run `scripts/wiim <ip> status` a few times (it wraps
+   `getPlayerStatus`; `vol0` and `vol <n>` set the volume and print the status). Require
+   `state=play` with an advancing position, still at `vol=0`.
 
-Record the result without identifiers. An `Acknowledged` or `Unconfirmed` outcome may still have
+Record the result without identifiers. The first pass (2026-11-11, via `peri connect start`)
+met both signals; see docs/spec.md, "Live result 2026-11-11". An `Acknowledged` or `Unconfirmed` outcome may still have
 started playback: check signal 2 before trying anything again.

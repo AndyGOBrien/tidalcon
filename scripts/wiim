@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# WiiM / LinkPlay vendor HTTP status, independent of TIDAL Connect.
+# usage: wiim <ip> status | vol0 | vol <n>
+# status prints: state, volume, mute, position ms, duration ms, title (decoded). Nothing else.
+set -euo pipefail
+ip=$1 cmd=${2:-status}
+api() { curl -sk --max-time 5 "https://$ip/httpapi.asp?command=$1"; }
+case $cmd in
+  status) api getPlayerStatus | python3 -I -c '
+import json,sys
+d=json.load(sys.stdin)
+t=d.get("Title","")
+try: t=bytes.fromhex(t).decode()
+except Exception: pass
+print("state=%s vol=%s mute=%s pos_ms=%s dur_ms=%s mode=%s title=%r"%(d.get("status"),d.get("vol"),d.get("mute"),d.get("curpos"),d.get("totlen"),d.get("mode"),t))' ;;
+  vol0) api setPlayerCmd:vol:0 >/dev/null; "$0" "$ip" status ;;
+  vol) api "setPlayerCmd:vol:$3" >/dev/null; "$0" "$ip" status ;;
+  *) echo "usage: wiim <ip> status|vol0|vol <n>" >&2; exit 2 ;;
+esac

@@ -108,7 +108,10 @@ impl Playback {
             // Spec addendum "starting a track": the new queue, its media from `currentMediaInfo`, BUFFERING, PLAYING, then the result.
             "loadCloudQueue" => {
                 let info = command.get("currentMediaInfo")?.clone();
-                let queue = json!({"command": "notifyQueueChanged", "queueInfo": command.get("queueInfo")?.clone()});
+                // The receiver reports its own spelling, `OFF`, for the lowercase load value (§§9.4/10.2).
+                let mut reported = command.get("queueInfo")?.clone();
+                reported["repeatMode"] = "OFF".into();
+                let queue = json!({"command": "notifyQueueChanged", "queueInfo": reported});
                 player["duration"] = info["metadata"]["duration"].as_u64().unwrap_or(0).into();
                 player["progress"] = 0.into();
                 player["playerState"] = "BUFFERING".into();
@@ -427,8 +430,13 @@ mod tests {
         let load = json!({"command": "loadCloudQueue", "requestId": 7, "queueInfo": queue, "currentMediaInfo": media, "contentServerInfo": {"authInfo": {"headerAuth": token}}});
         let player = |state: &str| json!({"command": "notifyPlayerStatusChanged", "duration": 5000, "playerState": state, "progress": 0});
         let (state, at) = playback.command(&load).unwrap();
-        assert_eq!(state, [json!({"command": "notifyQueueChanged", "queueInfo": queue}), json!({"command": "notifyMediaChanged", "mediaInfo": media}), player("BUFFERING"), player("PLAYING")]);
+        // The load carries the lowercase load value; the receiver reports its own uppercase spelling (§§9.4/10.2).
+        let mut reported = queue.clone();
+        reported["repeatMode"] = "OFF".into();
+        let changed = json!({"command": "notifyQueueChanged", "queueInfo": reported});
+        assert_eq!(state, [changed.clone(), json!({"command": "notifyMediaChanged", "mediaInfo": media}), player("BUFFERING"), player("PLAYING")]);
         assert_eq!(at, 4, "result last");
+        assert_eq!(playback.last("notifyQueueChanged", Value::Null), changed, "the retained snapshot keeps the receiver spelling");
         assert!(!format!("{:?}", playback.snapshot).contains(&token), "the snapshot keeps no token");
         assert!(playback.command(&json!({"command": "loadCloudQueue", "requestId": 8})).is_none(), "malformed");
     }

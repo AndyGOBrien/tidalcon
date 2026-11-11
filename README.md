@@ -83,16 +83,19 @@ the crate's rustls provider, 15 s timeout, no redirects) and then sends `loadClo
   closed session `Closed`; neither makes a request. Nothing is retried.
 - `Account`'s `Debug` redacts the token; so does the command's.
 
-Whether the TIDAL queue service and receivers accept a third-party access token is **unproven**:
-only the fakes in the tests (wiremock, the simulator) have seen these requests. See
-[docs/live-test.md](docs/live-test.md), "Starting a track".
+**Measured live once (2026-11-11, WiiM at volume 0):** the TIDAL queue service accepted a
+third-party access token and the single-track body, the receiver accepted `loadCloudQueue`, and
+playback was confirmed both by the `Confirmed` outcome with an advancing position and by the
+receiver's own vendor status. Still unproven: token expiry and renewal during long playback,
+multi-track queues, and other receivers (the Denon). See docs/spec.md ("Live result
+2026-11-11") and [docs/live-test.md](docs/live-test.md), "Starting a track".
 
 ## Known limits
 
 - **No auto-reconnect.** A lost connection ends the session with a `CloseReason`; the caller
   re-attaches.
-- **Single-track start only, unproven live.** `play_track` starts one track; anything else must
-  be started by an official client.
+- **Single-track start only, one live pass on the WiiM.** `play_track` starts one track;
+  anything else must be started by an official client.
 - **IPv6 link-local scope is dropped** in discovery, so an IPv6-only receiver on a link-local
   address is unreachable (IPv4 is preferred whenever present).
 - **The user id length is unbounded.** It must be ASCII digits; its length is not checked.

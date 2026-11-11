@@ -3,7 +3,7 @@
 //! no value or identifier.
 //!
 //! TIDALCON_LIVE_ADDR=ip:port TIDALCON_LIVE_PIN=<64 hex> TIDALCON_LIVE_USER_ID=<digits> \
-//!   cargo test --test live -- --ignored --nocapture live_attach_and_detach
+//!   cargo test --test live -- --ignored --nocapture --exact live_attach_and_detach
 //! plus TIDALCON_LIVE_TOKEN, TIDALCON_LIVE_COUNTRY, TIDALCON_LIVE_TRACK_ID (optional
 //! TIDALCON_LIVE_TITLE) for `live_play_track`.
 
@@ -55,11 +55,15 @@ async fn live_play_track() {
     if !silent { session.detach().await; panic!("refusing: the device volume is not known to be exactly 0"); }
     let outcome = tokio::time::timeout(Duration::from_secs(60), session.play_track(&account, &track)).await.expect("settled within 60 s");
     // Only the variant: never a code that could identify anything, never the error's payload.
-    let variant = match outcome { Ok(Outcome::Rejected(_)) => "Rejected".to_owned(), Ok(o) => format!("{o:?}"), Err(e) => format!("error: {e}") };
+    let variant = match &outcome { Ok(Outcome::Rejected(_)) => "Rejected".to_owned(), Ok(o) => format!("{o:?}"), Err(e) => format!("error: {e}") };
     println!("outcome: {variant}");
     let before = progress(&session.state().borrow());
     tokio::time::sleep(Duration::from_secs(5)).await;
     let after = progress(&session.state().borrow());
-    println!("position advanced: {}", matches!((before, after), (Some(b), Some(a)) if a > b));
+    let advanced = matches!((before, after), (Some(b), Some(a)) if a > b);
+    println!("position advanced: {advanced}");
     session.detach().await;
+    // Messages name only the variant, never a code, id, title or token.
+    assert!(matches!(outcome, Ok(Outcome::Confirmed)), "outcome was {variant}, not Confirmed");
+    assert!(advanced, "the player position did not advance");
 }
