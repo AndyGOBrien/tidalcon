@@ -22,8 +22,9 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Timeouts and endpoints for [`Session::attach_with`].
 ///
-/// The defaults are the values measured from the official clients, and are right for real
-/// receivers. Change them mainly in tests, where short timeouts keep failure cases fast.
+/// The defaults follow the protocol research: the 5 s ping interval was observed in the
+/// official Android app, and the 15 s timeouts are this crate's own choices, which worked with
+/// a real receiver. Change them mainly in tests, where short timeouts keep failure cases fast.
 ///
 /// # Examples
 ///
@@ -40,7 +41,9 @@ pub struct Options {
     /// the controller. Default: 15 s.
     pub admission_timeout: Duration,
     /// How long a command waits for its result and its target state before it settles with
-    /// what it has. Default: 15 s.
+    /// what it has. Default: 15 s. The clock starts when the session's task picks the command
+    /// up to send it, so time spent queued behind other commands is not counted, and a stalled
+    /// network write can delay the answer further.
     pub command_timeout: Duration,
     /// How often a keepalive ping is sent. Default: 5 s.
     pub ping_interval: Duration,
@@ -54,7 +57,7 @@ pub struct Options {
 }
 
 impl Default for Options {
-    /// Returns the measured values: 15 s admission and command timeouts, a ping every 5 s with
+    /// Returns the default values: 15 s admission and command timeouts, a ping every 5 s with
     /// a 15 s pong timeout, and the queue service the official clients use.
     fn default() -> Options {
         let s = Duration::from_secs;
@@ -196,12 +199,16 @@ impl Tracker {
 ///
 /// Create one with [`Session::attach`]. While it lives, a background Tokio task owns the
 /// connection: it keeps the [`State`] current, sends keepalive pings, and matches results to
-/// commands. All methods take `&self`, and a `Session` is `Send + Sync`, so it can be shared
-/// between tasks (in an [`Arc`](std::sync::Arc), say) and commands can be awaited concurrently.
+/// commands. The commands and [`state`](Session::state) take `&self`, and a `Session` is
+/// `Send + Sync`, so it can be shared between tasks (in an [`Arc`](std::sync::Arc), say) and
+/// commands can be awaited concurrently. Only [`detach`](Session::detach) needs ownership.
 ///
 /// A session ends when you call [`detach`](Session::detach) or drop it, when the receiver ends
 /// it, or when the connection is lost. It never reconnects: watch
 /// [`State::connection`] and attach again if you need to.
+///
+/// Dropping the future of a command does not take the command back. Once issued it may still
+/// be sent and take effect, so check the state before trying again.
 ///
 /// `Debug` output shows only whether the session was joined.
 ///
@@ -236,15 +243,19 @@ impl Session {
     /// * `pin` comes from [`enroll`](crate::enroll). The connection is refused unless the
     ///   receiver presents exactly that certificate.
     /// * `user_id` is the TIDAL account's numeric user id, in decimal. It is the only
-    ///   credential a receiver asks for; any TIDAL login returns it alongside its tokens. It is
-    ///   sent only after the pin has been verified.
+    ///   credential sent to join a session; any TIDAL login returns it alongside its tokens. It
+    ///   is sent only after the pin has been verified.
     ///
     /// Attaching changes nothing on the receiver: playback continues, and other controllers
-    /// stay attached. This returns as soon as the receiver admits the controller. The receiver
-    /// sends its current state immediately afterwards, so [`state`](Session::state) fills in a
-    /// moment later.
+    /// stay attached. This returns as soon as the receiver admits the controller, without
+    /// waiting for its full state: parts of [`state`](Session::state) may already be filled in,
+    /// and the rest arrive a moment later.
     ///
     /// # Errors
+    ///
+    /// See [`attach_with`](Session::attach_with).
+    ///
+    /// # Panics
     ///
     /// See [`attach_with`](Session::attach_with).
     ///
@@ -270,8 +281,7 @@ impl Session {
 
     /// Connects to the receiver at `addr` and joins its session, with explicit [`Options`].
     ///
-    /// Like [`attach`](Session::attach) in every other respect. Must be called inside a Tokio
-    /// runtime: it spawns the session's background task.
+    /// Like [`attach`](Session::attach) in every other respect.
     ///
     /// Connecting (TCP, TLS and the WebSocket upgrade) is bounded by 10 seconds; the admission
     /// that follows by [`Options::admission_timeout`] (§14.2).
@@ -282,13 +292,19 @@ impl Session {
     ///   digits, if any duration in `options` is zero or too large to add to the current time,
     ///   or if [`Options::queue_url`] is not an `http` or `https` URL.
     /// * [`Error::Tls`] if the TCP connection or TLS handshake fails or times out.
-    /// * [`Error::PinMismatch`] if the receiver's certificate is not `pin`. Nothing was sent.
+    /// * [`Error::PinMismatch`] if the receiver's certificate is not `pin`. The user id was
+    ///   not sent.
     /// * [`Error::WebSocket`] if the WebSocket upgrade fails or times out, or the admission
     ///   request cannot be written.
     /// * [`Error::AdmissionTimeout`] if the receiver does not answer in time.
     /// * [`Error::SessionError`] if the receiver refuses the admission.
     /// * [`Error::SessionEnded`] if the receiver ends the session during admission.
     /// * [`Error::Closed`] if the connection closes during admission.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside a Tokio runtime with the I/O and time drivers enabled: it uses
+    /// Tokio's network and timer types and spawns the session's background task.
     ///
     /// # Examples
     ///
@@ -420,8 +436,9 @@ impl Session {
     }
     /// Sets the receiver's volume to `level`, from `0.0` (silent) to `1.0` (full).
     ///
-    /// This is the device's real output volume. [`Outcome::Confirmed`] once the receiver
-    /// reports a level within 0.005 of the request.
+    /// This asks for the device's own volume, not a per-controller one. [`Outcome::Confirmed`]
+    /// once the receiver reports a level within 0.005 of the request. How a level maps to
+    /// loudness is up to the device.
     ///
     /// # Errors
     ///
@@ -442,9 +459,11 @@ impl Session {
         let level: f64 = level.to_string().parse().map_err(|_| Error::InvalidArgument)?;
         self.command(|request_id| Command::SetVolume { level, request_id }, vec![Target::Level(level)]).await
     }
-    /// Mutes (`true`) or unmutes (`false`) the receiver. The volume level is kept.
+    /// Asks the receiver to mute (`true`) or unmute (`false`).
     ///
-    /// [`Outcome::Confirmed`] once the receiver reports the requested mute state.
+    /// [`Outcome::Confirmed`] once the receiver reports the requested mute flag. That the
+    /// output actually goes silent, and that the volume level is kept, has not been verified on
+    /// a real device.
     ///
     /// # Errors
     ///
@@ -461,11 +480,14 @@ impl Session {
     ///
     /// The receiver needs the access token for that, so the token is handed to it (as the
     /// official apps do). No refresh token is ever sent. Whether playback continues after the
-    /// token expires has not been measured.
+    /// token expires has not been measured. The request always asks for TIDAL's highest audio
+    /// quality; there is no option to choose another.
     ///
-    /// [`Outcome::Confirmed`] means the receiver returned result 0 and then reported both this
-    /// track as current and a playing state. Other controllers attached to the receiver,
-    /// including the official apps, see the new track too.
+    /// [`Outcome::Confirmed`] means that, before the timeout, the receiver returned result 0
+    /// and, at some point after the command was issued, reported this track as current and
+    /// reported a playing state, in any order. Each is remembered once seen, so the state can
+    /// already have moved on (to paused, say) when `Confirmed` is returned. Other controllers
+    /// attached to the receiver, including the official apps, see the new track too.
     ///
     /// Each HTTP request to the queue service is bounded by 15 seconds, on top of
     /// [`Options::command_timeout`] for the receiver's answer. Nothing is retried, and
@@ -473,13 +495,16 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// All of these are returned before anything is sent to the receiver:
+    /// With any of these, nothing was sent to the receiver:
     ///
     /// * [`Error::InvalidArgument`] if the track id or the access token is empty. No request is
     ///   made.
-    /// * [`Error::Closed`] if the session has already ended. No request is made.
+    /// * [`Error::Closed`] if the session has ended. If it had ended before the call, no
+    ///   request is made; if it ends while the queue is being created, the queue service has
+    ///   already been contacted.
     /// * [`Error::Cloud`] if the queue service cannot be reached, answers with an error status
-    ///   (reported in `status`), or sends a reply that cannot be understood.
+    ///   (reported in `status`), or sends a reply that cannot be understood; also if the
+    ///   request cannot be built at all, for example because the token contains a line break.
     ///
     /// # Examples
     ///
@@ -533,9 +558,15 @@ impl Session {
     /// Waits up to 3 seconds for a clean WebSocket close, then gives up and drops the
     /// connection. When this returns, [`State::connection`] is [`Connection::Closed`], with
     /// [`CloseReason::Detached`] unless the session had already ended for another reason.
-    /// Commands still waiting settle as [`Outcome::Unconfirmed`].
+    /// Commands already sent settle, normally as [`Outcome::Unconfirmed`]; commands not yet
+    /// sent return [`Error::Closed`].
     ///
-    /// Dropping a `Session` without calling this also detaches, in the background.
+    /// Dropping a `Session` without calling this also detaches, in the background and without
+    /// the 3 second bound: a write in progress is allowed to finish or time out first.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside a Tokio runtime with the time driver enabled.
     ///
     /// # Examples
     ///

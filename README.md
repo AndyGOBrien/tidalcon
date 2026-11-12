@@ -22,7 +22,7 @@ async fn main() -> Result<(), tidalcon::Error> {
 
     // Control it. Every command reports how far the receiver confirmed it.
     if session.pause().await? == Outcome::Confirmed {
-        println!("{} is paused", receiver.name);
+        println!("{:?} is paused", receiver.name); // names are untrusted text: print them escaped
     }
     session.detach().await; // leaves; playback is not affected
     Ok(())
@@ -36,8 +36,8 @@ async fn main() -> Result<(), tidalcon::Error> {
 ## What it does
 
 - **Discover** receivers over mDNS (`discover`), or bring your own mDNS records (`select`).
-- **Pin** each receiver's TLS certificate (`enroll`), so later connections cannot be redirected
-  to another device.
+- **Pin** each receiver's TLS certificate (`enroll`): later connections are refused unless the
+  receiver presents the same certificate and proves it holds its private key.
 - **Attach** to the receiver's session without disturbing it or the other controllers
   (`Session::attach`).
 - **Mirror** the receiver's state: player, current track, queue, volume
@@ -66,8 +66,9 @@ tidalcon = { path = "../tidalcon/crates/tidalcon" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-You also need the TIDAL account's numeric user id (the only credential a receiver asks for)
-and, to start a track, a TIDAL access token. This library does not log in to TIDAL.
+You also need the TIDAL account's numeric user id, which is the only credential sent to join a
+session. Starting a track additionally needs a TIDAL access token, which is handed to the
+receiver. This library does not log in to TIDAL.
 
 ## Crate features
 
@@ -91,14 +92,16 @@ default provider.
 ## Status and limits
 
 Verified live against one WiiM streamer, alongside the official Android and Windows apps:
-discovery, enrollment, attach and detach, state mirroring, play, pause, volume, and starting a
-single track. Everything else is tested against the simulator only.
+discovery, enrollment, attach and detach, state mirroring, pause, and starting a single track.
+Everything else, including `play`, `seek`, `next`, `previous`, `set_volume` and `set_mute`, is
+tested against the simulator only.
 
 Known limits:
 
 - **No automatic reconnect.** A lost connection ends the session with a reason; attach again.
-- **`play_track` starts one track.** No albums, playlists, queue editing, shuffle or repeat.
-  Whether playback continues after the access token expires is unknown.
+- **`play_track` starts one track.** No albums, playlists, queue editing, shuffle or repeat,
+  and no choice of audio quality (it always asks for the highest). Whether playback continues
+  after the access token expires is unknown.
 - **Other receiver models are untested.**
 - **Nothing is ever retried.** A command that gets no answer is reported as `Unconfirmed`; it
   may still have taken effect.

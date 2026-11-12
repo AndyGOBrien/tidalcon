@@ -86,8 +86,8 @@ pub(crate) async fn connect(addr: SocketAddr, pin: Pin) -> Result<Ws, Error> {
 /// Reads the certificate fingerprint of the receiver at `addr`, for [`Session::attach`](crate::Session::attach)
 /// to check on every later connection.
 ///
-/// It performs a TLS handshake and closes: nothing is sent over the connection, and no session
-/// is started. The handshake still proves the device holds the certificate's private key.
+/// It performs a TLS handshake and closes: no HTTP request, message or credential is sent, and
+/// no session is started. The handshake still proves the device holds the certificate's private key.
 ///
 /// This is trust on first use: whatever certificate the device at `addr` presents is accepted.
 /// Call it once per receiver, on a network you trust, and store the result keyed by
@@ -97,6 +97,10 @@ pub(crate) async fn connect(addr: SocketAddr, pin: Pin) -> Result<Ws, Error> {
 /// # Errors
 ///
 /// [`Error::Tls`] if the connection or handshake fails or takes longer than 10 seconds.
+///
+/// # Panics
+///
+/// Panics if called outside a Tokio runtime with the I/O and time drivers enabled.
 ///
 /// # Examples
 ///

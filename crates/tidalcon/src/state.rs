@@ -50,7 +50,7 @@ pub enum Connection {
 /// let playing = state.player.as_ref().is_some_and(|p| p.state == PlayerState::Playing);
 /// let title = state.media.as_ref().and_then(|m| m.title.as_deref()).unwrap_or("nothing");
 /// let volume = state.device.as_ref().map(|d| (d.level * 100.0).round());
-/// println!("playing: {playing}, title: {title}, volume: {volume:?}");
+/// println!("playing: {playing}, title: {title:?}, volume: {volume:?}");
 /// assert_eq!(state.connection, Connection::Attached);
 /// # }
 /// ```
@@ -65,8 +65,8 @@ pub struct State {
     pub queue: Option<QueueRef>,
     /// Volume and mute.
     pub device: Option<DeviceStatus>,
-    /// Whether the connection is open. Once [`Connection::Closed`], the other parts keep their
-    /// last values and never change again.
+    /// Whether the connection is open. A [`Session`](crate::Session) stops updating its state
+    /// once this is [`Connection::Closed`]; the other parts keep their last values.
     pub connection: Connection,
 }
 
@@ -84,7 +84,8 @@ impl Default for State { fn default() -> State { State::new() } }
 /// * a player, media, queue or device message replaces that whole part;
 /// * a player state of idle clears nothing: media and queue stay;
 /// * a queue message with a different queue id clears `media` until the next media message;
-/// * a session-ended message closes the connection, and a closed connection never reopens;
+/// * a session-ended message closes the connection, and a closed connection never reopens
+///   (the other parts can still be replaced by later messages);
 /// * every other message, including anything unknown, changes nothing.
 ///
 /// # Examples

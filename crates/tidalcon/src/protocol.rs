@@ -177,9 +177,11 @@ pub enum PlayerState {
 
 /// The receiver's play state and position, as last reported.
 ///
-/// The receiver reports about every 500 ms while playing and only at transitions otherwise, so
-/// `progress_ms` can be up to half a second old during playback and does not advance between
-/// reports. To draw a moving progress bar, extrapolate from the last report yourself.
+/// Receivers were observed to report roughly twice a second while playing, with no guarantee,
+/// and only at transitions otherwise. `progress_ms` does not advance between reports; to draw a
+/// moving progress bar, extrapolate from the last report yourself and treat the result as
+/// approximate. Right after a track change, position and length can briefly still describe the
+/// previous track.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayerStatus {
     /// The play state.
@@ -228,11 +230,14 @@ pub struct QueueRef {
 }
 
 /// The receiver's volume, as last reported.
+///
+/// The values are passed on as the receiver sent them, without range checks. What a level or
+/// the mute flag does to the audible output is up to the device and has not been measured.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeviceStatus {
-    /// The volume, from `0.0` (silent) to `1.0` (full).
+    /// The volume, normally from `0.0` (silent) to `1.0` (full).
     pub level: f64,
-    /// Whether the device is muted. Muting does not change `level`.
+    /// Whether the device reports itself muted.
     pub mute: bool,
 }
 

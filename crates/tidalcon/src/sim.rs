@@ -22,9 +22,15 @@
 //!
 //! By default each command gets the reply a real receiver was observed to give: `play` and
 //! `pause` report the new player state, `set_volume` and `set_mute` the new device status,
-//! `seek` the new position, `next` and `previous` a new track, and `play_track` a new queue,
-//! the track, a buffering state and then a playing state. Each is followed or interleaved with
-//! result 0, in the observed order.
+//! `seek` the new position, `next` and `previous` a new queue item at position 0, and
+//! `play_track` a new queue, the track, a buffering state and then a playing state. Each is
+//! followed or interleaved with result 0, in the observed order.
+//!
+//! The simulator is not a player. It has no real queue: `next` and `previous` invent a new
+//! item id and keep the same track id and metadata. The position never advances by itself;
+//! to test code that follows the position, send player reports with
+//! [`broadcast`](SimReceiver::broadcast). It also assumes well-formed commands, and can panic
+//! on malformed ones.
 //!
 //! <div class="warning">
 //!
@@ -139,11 +145,11 @@ pub enum Fault {
     /// Sends the state reports but no result. The command settles as
     /// [`Outcome::Unconfirmed`](crate::Outcome::Unconfirmed) at its timeout.
     NoResult,
-    /// Sends the state reports, then result 0 after this delay. `Confirmed` if the delay is
-    /// shorter than the command timeout, else `Unconfirmed`.
+    /// Sends the state reports, then result 0 after this delay. `Confirmed` if the result
+    /// arrives before the command's deadline, else `Unconfirmed`.
     LateResult(Duration),
     /// Sends only a result with this code, and changes no state. A nonzero code gives
-    /// [`Outcome::Rejected`](crate::Outcome::Rejected).
+    /// [`Outcome::Rejected`](crate::Outcome::Rejected); `0` behaves like [`Fault::NoState`].
     ResultCode(i64),
     /// Sends only result 0, and changes no state. The command settles as
     /// [`Outcome::Acknowledged`](crate::Outcome::Acknowledged) at its timeout.
@@ -159,7 +165,7 @@ pub enum Fault {
     UnknownCommand,
     /// Sends nothing and changes no state until [`SimReceiver::release`] is called, which then
     /// sends only result 0. Use it to hold a command pending while the test does something
-    /// else.
+    /// else. The command's own timeout keeps running: unreleased, it settles as `Unconfirmed`.
     HeldResult,
 }
 
@@ -310,8 +316,8 @@ impl SimReceiver {
     /// Returns how many WebSocket upgrades have completed, that is, how many controller
     /// connections got as far as being able to send messages.
     pub fn upgrades(&self) -> usize { self.shared.upgrades.load(Ordering::SeqCst) }
-    /// Returns how many decrypted bytes were read from all controllers, the HTTP upgrade
-    /// included. Zero proves that a controller sent nothing after the TLS handshake.
+    /// Returns how many decrypted bytes the simulator has read from all controllers, the HTTP
+    /// upgrade included. Bytes a controller sent that were never read are not counted.
     pub fn app_bytes(&self) -> usize { self.shared.app_bytes.load(Ordering::SeqCst) }
     /// Returns how many connections have fully ended on the simulator's side, failed TLS
     /// handshakes included.

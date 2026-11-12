@@ -242,6 +242,8 @@ One pass, one track, WiiM at volume 0, through `peri connect start`:
   volume 0 with the position advancing across three samples and the expected title.
 - A fresh process then attached with `joined: yes` and paused it (`confirmed`; vendor status
   `pause`).
+- The receiver had been found and enrolled beforehand with this crate's `discover` and `enroll`
+  (through `peri connect list` and `peri connect enroll`).
 
 Still unproven: token expiry and renewal during long playback, multi-track queues, and the
 Denon receiver.

@@ -34,13 +34,13 @@ pub struct Record {
 /// ```no_run
 /// # async fn run() -> Result<(), tidalcon::Error> {
 /// for r in tidalcon::discover(std::time::Duration::from_secs(3)).await? {
-///     println!("{}  {} ({}) at {}", r.id, r.name, r.model, r.addr);
+///     println!("{:?}  {:?} ({:?}) at {}", r.id, r.name, r.model, r.addr);
 /// }
 /// # Ok(()) }
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct Receiver {
-    /// The device's stable identifier (TXT `id`). Use it as the key when you store a [`Pin`](crate::Pin):
+    /// The device's stable identifier (TXT `id`). Untrusted text, like `name`. Use it as the key when you store a [`Pin`](crate::Pin):
     /// names and addresses change, the id does not.
     pub id: String,
     /// The name the owner gave the device (TXT `fn`), for example "Living Room". Empty if not
@@ -105,6 +105,10 @@ pub fn select(records: Vec<Record>) -> Result<Vec<Receiver>, Error> {
 /// protocol research used 12 seconds as its upper bound.
 ///
 /// Dropping the returned future stops the browse.
+///
+/// # Panics
+///
+/// Panics if called outside a Tokio runtime with the time driver enabled.
 ///
 /// # Errors
 ///

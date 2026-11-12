@@ -21,7 +21,7 @@
 //!
 //! // Control it. Every command reports how far it was confirmed.
 //! if session.pause().await? == Outcome::Confirmed {
-//!     println!("{} is paused", receiver.name);
+//!     println!("{:?} is paused", receiver.name);
 //! }
 //! session.detach().await;
 //! # Ok(()) }
@@ -51,7 +51,8 @@
 //! Receivers present a certificate with no hostname in it, so ordinary TLS validation cannot
 //! work. This crate pins the certificate instead: [`enroll`] returns the SHA-256 of whatever
 //! certificate the device at that address presents, and [`Session::attach`] fails with
-//! [`Error::PinMismatch`], before sending anything, if it later differs.
+//! [`Error::PinMismatch`] if it later differs. That check happens inside the TLS handshake,
+//! before the user id or any other message is sent.
 //!
 //! Enrollment is trust on first use. Do it on a network you trust, show the user which device
 //! they are enrolling, and store the pin (its [`Display`](std::fmt::Display) and
@@ -62,8 +63,9 @@
 //! # Reading state
 //!
 //! [`Session::state`] returns a [`watch::Receiver`](tokio::sync::watch::Receiver) of [`State`].
-//! Every part of the state is `None` until the receiver reports it; the first reports arrive
-//! just after [`Session::attach`] returns.
+//! Every part of the state is `None` until the receiver reports it. [`Session::attach`] does
+//! not wait for a complete picture: some parts may already be there when it returns, and the
+//! rest arrive just after.
 //!
 //! ```no_run
 //! # async fn run(session: tidalcon::Session) {
@@ -79,8 +81,9 @@
 //! # }
 //! ```
 //!
-//! The receiver pushes its position about twice a second while playing and not at all while
-//! paused, so [`PlayerStatus::progress_ms`] is the last reported position, not a running clock.
+//! The receiver reports its position roughly twice a second while playing and sends no periodic
+//! updates while paused, so [`PlayerStatus::progress_ms`] is the last reported position, not a
+//! running clock.
 //!
 //! # Command outcomes
 //!
@@ -97,14 +100,15 @@
 //!
 //! `seek`, `next` and `previous` have no single state to aim for, so their best outcome is
 //! `Acknowledged`. This crate never retries or replays a command. Do not blindly repeat an
-//! `Unconfirmed` one: look at the state first.
+//! `Unconfirmed` one: look at the state first. Dropping a command's future does not take the
+//! command back; it may still be sent and take effect.
 //!
 //! # Starting a track
 //!
 //! The commands above act on whatever the receiver is already playing.
 //! [`Session::play_track`] starts something new: it creates a one-track queue at TIDAL's queue
 //! service and tells the receiver to load it. It needs an [`Account`] (a TIDAL access token and
-//! country code) and a [`Track`].
+//! country code) and a [`Track`]. It always asks for the highest audio quality.
 //!
 //! <div class="warning">
 //!
@@ -116,13 +120,23 @@
 //! # Errors
 //!
 //! Every fallible call returns [`Error`]. Its messages are fixed text: they never contain user
-//! ids, session ids, tokens, URLs or payloads, so they are safe to log and show. Nothing in this
-//! crate panics on network input.
+//! ids, session ids, tokens, URLs or payloads, so they are safe to log and show.
 //!
 //! A session never reconnects. When the connection ends, [`State::connection`] becomes
-//! [`Connection::Closed`] with a [`CloseReason`], commands still waiting settle as
-//! [`Outcome::Unconfirmed`], and later commands return [`Error::Closed`]. Attach again to
-//! continue.
+//! [`Connection::Closed`] with a [`CloseReason`]. Commands already sent settle, normally as
+//! [`Outcome::Unconfirmed`]; commands not yet sent, and all later ones, return
+//! [`Error::Closed`]. Attach again to continue.
+//!
+//! Errors that a receiver reports *after* admission (a failed track, say) are not surfaced as
+//! [`Error`]s: the protocol's error notifications are ignored, and you see only the resulting
+//! state. [`Error::Cloud`] is about this crate's own requests to TIDAL's queue service.
+//!
+//! # Panics
+//!
+//! The async functions must run inside a Tokio runtime with its I/O and time drivers enabled,
+//! and panic otherwise. Apart from that, the controller side of this crate does not panic on
+//! anything a receiver or TIDAL sends. (The [simulator](#testing-without-a-receiver) is a test
+//! tool and can panic on malformed controller messages.)
 //!
 //! # Crate features
 //!
@@ -130,14 +144,14 @@
 //! * **`aws-lc-rs`**: use the aws-lc-rs provider instead. Choose it with
 //!   `default-features = false, features = ["aws-lc-rs"]` if your application already uses
 //!   aws-lc-rs, to avoid building two crypto libraries. It needs `cmake` and a C compiler.
-//! * **`sim`**: the [`sim`] module, a simulated receiver for tests.
+//! * **`sim`**: the `tidalcon::sim` module, a simulated receiver for tests.
 //!
 //! One of `ring` and `aws-lc-rs` is required. With both, ring is used. The provider is always
 //! passed to rustls explicitly; this crate never installs a process-wide default.
 //!
 //! # Testing without a receiver
 //!
-//! With the `sim` feature, [`sim::SimReceiver`] is a receiver on `127.0.0.1` that speaks the
+//! With the `sim` feature, `tidalcon::sim::SimReceiver` is a receiver on `127.0.0.1` that speaks the
 //! same protocol over real TLS, and can be told to misbehave. Use it in your own tests:
 //!
 //! ```toml
@@ -151,9 +165,12 @@
 //! guessing.
 //!
 //! * Verified against one receiver model (a WiiM streamer), alongside the official Android and
-//!   Windows apps. Other receivers are untested.
-//! * [`Session::play_track`] starts a single track. Albums, playlists, queue edits, shuffle and
-//!   repeat are not implemented. Whether playback survives the access token expiring is unknown.
+//!   Windows apps, and only for discovery, enrollment, attaching, state, pause and starting a
+//!   track. The other commands are tested against the simulator only. Other receivers are
+//!   untested.
+//! * [`Session::play_track`] starts a single track. Albums, playlists, queue edits, shuffle,
+//!   repeat and a choice of audio quality are not implemented. Whether playback survives the
+//!   access token expiring is unknown.
 //! * No automatic reconnect, and no way to end the receiver's session for everyone.
 //! * There is no list of the other controllers attached; the protocol showed none.
 //! * An IPv6-only receiver on a link-local address cannot be reached.
@@ -217,7 +234,7 @@ use std::{fmt, str::FromStr};
 /// | --- | --- | --- |
 /// | `Discovery` | [`discover`] | mDNS could not be started or stopped working |
 /// | `Ambiguous` | [`discover`], [`select`] | one receiver id was advertised at two endpoints |
-/// | `Tls` | [`enroll`], [`Session::attach`] | no TCP connection or TLS handshake within 10 s |
+/// | `Tls` | [`enroll`], [`Session::attach`] | the TCP connection or TLS handshake failed or timed out |
 /// | `PinMismatch` | [`Session::attach`] | the receiver's certificate is not the enrolled one |
 /// | `WebSocket` | [`Session::attach`] | the WebSocket upgrade or the first write failed |
 /// | `AdmissionTimeout` | [`Session::attach`] | the receiver did not admit the controller in time |
@@ -251,7 +268,8 @@ pub enum Error {
     /// The TCP connection or TLS handshake failed or did not finish within 10 seconds, for a
     /// reason other than a pin mismatch.
     #[error("TLS connection failed")] Tls,
-    /// The receiver presented a certificate other than the enrolled one. Nothing was sent to it.
+    /// The receiver presented a certificate other than the enrolled one. The connection was
+    /// dropped during the TLS handshake: no user id or other message was sent.
     #[error("receiver certificate does not match the enrolled pin")] PinMismatch,
     /// The WebSocket upgrade failed or timed out, or the admission request could not be written.
     #[error("WebSocket connection failed")] WebSocket,
@@ -271,8 +289,9 @@ pub enum Error {
     /// receiver.
     #[error("the queue service request failed")] Cloud {
         /// The HTTP status, if the service answered with a non-success status. `None` for a
-        /// connection failure, a timeout, or a reply that could not be understood. A `401` here
-        /// usually means the access token has expired.
+        /// connection failure, a timeout, a reply that could not be understood, or a request
+        /// that could not be built (for example an access token containing a line break), in
+        /// which case nothing was sent. A `401` usually means the access token has expired.
         status: Option<u16>,
     },
 }
