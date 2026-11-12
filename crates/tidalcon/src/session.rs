@@ -117,7 +117,8 @@ pub enum Outcome {
     /// The receiver returned result 0 and reported the command's target state.
     Confirmed,
     /// The receiver returned result 0, but the target state was not reported in time, or the
-    /// command has no target state. The command was accepted; its effect is not yet visible.
+    /// command has no target state. The command was accepted, but this outcome says nothing
+    /// about its effect, which may or may not be visible in the state already.
     Acknowledged,
     /// No result arrived in time, or the connection closed first. The command may or may not
     /// have taken effect. It is never retried for you; check the state before repeating it.
@@ -249,7 +250,7 @@ impl Session {
     /// Attaching changes nothing on the receiver: playback continues, and other controllers
     /// stay attached. This returns as soon as the receiver admits the controller, without
     /// waiting for its full state: parts of [`state`](Session::state) may already be filled in,
-    /// and the rest arrive a moment later.
+    /// and others may follow shortly. Parts the receiver never reports stay `None`.
     ///
     /// # Errors
     ///
@@ -434,7 +435,7 @@ impl Session {
         let position_ms = u64::try_from(position.as_millis()).map_err(|_| Error::InvalidArgument)?;
         self.command(|request_id| Command::Seek { position_ms, request_id }, vec![]).await
     }
-    /// Sets the receiver's volume to `level`, from `0.0` (silent) to `1.0` (full).
+    /// Sets the receiver's volume to `level`, on a scale from `0.0` (lowest) to `1.0` (highest).
     ///
     /// This asks for the device's own volume, not a per-controller one. [`Outcome::Confirmed`]
     /// once the receiver reports a level within 0.005 of the request. How a level maps to

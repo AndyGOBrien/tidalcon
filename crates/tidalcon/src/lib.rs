@@ -35,8 +35,9 @@
 //! * [`enroll`] reads a receiver's certificate fingerprint, a [`Pin`]. Store it; every later
 //!   connection is refused unless the receiver presents the same certificate.
 //! * [`Session::attach`] connects and joins the receiver's session. A [`Session`] then gives you
-//!   * the receiver's [`State`] (player, media, queue, volume, connection), kept up to date in
-//!     a [`tokio::sync::watch`] channel by [`Session::state`];
+//!   * the receiver's [`State`] (player, media, queue, volume, connection), updated from the
+//!     receiver's reports and published in a [`tokio::sync::watch`] channel by
+//!     [`Session::state`];
 //!   * the commands [`play`](Session::play), [`pause`](Session::pause), [`seek`](Session::seek),
 //!     [`next`](Session::next), [`previous`](Session::previous),
 //!     [`set_volume`](Session::set_volume), [`set_mute`](Session::set_mute) and
@@ -65,7 +66,7 @@
 //! [`Session::state`] returns a [`watch::Receiver`](tokio::sync::watch::Receiver) of [`State`].
 //! Every part of the state is `None` until the receiver reports it. [`Session::attach`] does
 //! not wait for a complete picture: some parts may already be there when it returns, and the
-//! rest arrive just after.
+//! others may follow shortly. Parts the receiver never reports stay `None`.
 //!
 //! ```no_run
 //! # async fn run(session: tidalcon::Session) {
@@ -173,6 +174,8 @@
 //!   access token expiring is unknown.
 //! * No automatic reconnect, and no way to end the receiver's session for everyone.
 //! * There is no list of the other controllers attached; the protocol showed none.
+//! * Shuffle and repeat changes made by another controller are not reflected in
+//!   [`QueueRef`]: the receiver announces them in a message this crate does not read.
 //! * An IPv6-only receiver on a link-local address cannot be reached.
 //!
 //! # Privacy and logging

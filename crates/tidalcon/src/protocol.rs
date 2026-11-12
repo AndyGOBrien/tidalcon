@@ -57,7 +57,7 @@ pub enum Command {
     },
     /// Sets the device volume.
     SetVolume {
-        /// The volume, from `0.0` (silent) to `1.0` (full).
+        /// The volume, from `0.0` (lowest) to `1.0` (highest).
         level: f64,
         /// Echoed in the result.
         request_id: u64,
@@ -178,7 +178,7 @@ pub enum PlayerState {
 /// The receiver's play state and position, as last reported.
 ///
 /// Receivers were observed to report roughly twice a second while playing, with no guarantee,
-/// and only at transitions otherwise. `progress_ms` does not advance between reports; to draw a
+/// and not periodically otherwise (only at transitions, and when a controller joins). `progress_ms` does not advance between reports; to draw a
 /// moving progress bar, extrapolate from the last report yourself and treat the result as
 /// approximate. Right after a track change, position and length can briefly still describe the
 /// previous track.
@@ -218,6 +218,10 @@ pub struct Media {
 /// The queue the receiver is playing from.
 ///
 /// The queue's contents live at TIDAL's queue service; the receiver reports only this summary.
+///
+/// It is updated when the receiver announces a new queue. Later shuffle or repeat changes made
+/// by another controller arrive in a different message that this crate does not read, so
+/// `repeat_mode` and `shuffled` can be out of date.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueueRef {
     /// The queue's id at TIDAL's queue service. A new id means a controller loaded something
@@ -235,7 +239,7 @@ pub struct QueueRef {
 /// the mute flag does to the audible output is up to the device and has not been measured.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeviceStatus {
-    /// The volume, normally from `0.0` (silent) to `1.0` (full).
+    /// The volume, normally from `0.0` (lowest) to `1.0` (highest).
     pub level: f64,
     /// Whether the device reports itself muted.
     pub mute: bool,

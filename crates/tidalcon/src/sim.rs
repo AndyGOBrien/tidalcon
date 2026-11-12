@@ -20,11 +20,12 @@
 //! * **Inspect.** [`received`](SimReceiver::received) returns every message the simulator was
 //!   sent.
 //!
-//! By default each command gets the reply a real receiver was observed to give: `play` and
+//! By default each command gets a simplified, scripted reply: `play` and
 //! `pause` report the new player state, `set_volume` and `set_mute` the new device status,
 //! `seek` the new position, `next` and `previous` a new queue item at position 0, and
 //! `play_track` a new queue, the track, a buffering state and then a playing state. Each is
-//! followed or interleaved with result 0, in the observed order.
+//! followed or interleaved with result 0. The `play` and `pause` sequences copy the order
+//! observed from a real receiver; the others are synthesized.
 //!
 //! The simulator is not a player. It has no real queue: `next` and `previous` invent a new
 //! item id and keep the same track id and metadata. The position never advances by itself;
@@ -352,7 +353,7 @@ impl SimReceiver {
     /// With `false`, stays silent when a controller asks to be admitted, so attaching fails
     /// with [`Error::AdmissionTimeout`](crate::Error::AdmissionTimeout).
     pub fn answer_admission(&self, answer: bool) { self.shared.admit.store(answer, Ordering::SeqCst); }
-    /// Returns how many WebSocket Close frames controllers have sent. A clean
+    /// Returns how many WebSocket Close frames the simulator has received from controllers. A clean
     /// [`detach`](crate::Session::detach) sends one.
     pub fn closes(&self) -> usize { self.shared.closes.load(Ordering::SeqCst) }
     /// Makes the simulator answer the next command, from any controller, with `fault`. The

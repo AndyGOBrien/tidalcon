@@ -217,7 +217,8 @@ returns when it does. It does not change anything on the receiver.
 - `joined()` is `true` when the receiver already had a session. `false` is believed to mean it
   had none and created an empty one. Both are usable.
 - `attach` does not wait for the receiver's full state. Some parts of `state()` may already be
-  filled in when it returns; the rest arrive a few milliseconds later.
+  filled in when it returns, and others may follow within milliseconds. Parts the receiver
+  never reports stay `None`.
   [Section 7](#7-reading-state) shows how to wait for the parts you need.
 - Connecting is bounded by 10 seconds and admission by 15 seconds. `Session::attach_with` takes
   an `Options` value to change the admission, command and keepalive timings. The default ping
@@ -510,6 +511,7 @@ async fn stay_attached(addr: SocketAddr, pin: Pin, user_id: &str) -> Result<(), 
             }
             // Never retry these: the user has to act.
             Err(e @ (Error::PinMismatch | Error::InvalidArgument)) => return Err(e),
+            Err(Error::SessionEnded) => return Ok(()),
             Err(_) => {}
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -524,8 +526,10 @@ measured on 2026-11-11 with one receiver, the Android app (2.212.0) and the Wind
 
 - **Attaching does not disturb anyone.** Other controllers are not told that you joined, and
   the protocol offers no list of who is attached.
-- **Everyone sees every change.** A pause from the Android app reached this library's mirror;
-  a `play_track` from this library appeared in both apps.
+- **Controllers see each other's changes.** A pause from the Android app reached this
+  library's mirror; a `play_track` from this library appeared in both apps. One exception:
+  shuffle and repeat changes made in another controller are not reflected in this library's
+  `QueueRef`.
 - **The Android app joins without taking over.** When the receiver was selected in the Android
   app, it showed the track this library had started and left it playing.
 - **The Windows app takes over when the receiver is selected in it.** It loaded its own queue,
@@ -604,8 +608,9 @@ async fn main() -> Result<(), tidalcon::Error> {
 }
 ```
 
-By default the simulator starts with a track loaded and paused, and answers every command the
-way a real receiver was observed to.
+By default the simulator starts with a track loaded and paused, and answers every command
+with a simplified, scripted reply. The `play` and `pause` replies copy the message order
+observed from a real receiver.
 
 It is not a player. The position never advances by itself, and `next()` and `previous()` only
 invent a new queue item with the same track. To test code that follows the position, send
@@ -772,11 +777,11 @@ The device presents a different certificate than at enrollment. See
 
 **`attach` succeeds but the state stays empty.**
 The state may arrive just after `attach` returns: wait for it (section 7). If `joined()` is `false`
-or nothing is loaded on the receiver, `media` and `queue` may stay `None`; only `device` is
-then reported.
+or nothing is loaded on the receiver, `media` and `queue` may stay `None`: an idle receiver
+reports its volume and perhaps an `Idle` player, and nothing else.
 
 **A command returns `Unconfirmed`.**
-The receiver sent no result within the timeout. Look at the state to see whether the command
+No result arrived within the timeout, or the connection closed before the command settled. Look at the state to see whether the command
 took effect. If the session has closed, attach again.
 
 **A command returns `Rejected(1002)`.**

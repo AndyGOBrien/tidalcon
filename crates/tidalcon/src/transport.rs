@@ -107,7 +107,7 @@ pub(crate) async fn connect(addr: SocketAddr, pin: Pin) -> Result<Ws, Error> {
 /// ```no_run
 /// # async fn run(receiver: tidalcon::Receiver) -> Result<(), tidalcon::Error> {
 /// let pin = tidalcon::enroll(receiver.addr).await?;
-/// println!("store this for {}: {pin}", receiver.id);
+/// println!("store this for {:?}: {pin}", receiver.id);
 /// # Ok(()) }
 /// ```
 pub async fn enroll(addr: SocketAddr) -> Result<Pin, Error> {
