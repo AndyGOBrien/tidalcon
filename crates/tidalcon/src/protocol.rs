@@ -1,23 +1,106 @@
-//! Wire messages: outgoing commands and incoming notifications (protocol §7–§10).
+//! The messages that travel between controller and receiver (protocol §7–§10).
+//!
+//! Most applications never touch this module: [`Session`](crate::Session) builds every
+//! [`Command`] and reads every [`Incoming`] message for you. The types that appear in a
+//! [`State`](crate::State) ([`PlayerStatus`], [`Media`], [`QueueRef`], [`DeviceStatus`]) are
+//! defined here and re-exported from the crate root.
+//!
+//! Each message is one JSON object in a WebSocket text frame. Use [`Command::to_json`] and
+//! [`parse`] directly only if you are building your own transport, a test double, or a tool
+//! that inspects traffic.
 
 use crate::Track;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{fmt, io};
 
+/// A message from controller to receiver.
+///
+/// Every variant except `StartSession` carries a `request_id`: the receiver echoes it in its
+/// result ([`Incoming::RequestResult`]), which is how a result is matched to its command. Ids
+/// must not be reused within a connection.
+///
+/// `Debug` output replaces the user id and the access token with `<redacted>`.
 #[derive(Clone, PartialEq)]
 pub enum Command {
-    StartSession { user_id: String },
-    Play { request_id: u64 }, Pause { request_id: u64 },
-    Next { request_id: u64 }, Previous { request_id: u64 },
-    Seek { position_ms: u64, request_id: u64 },
-    SetVolume { level: f64, request_id: u64 },
-    SetMute { mute: bool, request_id: u64 },
-    LoadCloudQueue { access_token: String, queue_url: String, queue_id: String, item_id: String, track: Box<Track>, request_id: u64 },
+    /// Asks to be admitted to the receiver's session. Always the first message.
+    StartSession {
+        /// The TIDAL account's numeric user id, in decimal.
+        user_id: String,
+    },
+    /// Resumes playback.
+    Play {
+        /// Echoed in the result.
+        request_id: u64,
+    },
+    /// Pauses playback.
+    Pause {
+        /// Echoed in the result.
+        request_id: u64,
+    },
+    /// Skips to the next queue item.
+    Next {
+        /// Echoed in the result.
+        request_id: u64,
+    },
+    /// Goes back to the previous queue item.
+    Previous {
+        /// Echoed in the result.
+        request_id: u64,
+    },
+    /// Jumps to a position in the current track.
+    Seek {
+        /// The position, in milliseconds from the start.
+        position_ms: u64,
+        /// Echoed in the result.
+        request_id: u64,
+    },
+    /// Sets the device volume.
+    SetVolume {
+        /// The volume, from `0.0` (silent) to `1.0` (full).
+        level: f64,
+        /// Echoed in the result.
+        request_id: u64,
+    },
+    /// Mutes or unmutes the device.
+    SetMute {
+        /// `true` to mute.
+        mute: bool,
+        /// Echoed in the result.
+        request_id: u64,
+    },
+    /// Tells the receiver to load a queue from TIDAL's queue service and play one of its items.
+    LoadCloudQueue {
+        /// The account's access token. The receiver uses it to fetch the queue and the audio.
+        access_token: String,
+        /// The queue service's base URL, as used to create the queue.
+        queue_url: String,
+        /// The queue to load.
+        queue_id: String,
+        /// The queue item to start with.
+        item_id: String,
+        /// The track that item refers to, with the metadata the receiver shows until it has
+        /// fetched its own.
+        track: Box<Track>,
+        /// Echoed in the result.
+        request_id: u64,
+    },
 }
 
 impl Command {
-    /// json11 style, as official clients send it (§7.3): sorted keys, `", "` and `": "` separators.
+    /// Returns the JSON text to send for this command.
+    ///
+    /// The formatting copies the official clients byte for byte (§7.3): keys sorted, `", "`
+    /// between members and `": "` after keys.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tidalcon::protocol::Command;
+    ///
+    /// let json = Command::Seek { position_ms: 30_000, request_id: 7 }.to_json();
+    /// assert_eq!(json, r#"{"command": "seek", "position": 30000, "requestId": 7}"#);
+    /// ```
     pub fn to_json(&self) -> String {
         let req = |command: &str, request_id: u64| json!({"command": command, "requestId": request_id});
         let v = match *self {
@@ -77,25 +160,119 @@ impl fmt::Debug for Command {
     }
 }
 
+/// What the receiver's player is doing.
 #[derive(Debug, Clone, PartialEq)]
-pub enum PlayerState { Idle, Buffering, Playing, Paused, Unknown(String) }
-#[derive(Debug, Clone, PartialEq)]
-pub struct PlayerStatus { pub state: PlayerState, pub progress_ms: u64, pub duration_ms: u64 }
-#[derive(Debug, Clone, PartialEq)]
-pub struct Media { pub item_id: String, pub media_id: String, pub title: Option<String>, pub artists: Vec<String>, pub album: Option<String>, pub duration_ms: Option<u64>, pub image_url: Option<String> }
-#[derive(Debug, Clone, PartialEq)]
-pub struct QueueRef { pub queue_id: String, pub repeat_mode: String, pub shuffled: bool }
-#[derive(Debug, Clone, PartialEq)]
-pub struct DeviceStatus { pub level: f64, pub mute: bool }
+pub enum PlayerState {
+    /// Nothing is playing or loaded for playback.
+    Idle,
+    /// Loading audio; playback is about to start or resume.
+    Buffering,
+    /// Playing.
+    Playing,
+    /// Paused.
+    Paused,
+    /// A state name this crate does not know, exactly as the receiver sent it.
+    Unknown(String),
+}
 
+/// The receiver's play state and position, as last reported.
+///
+/// The receiver reports about every 500 ms while playing and only at transitions otherwise, so
+/// `progress_ms` can be up to half a second old during playback and does not advance between
+/// reports. To draw a moving progress bar, extrapolate from the last report yourself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayerStatus {
+    /// The play state.
+    pub state: PlayerState,
+    /// The position in the current track, in milliseconds.
+    pub progress_ms: u64,
+    /// The length of the current track, in milliseconds. `0` when nothing is loaded.
+    pub duration_ms: u64,
+}
+
+/// The track the receiver has loaded.
+///
+/// The two ids are always present. The metadata is whatever the receiver chose to include:
+/// treat every other field as optional, and as untrusted text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Media {
+    /// The id of this entry in the receiver's queue. It changes when the same track is queued
+    /// again.
+    pub item_id: String,
+    /// TIDAL's id for the track itself.
+    pub media_id: String,
+    /// The track title.
+    pub title: Option<String>,
+    /// The artist names. Empty if the receiver sent none.
+    pub artists: Vec<String>,
+    /// The album title.
+    pub album: Option<String>,
+    /// The track length, in milliseconds.
+    pub duration_ms: Option<u64>,
+    /// A cover image URL: the highest resolution the receiver offered.
+    pub image_url: Option<String>,
+}
+
+/// The queue the receiver is playing from.
+///
+/// The queue's contents live at TIDAL's queue service; the receiver reports only this summary.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueueRef {
+    /// The queue's id at TIDAL's queue service. A new id means a controller loaded something
+    /// new.
+    pub queue_id: String,
+    /// The repeat mode, exactly as the receiver spells it (`OFF` was observed).
+    pub repeat_mode: String,
+    /// Whether the queue is shuffled.
+    pub shuffled: bool,
+}
+
+/// The receiver's volume, as last reported.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceStatus {
+    /// The volume, from `0.0` (silent) to `1.0` (full).
+    pub level: f64,
+    /// Whether the device is muted. Muting does not change `level`.
+    pub mute: bool,
+}
+
+/// A message from receiver to controller, as understood by [`parse`].
+///
+/// `Debug` output replaces the session id with `<redacted>`.
 #[derive(Clone, PartialEq)]
 pub enum Incoming {
-    SessionStarted { joined: bool, session_id: String },
+    /// The answer to [`Command::StartSession`]: the controller is admitted.
+    SessionStarted {
+        /// `true` if the controller joined a session that already existed. `false` is believed
+        /// to mean that there was none and the receiver created one (§8.2).
+        joined: bool,
+        /// The receiver's id for the session.
+        session_id: String,
+    },
+    /// The session has ended for every controller.
     SessionEnded,
-    SessionError { code: Option<i64> },
-    RequestResult { request_id: u64, result_code: i64 },
-    PlayerStatus(PlayerStatus), Media(Media), Queue(QueueRef), Device(DeviceStatus),
-    /// Unknown command, missing required field, or not a JSON object.
+    /// The receiver reports a session-level error, for example a refused admission.
+    SessionError {
+        /// The receiver's error code, if it sent one.
+        code: Option<i64>,
+    },
+    /// The result of one command, sent only to the controller that issued it.
+    RequestResult {
+        /// The `request_id` of the command this answers.
+        request_id: u64,
+        /// `0` for success; anything else is a refusal (§14.1 lists the known codes).
+        result_code: i64,
+    },
+    /// New play state or position.
+    PlayerStatus(PlayerStatus),
+    /// A new current track.
+    Media(Media),
+    /// A new or changed queue.
+    Queue(QueueRef),
+    /// New volume or mute state.
+    Device(DeviceStatus),
+    /// Anything else: an unknown command, a known one missing a required field, or text that is
+    /// not a JSON object. Receivers are free to send messages this crate has never seen.
     Unknown,
 }
 
@@ -115,7 +292,20 @@ impl fmt::Debug for Incoming {
     }
 }
 
-/// Parses one incoming text frame. Never panics; anything unrecognized is `Unknown`.
+/// Parses one text frame from a receiver.
+///
+/// Never fails and never panics: whatever is not recognized becomes [`Incoming::Unknown`].
+/// Unknown fields inside a recognized message are ignored.
+///
+/// # Examples
+///
+/// ```
+/// use tidalcon::protocol::{Incoming, parse};
+///
+/// let result = parse(r#"{"command": "notifyRequestResult", "requestId": 7, "resultCode": 0}"#);
+/// assert_eq!(result, Incoming::RequestResult { request_id: 7, result_code: 0 });
+/// assert_eq!(parse("not json"), Incoming::Unknown);
+/// ```
 pub fn parse(text: &str) -> Incoming {
     serde_json::from_str::<Value>(text).ok().and_then(|v| incoming(&v)).unwrap_or(Incoming::Unknown)
 }

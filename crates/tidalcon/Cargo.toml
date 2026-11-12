@@ -4,6 +4,13 @@ description = "TIDAL Connect controller library"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme = "../../README.md"
+keywords = ["tidal", "audio", "streaming", "remote-control", "websocket"]
+categories = ["multimedia::audio", "network-programming", "asynchronous"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["ring"]

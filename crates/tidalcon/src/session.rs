@@ -20,13 +20,42 @@ use tokio_tungstenite::tungstenite::{Bytes, Message};
 /// Bound on the close handshake, on `detach`, and on each write that has no deadline of its own.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// `queue_url`: the TIDAL cloud queue service `play_track` uses (http or https).
+/// Timeouts and endpoints for [`Session::attach_with`].
+///
+/// The defaults are the values measured from the official clients, and are right for real
+/// receivers. Change them mainly in tests, where short timeouts keep failure cases fast.
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Duration;
+/// use tidalcon::Options;
+///
+/// let options = Options { command_timeout: Duration::from_secs(5), ..Options::default() };
+/// assert_eq!(options.ping_interval, Duration::from_secs(5));
+/// ```
 #[derive(Debug, Clone)]
-pub struct Options { pub admission_timeout: Duration, pub command_timeout: Duration, pub ping_interval: Duration, pub ping_timeout: Duration, pub queue_url: String }
+pub struct Options {
+    /// How long [`Session::attach_with`] waits, after connecting, for the receiver to admit
+    /// the controller. Default: 15 s.
+    pub admission_timeout: Duration,
+    /// How long a command waits for its result and its target state before it settles with
+    /// what it has. Default: 15 s.
+    pub command_timeout: Duration,
+    /// How often a keepalive ping is sent. Default: 5 s.
+    pub ping_interval: Duration,
+    /// How long a ping may go unanswered before the session closes with
+    /// [`CloseReason::PingTimeout`]. Default: 15 s.
+    pub ping_timeout: Duration,
+    /// The TIDAL queue service that [`Session::play_track`] creates its queue at, as an `http`
+    /// or `https` URL. Default: the service the official clients use. Point it at a local mock
+    /// server in tests.
+    pub queue_url: String,
+}
 
 impl Default for Options {
-    /// The measured values: 15 s admission and command timeouts, ping every 5 s, 15 s pong timeout;
-    /// the queue service the official clients use.
+    /// Returns the measured values: 15 s admission and command timeouts, a ping every 5 s with
+    /// a 15 s pong timeout, and the queue service the official clients use.
     fn default() -> Options {
         let s = Duration::from_secs;
         Options { admission_timeout: s(15), command_timeout: s(15), ping_interval: s(5), ping_timeout: s(15), queue_url: "https://connectqueue.tidal.com/v1/queues".into() }
@@ -45,11 +74,57 @@ impl Options {
 /// Process-unique request ids (§7.2), never reused.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// How a command settled. `Confirmed`: result 0 and a fresh matching state; `Acknowledged`:
-/// result 0 only; `Unconfirmed`: no result by the deadline or the connection closed;
-/// `Rejected`: a nonzero result code.
+/// How far a command was confirmed by the receiver.
+///
+/// A receiver answers a command twice over: with a result code addressed to the sender, and
+/// with a state report sent to every controller. `Outcome` records which of the two arrived
+/// before [`Options::command_timeout`] ran out.
+///
+/// Each command aims for a particular state:
+///
+/// | Command | Target state |
+/// | --- | --- |
+/// | [`play`](Session::play) | player is playing |
+/// | [`pause`](Session::pause) | player is paused |
+/// | [`set_volume`](Session::set_volume) | volume within 0.005 of the requested level |
+/// | [`set_mute`](Session::set_mute) | mute flag as requested |
+/// | [`play_track`](Session::play_track) | the requested track is current **and** the player is playing |
+/// | [`seek`](Session::seek), [`next`](Session::next), [`previous`](Session::previous) | none: never better than `Acknowledged` |
+///
+/// Only state reported after the command was issued counts; what the mirror already showed
+/// does not. The report is not tied to the command, though: if another controller causes the
+/// target state in the same window, that counts too.
+///
+/// # Examples
+///
+/// ```no_run
+/// use tidalcon::Outcome;
+///
+/// # async fn run(session: tidalcon::Session) -> Result<(), tidalcon::Error> {
+/// match session.play().await? {
+///     Outcome::Confirmed => println!("playing"),
+///     Outcome::Acknowledged => println!("accepted, but not playing yet"),
+///     Outcome::Unconfirmed => println!("no answer: check the state before trying again"),
+///     Outcome::Rejected(code) => println!("refused with code {code}"),
+/// }
+/// # Ok(()) }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Outcome { Confirmed, Acknowledged, Unconfirmed, Rejected(i64) }
+pub enum Outcome {
+    /// The receiver returned result 0 and reported the command's target state.
+    Confirmed,
+    /// The receiver returned result 0, but the target state was not reported in time, or the
+    /// command has no target state. The command was accepted; its effect is not yet visible.
+    Acknowledged,
+    /// No result arrived in time, or the connection closed first. The command may or may not
+    /// have taken effect. It is never retried for you; check the state before repeating it.
+    Unconfirmed,
+    /// The receiver returned this nonzero result code. Observed: `1002` (not possible in the
+    /// current state, for example pausing when nothing is loaded) and `1003`. A rejected
+    /// command can still have changed something, so trust the state over the code. Protocol
+    /// §14.1 lists the known codes.
+    Rejected(i64),
+}
 
 /// A state a command aims for, checked against notifications received after it was registered.
 enum Target { Playing, Paused, Level(f64), Mute(bool), Media(String) }
@@ -117,6 +192,36 @@ impl Tracker {
     fn close(&mut self, now: Instant) { self.settle(now); for (_, p) in self.0.drain() { let _ = p.reply.send(Outcome::Unconfirmed); } }
 }
 
+/// A controller's connection to one receiver.
+///
+/// Create one with [`Session::attach`]. While it lives, a background Tokio task owns the
+/// connection: it keeps the [`State`] current, sends keepalive pings, and matches results to
+/// commands. All methods take `&self`, and a `Session` is `Send + Sync`, so it can be shared
+/// between tasks (in an [`Arc`](std::sync::Arc), say) and commands can be awaited concurrently.
+///
+/// A session ends when you call [`detach`](Session::detach) or drop it, when the receiver ends
+/// it, or when the connection is lost. It never reconnects: watch
+/// [`State::connection`] and attach again if you need to.
+///
+/// `Debug` output shows only whether the session was joined.
+///
+/// # Examples
+///
+/// Attach, lower the volume, and leave:
+///
+/// ```no_run
+/// use tidalcon::{Outcome, Pin, Session};
+///
+/// # async fn run(stored_pin: &str) -> Result<(), tidalcon::Error> {
+/// let addr = "192.0.2.10:2019".parse().unwrap();
+/// let pin: Pin = stored_pin.parse()?;
+/// let session = Session::attach(addr, pin, "123456789").await?;
+/// if session.set_volume(0.2).await? != Outcome::Confirmed {
+///     eprintln!("the volume change was not confirmed");
+/// }
+/// session.detach().await;
+/// # Ok(()) }
+/// ```
 pub struct Session { joined: bool, session_id: String, queue_url: String, state: watch::Receiver<State>, requests: mpsc::Sender<Request>, task: JoinHandle<()> }
 
 /// Shows only `joined`: never the user id or session id.
@@ -125,13 +230,77 @@ impl fmt::Debug for Session {
 }
 
 impl Session {
+    /// Connects to the receiver at `addr` and joins its session, with the default [`Options`].
+    ///
+    /// * `addr` comes from [`Receiver::addr`](crate::Receiver::addr).
+    /// * `pin` comes from [`enroll`](crate::enroll). The connection is refused unless the
+    ///   receiver presents exactly that certificate.
+    /// * `user_id` is the TIDAL account's numeric user id, in decimal. It is the only
+    ///   credential a receiver asks for; any TIDAL login returns it alongside its tokens. It is
+    ///   sent only after the pin has been verified.
+    ///
+    /// Attaching changes nothing on the receiver: playback continues, and other controllers
+    /// stay attached. This returns as soon as the receiver admits the controller. The receiver
+    /// sends its current state immediately afterwards, so [`state`](Session::state) fills in a
+    /// moment later.
+    ///
+    /// # Errors
+    ///
+    /// See [`attach_with`](Session::attach_with).
+    ///
+    /// # Examples
+    ///
+    /// Attach, then wait (briefly) for the receiver to say what it is playing:
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use tidalcon::Session;
+    ///
+    /// # async fn run(addr: std::net::SocketAddr, pin: tidalcon::Pin) -> Result<(), tidalcon::Error> {
+    /// let session = Session::attach(addr, pin, "123456789").await?;
+    /// let mut state = session.state();
+    /// let known = tokio::time::timeout(Duration::from_secs(3), state.wait_for(|s| s.player.is_some())).await;
+    /// match known {
+    ///     Ok(Ok(state)) => println!("{:?}", state.player),
+    ///     _ => println!("the receiver reported no player state"),
+    /// }
+    /// # Ok(()) }
+    /// ```
     pub async fn attach(addr: SocketAddr, pin: Pin, user_id: &str) -> Result<Session, Error> { Session::attach_with(addr, pin, user_id, Options::default()).await }
 
-    /// Connects with the pin, sends `startSession` and returns once `notifySessionStarted`
-    /// arrives; the snapshot keeps arriving into the watch. `user_id` must be ASCII digits and
-    /// every `options` duration nonzero and representable and `queue_url` an http(s) URL, else
-    /// `InvalidArgument` before connecting.
-    /// One `admission_timeout` deadline covers the `startSession` write and the wait (§14.2).
+    /// Connects to the receiver at `addr` and joins its session, with explicit [`Options`].
+    ///
+    /// Like [`attach`](Session::attach) in every other respect. Must be called inside a Tokio
+    /// runtime: it spawns the session's background task.
+    ///
+    /// Connecting (TCP, TLS and the WebSocket upgrade) is bounded by 10 seconds; the admission
+    /// that follows by [`Options::admission_timeout`] (§14.2).
+    ///
+    /// # Errors
+    ///
+    /// * [`Error::InvalidArgument`], before connecting, if `user_id` is empty or not all ASCII
+    ///   digits, if any duration in `options` is zero or too large to add to the current time,
+    ///   or if [`Options::queue_url`] is not an `http` or `https` URL.
+    /// * [`Error::Tls`] if the TCP connection or TLS handshake fails or times out.
+    /// * [`Error::PinMismatch`] if the receiver's certificate is not `pin`. Nothing was sent.
+    /// * [`Error::WebSocket`] if the WebSocket upgrade fails or times out, or the admission
+    ///   request cannot be written.
+    /// * [`Error::AdmissionTimeout`] if the receiver does not answer in time.
+    /// * [`Error::SessionError`] if the receiver refuses the admission.
+    /// * [`Error::SessionEnded`] if the receiver ends the session during admission.
+    /// * [`Error::Closed`] if the connection closes during admission.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use tidalcon::{Options, Session};
+    ///
+    /// # async fn run(addr: std::net::SocketAddr, pin: tidalcon::Pin) -> Result<(), tidalcon::Error> {
+    /// let options = Options { admission_timeout: Duration::from_secs(5), ..Options::default() };
+    /// let session = Session::attach_with(addr, pin, "123456789", options).await?;
+    /// # Ok(()) }
+    /// ```
     pub async fn attach_with(addr: SocketAddr, pin: Pin, user_id: &str, options: Options) -> Result<Session, Error> {
         if user_id.is_empty() || !user_id.bytes().all(|b| b.is_ascii_digit()) || !options.valid() { return Err(Error::InvalidArgument); }
         let mut ws = transport::connect(addr, pin).await?;
@@ -157,35 +326,184 @@ impl Session {
         Ok(Session { joined, session_id, queue_url, state: rx, requests, task })
     }
 
-    /// True if the receiver reported joining an existing session (§8.2).
+    /// Returns whether the receiver already had a session when this controller attached (§8.2).
+    ///
+    /// `true` is the normal case when something is or was recently playing. `false` is believed
+    /// to mean the receiver had no session and created an empty one; it is not a refusal, and
+    /// the session is usable.
     pub fn joined(&self) -> bool { self.joined }
+
+    /// Returns the receiver's id for this session.
+    ///
+    /// It identifies a playback session, so treat it as private: this crate never logs it.
     pub fn session_id(&self) -> &str { &self.session_id }
-    /// The mirror; every part is `None` until the receiver reports it.
+
+    /// Returns a watch channel holding the receiver's [`State`].
+    ///
+    /// Every part of the state is `None` until the receiver reports it. Each call returns an
+    /// independent [`watch::Receiver`]: use
+    /// [`borrow`](watch::Receiver::borrow) for the current value,
+    /// [`changed`](watch::Receiver::changed) to wait for the next change, and
+    /// [`wait_for`](watch::Receiver::wait_for) to wait for a condition. A watch channel keeps
+    /// only the latest value, so a slow reader skips intermediate states rather than falling
+    /// behind.
+    ///
+    /// When the session ends, the final state (with [`Connection::Closed`]) stays readable and
+    /// `changed` returns an error.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn run(session: tidalcon::Session) {
+    /// let mut state = session.state();
+    /// while state.changed().await.is_ok() {
+    ///     println!("{:?}", state.borrow_and_update().player);
+    /// }
+    /// # }
+    /// ```
     pub fn state(&self) -> watch::Receiver<State> { self.state.clone() }
 
+    /// Resumes playback of what the receiver has loaded.
+    ///
+    /// [`Outcome::Confirmed`] once the receiver reports that it is playing. To start something
+    /// when nothing is loaded, use [`play_track`](Session::play_track).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Closed`] if the session has already ended.
     pub async fn play(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Play { request_id }, vec![Target::Playing]).await }
+    /// Pauses playback.
+    ///
+    /// [`Outcome::Confirmed`] once the receiver reports that it is paused.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Closed`] if the session has already ended.
     pub async fn pause(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Pause { request_id }, vec![Target::Paused]).await }
+    /// Skips to the next item in the receiver's queue.
+    ///
+    /// The best outcome is [`Outcome::Acknowledged`]; watch [`State::media`] for the new track.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Closed`] if the session has already ended.
     pub async fn next(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Next { request_id }, vec![]).await }
+    /// Goes back to the previous item in the receiver's queue.
+    ///
+    /// The best outcome is [`Outcome::Acknowledged`]; watch [`State::media`] for the new track.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Closed`] if the session has already ended.
     pub async fn previous(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Previous { request_id }, vec![]).await }
-    /// Sent as whole milliseconds (§9.2).
+    /// Jumps to `position` in the current track, measured from its start.
+    ///
+    /// The position is sent as whole milliseconds (§9.2). The best outcome is
+    /// [`Outcome::Acknowledged`]; watch [`PlayerStatus::progress_ms`](crate::PlayerStatus::progress_ms)
+    /// for the new position. A position beyond the end of the track is not checked here.
+    ///
+    /// # Errors
+    ///
+    /// * [`Error::InvalidArgument`] if `position` is more than `u64::MAX` milliseconds.
+    /// * [`Error::Closed`] if the session has already ended.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn run(session: tidalcon::Session) -> Result<(), tidalcon::Error> {
+    /// session.seek(std::time::Duration::from_secs(90)).await?;
+    /// # Ok(()) }
+    /// ```
     pub async fn seek(&self, position: Duration) -> Result<Outcome, Error> {
         let position_ms = u64::try_from(position.as_millis()).map_err(|_| Error::InvalidArgument)?;
         self.command(|request_id| Command::Seek { position_ms, request_id }, vec![]).await
     }
-    /// `level` in `0.0..=1.0`; anything else (NaN included) is `InvalidArgument` and nothing is sent.
+    /// Sets the receiver's volume to `level`, from `0.0` (silent) to `1.0` (full).
+    ///
+    /// This is the device's real output volume. [`Outcome::Confirmed`] once the receiver
+    /// reports a level within 0.005 of the request.
+    ///
+    /// # Errors
+    ///
+    /// * [`Error::InvalidArgument`] if `level` is outside `0.0..=1.0` or is NaN. Nothing is
+    ///   sent.
+    /// * [`Error::Closed`] if the session has already ended.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn run(session: tidalcon::Session) -> Result<(), tidalcon::Error> {
+    /// session.set_volume(0.25).await?; // 25%
+    /// # Ok(()) }
+    /// ```
     pub async fn set_volume(&self, level: f32) -> Result<Outcome, Error> {
         if !(0.0..=1.0).contains(&level) { return Err(Error::InvalidArgument); }
         // Via the shortest decimal, so 0.3 goes on the wire as 0.3, not 0.30000001192092896.
         let level: f64 = level.to_string().parse().map_err(|_| Error::InvalidArgument)?;
         self.command(|request_id| Command::SetVolume { level, request_id }, vec![Target::Level(level)]).await
     }
+    /// Mutes (`true`) or unmutes (`false`) the receiver. The volume level is kept.
+    ///
+    /// [`Outcome::Confirmed`] once the receiver reports the requested mute state.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Closed`] if the session has already ended.
     pub async fn set_mute(&self, mute: bool) -> Result<Outcome, Error> { self.command(|request_id| Command::SetMute { mute, request_id }, vec![Target::Mute(mute)]).await }
 
-    /// Starts `track` alone: creates a one-track cloud queue at `Options::queue_url`, then sends
-    /// `loadCloudQueue`, which hands the access token (never a refresh token) to the receiver.
-    /// `Confirmed` needs result 0 and, after the send, media with the track's id and PLAYING, in any
-    /// order. An empty track id or token is `InvalidArgument`; a closed session `Closed`; a queue
-    /// service failure `Cloud`: all before anything is sent to the receiver. Nothing is retried.
+    /// Starts playing `track`, replacing whatever the receiver was playing.
+    ///
+    /// This is the only command that involves TIDAL's servers. It works in two steps:
+    ///
+    /// 1. it creates a queue holding just this track at TIDAL's queue service
+    ///    ([`Options::queue_url`]), authenticated with `account`;
+    /// 2. it tells the receiver to load that queue. The receiver then fetches the audio itself.
+    ///
+    /// The receiver needs the access token for that, so the token is handed to it (as the
+    /// official apps do). No refresh token is ever sent. Whether playback continues after the
+    /// token expires has not been measured.
+    ///
+    /// [`Outcome::Confirmed`] means the receiver returned result 0 and then reported both this
+    /// track as current and a playing state. Other controllers attached to the receiver,
+    /// including the official apps, see the new track too.
+    ///
+    /// Each HTTP request to the queue service is bounded by 15 seconds, on top of
+    /// [`Options::command_timeout`] for the receiver's answer. Nothing is retried, and
+    /// redirects are not followed.
+    ///
+    /// # Errors
+    ///
+    /// All of these are returned before anything is sent to the receiver:
+    ///
+    /// * [`Error::InvalidArgument`] if the track id or the access token is empty. No request is
+    ///   made.
+    /// * [`Error::Closed`] if the session has already ended. No request is made.
+    /// * [`Error::Cloud`] if the queue service cannot be reached, answers with an error status
+    ///   (reported in `status`), or sends a reply that cannot be understood.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use tidalcon::{Account, Error, Outcome, Track};
+    ///
+    /// # async fn run(session: tidalcon::Session, token: String) -> Result<(), Error> {
+    /// let account = Account { access_token: token, country_code: "US".into() };
+    /// let track = Track {
+    ///     id: "1234567".into(),
+    ///     title: "A Song".into(),
+    ///     artists: vec!["An Artist".into()],
+    ///     album: "An Album".into(),
+    ///     duration: Duration::from_secs(215),
+    /// };
+    /// match session.play_track(&account, &track).await {
+    ///     Ok(Outcome::Confirmed) => println!("playing"),
+    ///     Ok(other) => println!("not confirmed: {other:?}"),
+    ///     Err(Error::Cloud { status: Some(401) }) => println!("the access token was refused"),
+    ///     Err(e) => return Err(e),
+    /// }
+    /// # Ok(()) }
+    /// ```
     pub async fn play_track(&self, account: &Account, track: &Track) -> Result<Outcome, Error> {
         if track.id.is_empty() || account.access_token.is_empty() { return Err(Error::InvalidArgument); }
         if self.closed() { return Err(Error::Closed); }
@@ -207,8 +525,29 @@ impl Session {
         outcome.await.map_err(|_| Error::Closed)
     }
 
-    /// Sends a Close frame (never `endSession`) and waits up to 3 s for the session task, then
-    /// aborts it. The state is `Closed(..)` when this returns: `Detached` unless it was already closed.
+    /// Leaves the session and closes the connection. Playback is not affected.
+    ///
+    /// Only this controller leaves: the receiver keeps playing and other controllers stay
+    /// attached. (The protocol's "end session for everyone" message is never sent.)
+    ///
+    /// Waits up to 3 seconds for a clean WebSocket close, then gives up and drops the
+    /// connection. When this returns, [`State::connection`] is [`Connection::Closed`], with
+    /// [`CloseReason::Detached`] unless the session had already ended for another reason.
+    /// Commands still waiting settle as [`Outcome::Unconfirmed`].
+    ///
+    /// Dropping a `Session` without calling this also detaches, in the background.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use tidalcon::{CloseReason, Connection};
+    ///
+    /// # async fn run(session: tidalcon::Session) {
+    /// let state = session.state();
+    /// session.detach().await;
+    /// assert_eq!(state.borrow().connection, Connection::Closed(CloseReason::Detached));
+    /// # }
+    /// ```
     pub async fn detach(mut self) {
         let detach = async { let _ = self.requests.send(Request::Detach).await; let _ = (&mut self.task).await; };
         if timeout(CLOSE_TIMEOUT, detach).await.is_err() { self.task.abort(); let _ = (&mut self.task).await; }

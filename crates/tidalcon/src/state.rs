@@ -1,24 +1,105 @@
-//! The state mirror, changed only by incoming notifications (protocol §8.3, §11).
+//! The receiver's state as this controller knows it (protocol §8.3, §11).
+//!
+//! A [`State`] is a mirror: it is changed only by what the receiver reports, never by the
+//! commands this controller sends. A [`Session`](crate::Session) keeps one up to date and
+//! publishes it through [`Session::state`](crate::Session::state).
+//!
+//! [`apply`] is the rule that updates a mirror from one message. It is public so that the rule
+//! can be reused and tested on its own; ordinary users never call it.
 
 use crate::protocol::{DeviceStatus, Incoming, Media, PlayerStatus, QueueRef};
 
+/// Why a session's connection ended.
 #[derive(Debug, Clone, PartialEq)]
-pub enum CloseReason { Detached, SessionEnded, PingTimeout, Transport }
+pub enum CloseReason {
+    /// This controller left: [`Session::detach`](crate::Session::detach) was called or the
+    /// `Session` was dropped.
+    Detached,
+    /// The receiver announced that the session ended for everyone.
+    SessionEnded,
+    /// The receiver stopped answering keepalive pings for [`Options::ping_timeout`](crate::Options::ping_timeout).
+    /// Typical when it lost power or left the network.
+    PingTimeout,
+    /// The connection was lost: the socket failed, the receiver closed it, or a write could not
+    /// be completed.
+    Transport,
+}
+
+/// Whether the session's connection is still open.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Connection { Attached, Closed(CloseReason) }
+pub enum Connection {
+    /// Connected and receiving state.
+    Attached,
+    /// Ended, for the given reason. This is final: a session never reconnects.
+    Closed(CloseReason),
+}
+
+/// What the receiver last reported about itself.
+///
+/// Each of the first four parts is `None` until the receiver reports it. A receiver with
+/// nothing loaded may never report `media` or `queue`. Each report replaces its whole part, so
+/// a part is always internally consistent.
+///
+/// # Examples
+///
+/// ```no_run
+/// use tidalcon::{Connection, PlayerState};
+///
+/// # fn show(session: &tidalcon::Session) {
+/// let state = session.state().borrow().clone();
+/// let playing = state.player.as_ref().is_some_and(|p| p.state == PlayerState::Playing);
+/// let title = state.media.as_ref().and_then(|m| m.title.as_deref()).unwrap_or("nothing");
+/// let volume = state.device.as_ref().map(|d| (d.level * 100.0).round());
+/// println!("playing: {playing}, title: {title}, volume: {volume:?}");
+/// assert_eq!(state.connection, Connection::Attached);
+/// # }
+/// ```
 #[derive(Debug, Clone, PartialEq)]
-pub struct State { pub player: Option<PlayerStatus>, pub media: Option<Media>, pub queue: Option<QueueRef>, pub device: Option<DeviceStatus>, pub connection: Connection }
+pub struct State {
+    /// Play state and position.
+    pub player: Option<PlayerStatus>,
+    /// The current track. Cleared when the receiver switches to a different queue, until it
+    /// reports the new queue's track.
+    pub media: Option<Media>,
+    /// The queue the receiver is playing from.
+    pub queue: Option<QueueRef>,
+    /// Volume and mute.
+    pub device: Option<DeviceStatus>,
+    /// Whether the connection is open. Once [`Connection::Closed`], the other parts keep their
+    /// last values and never change again.
+    pub connection: Connection,
+}
 
 impl State {
-    /// Every part unknown, connection attached.
+    /// Returns a state with every part unknown and the connection attached.
     pub fn new() -> State { State { player: None, media: None, queue: None, device: None, connection: Connection::Attached } }
 }
 
 impl Default for State { fn default() -> State { State::new() } }
 
-/// Applies one notification; returns true if the state changed.
-/// Each notification replaces its whole part (§10.3, §11.2); IDLE clears nothing.
-/// A new queue id clears media until the next media message (§11.2). `Closed` is final.
+/// Applies one message from the receiver to `state`, and returns whether anything changed.
+///
+/// The rules (§10.3, §11.2):
+///
+/// * a player, media, queue or device message replaces that whole part;
+/// * a player state of idle clears nothing: media and queue stay;
+/// * a queue message with a different queue id clears `media` until the next media message;
+/// * a session-ended message closes the connection, and a closed connection never reopens;
+/// * every other message, including anything unknown, changes nothing.
+///
+/// # Examples
+///
+/// ```
+/// use tidalcon::State;
+/// use tidalcon::protocol::parse;
+/// use tidalcon::state::apply;
+///
+/// let mut state = State::new();
+/// let message = parse(r#"{"command": "notifyDeviceStatusChanged", "volume": {"level": 0.25, "mute": false}}"#);
+/// assert!(apply(&mut state, &message));
+/// assert!(!apply(&mut state, &message), "the same report again changes nothing");
+/// assert_eq!(state.device.unwrap().level, 0.25);
+/// ```
 pub fn apply(state: &mut State, msg: &Incoming) -> bool {
     fn set<T: PartialEq>(part: &mut T, new: T) -> bool { if *part == new { false } else { *part = new; true } }
     match msg {

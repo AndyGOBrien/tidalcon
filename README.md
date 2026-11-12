@@ -1,143 +1,148 @@
 # tidalcon
 
-A Rust library that acts as a TIDAL Connect controller for the measured protocol subset:
-discover receivers over DNS-SD, enroll a certificate pin, attach to the receiver's session,
-mirror its state, send transport and volume commands, and detach. No dependency on any
-application; the protocol facts come from [docs/tidal-connect-protocol.md](docs/tidal-connect-protocol.md),
-the design from [docs/spec.md](docs/spec.md).
+A Rust library for controlling TIDAL Connect receivers: find a streamer, speaker or AV receiver
+on the local network, attach to its playback session, watch what it is playing, and control it.
 
-License: MIT OR Apache-2.0.
+It does what the TIDAL app does when you pick a device from its "TIDAL Connect" list, as an
+async library with no user interface and no dependency on any application.
 
-## Example
-
-```rust
+```rust,no_run
 use std::time::Duration;
 use tidalcon::{Outcome, Session, discover, enroll};
 
-async fn example(user_id: &str) -> Result<(), tidalcon::Error> {
-    let receiver = discover(Duration::from_secs(3)).await?.into_iter().next().ok_or(tidalcon::Error::Discovery)?;
-    // Enroll once and store the pin; later sessions reuse it.
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), tidalcon::Error> {
+    // Find receivers on the local network and take the first.
+    let receivers = discover(Duration::from_secs(3)).await?;
+    let Some(receiver) = receivers.first() else { return Ok(()) };
+
+    // Remember the receiver's certificate (once), then attach as a TIDAL user.
     let pin = enroll(receiver.addr).await?;
-    let session = Session::attach(receiver.addr, pin, user_id).await?;
-    println!("joined: {}", session.joined());
-    let mut state = session.state();               // tokio watch of the mirrored State
-    state.changed().await.ok();
-    match session.pause().await? {
-        Outcome::Confirmed => {}                   // result 0 and a fresh PAUSED
-        Outcome::Acknowledged => {}                // result 0, no matching state by the deadline
-        Outcome::Unconfirmed => {}                 // no result; may still have happened, never retried
-        Outcome::Rejected(_code) => {}
+    let session = Session::attach(receiver.addr, pin, "123456789").await?;
+
+    // Control it. Every command reports how far the receiver confirmed it.
+    if session.pause().await? == Outcome::Confirmed {
+        println!("{} is paused", receiver.name);
     }
-    session.set_volume(0.2).await?;
-    session.detach().await;                        // Close frame; never endSession
+    session.detach().await; // leaves; playback is not affected
     Ok(())
 }
 ```
 
-Public surface: `discover`, `select`, `enroll`, `Pin` (hex `Display`/`FromStr`), `Session`
-(`attach`, `attach_with(Options)`, `joined`, `session_id`, `state`, `play`, `pause`, `seek`,
-`next`, `previous`, `set_volume`, `set_mute`, `play_track`, `detach`), `Options` (timeouts,
-`queue_url`), `Account`, `Track`, `State`, `Outcome`, `Error`, `CloseReason`. With feature `sim`: `tidalcon::sim::SimReceiver`, a loopback TLS WebSocket
-receiver for tests (here and in consumers).
+> **Status: proof of concept.** Built from measurements of real devices, not from an official
+> specification, and verified live against one receiver model. Not published to crates.io. See
+> [Status and limits](#status-and-limits).
 
-## Features
+## What it does
 
-- `ring` (default): rustls's ring crypto provider.
-- `aws-lc-rs`: rustls's aws-lc-rs provider instead. A consumer that already uses aws-lc-rs
-  avoids a second crypto library with
-  `tidalcon = { version = "...", default-features = false, features = ["aws-lc-rs"] }`.
-  Building it needs `cmake` and a C compiler.
-- `sim`: the loopback simulator (`tidalcon::sim`), needed by the tests.
+- **Discover** receivers over mDNS (`discover`), or bring your own mDNS records (`select`).
+- **Pin** each receiver's TLS certificate (`enroll`), so later connections cannot be redirected
+  to another device.
+- **Attach** to the receiver's session without disturbing it or the other controllers
+  (`Session::attach`).
+- **Mirror** the receiver's state: player, current track, queue, volume
+  (`Session::state`, a Tokio watch channel).
+- **Control** playback: `play`, `pause`, `seek`, `next`, `previous`, `set_volume`, `set_mute`.
+- **Start a track** by TIDAL track id (`play_track`).
+- **Test without hardware**: a simulated receiver for your own test suite (feature `sim`).
 
-One provider is always passed explicitly to rustls; the process default is never installed.
-With both `ring` and `aws-lc-rs` enabled (as `--all-features` does), ring is used; with neither,
-the crate does not compile.
+## Documentation
 
-## Scope and non-goals
+| Read this | For |
+| --- | --- |
+| [docs/guide.md](docs/guide.md) | The user guide: concepts, every task with a worked example, the error reference, testing recipes, troubleshooting. **Start here.** |
+| `cargo doc --all-features --open` | The API reference: every type, function and field, with examples. |
+| [docs/tidal-connect-protocol.md](docs/tidal-connect-protocol.md) | How TIDAL Connect works on the wire, and the evidence for each claim. |
+| [docs/live-test.md](docs/live-test.md) | How to run the checks against a real receiver. |
+| [docs/spec.md](docs/spec.md), [docs/plan.md](docs/plan.md) | The design and build records of this crate (for maintainers). |
 
-In scope: pinned TLS (verified during the handshake, before any credential is sent),
-`startSession` admission with a 15 s deadline, state built from notifications in any order,
-commands settled as `Confirmed`/`Acknowledged`/`Unconfirmed`/`Rejected` by a 15 s deadline
-(settlement itself can be delayed by a stalled socket write, up to that write's bound), ping every
-5 s with a 15 s pong timeout, close on `notifySessionEnded` or socket loss.
+## Installing
 
-Starting a single track (`play_track`) exists but is **unproven live**; see below.
+The crate is not on crates.io. Depend on it by path or git, and add Tokio:
 
-Not in scope (v1): starting anything but a single track (playlists, albums, multi-item queues),
-auto-reconnect, `endSession`, `resumeSession`, queue edits, shuffle/repeat, device-specific
-behavior, named controller presence.
-
-## Starting a track
-
-`Session::play_track(&Account, &Track)` (docs/spec.md, addendum 2026-11-11) creates a one-track
-cloud queue at `Options::queue_url` (default `https://connectqueue.tidal.com/v1/queues`; reqwest on
-the crate's rustls provider, 15 s timeout, no redirects) and then sends `loadCloudQueue`.
-
-- **The access token is handed to the receiver** inside `loadCloudQueue`, as the official clients
-  do. No refresh token is ever sent (`"NO TOKEN"`).
-- `Confirmed` = result 0 and, after the send, media with the requested track id **and** PLAYING
-  in the mirror, in any order, within the command timeout; result 0 without both is
-  `Acknowledged`, no result `Unconfirmed`, nonzero `Rejected(code)`.
-- A queue-service failure is `Error::Cloud { status }` (HTTP status only, never a body, URL or
-  token) and nothing is sent to the receiver. An empty track id or token is `InvalidArgument`, a
-  closed session `Closed`; neither makes a request. Nothing is retried.
-- `Account`'s `Debug` redacts the token; so does the command's.
-
-**Measured live once (2026-11-11, WiiM at volume 0):** the TIDAL queue service accepted a
-third-party access token and the single-track body, the receiver accepted `loadCloudQueue`, and
-playback was confirmed both by the `Confirmed` outcome with an advancing position and by the
-receiver's own vendor status. Still unproven: token expiry and renewal during long playback,
-multi-track queues, and other receivers (the Denon). See docs/spec.md ("Live result
-2026-11-11") and [docs/live-test.md](docs/live-test.md), "Starting a track".
-
-## Known limits
-
-- **No auto-reconnect.** A lost connection ends the session with a `CloseReason`; the caller
-  re-attaches.
-- **Single-track start only, one live pass on the WiiM.** `play_track` starts one track;
-  anything else must be started by an official client.
-- **IPv6 link-local scope is dropped** in discovery, so an IPv6-only receiver on a link-local
-  address is unreachable (IPv4 is preferred whenever present).
-- **The user id length is unbounded.** It must be ASCII digits; its length is not checked.
-- **The simulator proves consistency with the protocol document only**, not with real
-  receivers. See [docs/live-test.md](docs/live-test.md) for the manual check, which needs the
-  owner's go-ahead.
-- Nothing is ever retried or replayed.
-
-## Logging and privacy
-
-`Debug`/`Display` of this crate's errors and public types never include the user id, session
-ids or raw payloads. The `tungstenite` dependency, however, logs complete frame payloads
-(including `startSession`, which carries the user id) at TRACE, and close frames at DEBUG,
-through the `log` crate. **Applications must not enable TRACE or DEBUG for the `tungstenite`
-and `tokio_tungstenite` targets in builds that handle real sessions.**
-
-## Tests and coverage
-
-Every cargo invocation on the development machine goes through `run-limited` (at most four
-CPUs). Never run `cargo fmt`; clippy is the linter.
-
-```
-R="/home/andyo/.local/bin/run-limited env CARGO_BUILD_JOBS=4"
-$R cargo clippy -j 4 --all-targets --all-features -- -D warnings
-$R cargo test -j 4 --all-features -- --test-threads=4
-scripts/coverage
+```toml
+[dependencies]
+tidalcon = { path = "../tidalcon/crates/tidalcon" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-All tests run against the simulator over loopback TLS; none contacts a receiver or TIDAL.
-One test runs `discover` for real inside an empty network namespace, so the suite needs
-`unshare -rn` (util-linux with unprivileged user namespaces). `tests/live.rs` is `#[ignore]`d
-and is run only per [docs/live-test.md](docs/live-test.md).
+You also need the TIDAL account's numeric user id (the only credential a receiver asks for)
+and, to start a track, a TIDAL access token. This library does not log in to TIDAL.
 
-`scripts/coverage` runs `cargo llvm-cov` and fails unless `cloud.rs`, `protocol.rs`, `state.rs`,
-`session.rs` and `transport.rs` have 100% line coverage, the crate has at least 90%, and
-`discovery.rs` misses no line outside `discover`. It needs `cargo-llvm-cov` and
-`llvm-tools-preview`:
+## Crate features
 
+| Feature | Default | What it does |
+| --- | --- | --- |
+| `ring` | yes | Uses rustls with the ring crypto provider. |
+| `aws-lc-rs` | no | Uses the aws-lc-rs provider instead. Needs `cmake` and a C compiler to build. |
+| `sim` | no | Adds `tidalcon::sim`, the simulated receiver for tests. |
+
+One of `ring` and `aws-lc-rs` is required; without either the crate does not compile. With
+both (as `--all-features` gives), ring is used. If your application already uses aws-lc-rs,
+avoid building a second crypto library:
+
+```toml
+tidalcon = { path = "…", default-features = false, features = ["aws-lc-rs"] }
 ```
-$R cargo install cargo-llvm-cov -j 4
-rustup component add llvm-tools-preview
+
+The provider is always passed to rustls explicitly. The crate never installs a process-wide
+default provider.
+
+## Status and limits
+
+Verified live against one WiiM streamer, alongside the official Android and Windows apps:
+discovery, enrollment, attach and detach, state mirroring, play, pause, volume, and starting a
+single track. Everything else is tested against the simulator only.
+
+Known limits:
+
+- **No automatic reconnect.** A lost connection ends the session with a reason; attach again.
+- **`play_track` starts one track.** No albums, playlists, queue editing, shuffle or repeat.
+  Whether playback continues after the access token expires is unknown.
+- **Other receiver models are untested.**
+- **Nothing is ever retried.** A command that gets no answer is reported as `Unconfirmed`; it
+  may still have taken effect.
+- **IPv6-only receivers on link-local addresses cannot be reached.**
+- The user id's length is not checked (it must be ASCII digits).
+
+The guide's [section 15](docs/guide.md#15-what-is-verified-and-what-is-not) has the full list.
+
+## Privacy and logging
+
+`Debug` and `Display` output of this crate's errors and types never includes user ids, session
+ids, access tokens or raw payloads.
+
+The `tungstenite` dependency does log complete frames at `TRACE` (and close frames at `DEBUG`)
+through the `log` crate. Those frames carry the user id and, for `play_track`, the access
+token. **Do not enable `TRACE` or `DEBUG` for the `tungstenite` and `tokio_tungstenite` targets
+in builds that handle real sessions.**
+
+`play_track` hands the access token to the receiver, as the official apps do. No refresh token
+is ever sent anywhere.
+
+## Developing
+
+```sh
+cargo clippy --all-targets --all-features -- -D warnings   # the linter; missing docs are errors
+cargo test --all-features                                  # unit, end-to-end and documentation tests
+RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
+scripts/coverage                                           # coverage gate
 ```
+
+- Do not run `cargo fmt`: the code uses a hand-tuned compact style.
+- On the original development machine every cargo command goes through a CPU-limiting wrapper;
+  see [AGENTS.md](AGENTS.md).
+- All tests run against the simulator over loopback TLS; none contacts a receiver or TIDAL. One
+  test runs `discover` for real inside an empty network namespace, so the suite needs
+  `unshare -rn` (util-linux with unprivileged user namespaces).
+- The examples in this README and in the guide are compiled, and the simulator ones run, as
+  documentation tests (with the `sim` feature).
+- `tests/live.rs` is `#[ignore]`d and contacts real hardware. Run it only as described in
+  [docs/live-test.md](docs/live-test.md).
+- `scripts/coverage` runs `cargo llvm-cov` and fails unless `cloud.rs`, `protocol.rs`,
+  `state.rs`, `session.rs` and `transport.rs` have 100% line coverage, the crate has at least
+  90%, and `discovery.rs` misses no line outside `discover`. It needs `cargo-llvm-cov` and the
+  `llvm-tools-preview` rustup component.
 
 ## Dependencies
 
@@ -147,7 +152,9 @@ Exact versions from `Cargo.lock` (rustc 1.96.0, edition 2024):
 | --- | --- | --- |
 | futures-util | 0.3.34 | `sink` |
 | mdns-sd | 0.21.7 | `async` |
+| reqwest | 0.13.5 | `json`, `rustls-no-provider` |
 | rustls | 0.23.46 | `std`, `tls12`; plus `ring` and/or `aws_lc_rs` |
+| rustls-platform-verifier | 0.7.1 | |
 | serde | 1.0.229 | |
 | serde_json | 1.0.154 | |
 | sha2 | 0.11.1 | |
@@ -158,3 +165,7 @@ Exact versions from `Cargo.lock` (rustc 1.96.0, edition 2024):
 | rcgen | 0.14.10 | optional, feature `sim`; `crypto` plus `ring` and/or `aws_lc_rs` |
 | ring | 0.17.14 | via rustls/rcgen, feature `ring` |
 | aws-lc-rs | 1.19.0 | via rustls/rcgen, feature `aws-lc-rs` (pulls aws-lc-sys 0.47.0) |
+
+## License
+
+MIT OR Apache-2.0.

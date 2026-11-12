@@ -19,7 +19,7 @@ All three are read from the environment and never printed:
 
 Keep them out of shell history, logs, issues and commits. Do not enable TRACE or DEBUG logging
 for `tungstenite`/`tokio_tungstenite`: those levels log complete frame payloads, including the
-user id (see README, "Logging and privacy").
+user id (see README, "Privacy and logging").
 
 ## Automated part: attach, report, detach
 

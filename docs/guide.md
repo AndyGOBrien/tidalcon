@@ -1,0 +1,747 @@
+# tidalcon user guide
+
+This guide explains how to use the `tidalcon` library to control a TIDAL Connect receiver from
+your own Rust program. It assumes you know Rust and async basics, and nothing about TIDAL
+Connect.
+
+For the API item by item, build the reference with `cargo doc --all-features --open`. For how
+the protocol works on the wire, see [tidal-connect-protocol.md](tidal-connect-protocol.md).
+
+**Contents**
+
+1. [How TIDAL Connect works](#1-how-tidal-connect-works)
+2. [Before you start](#2-before-you-start)
+3. [A complete program](#3-a-complete-program)
+4. [Finding receivers](#4-finding-receivers)
+5. [Trusting a receiver](#5-trusting-a-receiver)
+6. [Attaching](#6-attaching)
+7. [Reading state](#7-reading-state)
+8. [Controlling playback](#8-controlling-playback)
+9. [Starting a track](#9-starting-a-track)
+10. [Leaving, and losing the connection](#10-leaving-and-losing-the-connection)
+11. [Sharing a receiver with the official apps](#11-sharing-a-receiver-with-the-official-apps)
+12. [Error reference](#12-error-reference)
+13. [Testing with the simulator](#13-testing-with-the-simulator)
+14. [Security, privacy and logging](#14-security-privacy-and-logging)
+15. [What is verified and what is not](#15-what-is-verified-and-what-is-not)
+16. [Troubleshooting](#16-troubleshooting)
+
+## 1. How TIDAL Connect works
+
+Three parties are involved:
+
+```text
+  your program                    receiver                      TIDAL
+  (controller)                 (streamer, AVR)                 (cloud)
+       |                             |                            |
+       |-- commands (local network) ->|                            |
+       |<- state reports -------------|                            |
+       |                             |-- fetches queue and audio ->|
+       |-- creates a queue (play_track only) --------------------->|
+```
+
+- A **receiver** is a device that plays TIDAL by itself: a network streamer, a speaker, an AV
+  receiver. It downloads the audio directly from TIDAL.
+- A **controller** tells a receiver what to do. The TIDAL apps are controllers. This library
+  makes your program one.
+- A **session** is the receiver's current playback context: its queue, current track, position
+  and volume. Several controllers can be attached to one session at once. They all see the same
+  state, and any of them can control it.
+
+Audio never passes through the controller. If your program exits, the music keeps playing.
+
+Everything between controller and receiver happens on the local network, over an encrypted
+WebSocket. The only time this library contacts TIDAL is when you ask it to start a new track
+([section 9](#9-starting-a-track)).
+
+## 2. Before you start
+
+You need:
+
+- **A Tokio runtime.** The library is async and spawns one background task per session.
+- **A receiver on the same local network** as the machine running your program.
+- **The TIDAL account's numeric user id.** This is the only credential a receiver asks for.
+  Any TIDAL login returns it next to its tokens; this library does not log in for you.
+- **Only for starting a track:** a TIDAL access token and the account's country code.
+
+Add the dependency. The crate is not on crates.io yet, so use a path or git dependency:
+
+```toml
+[dependencies]
+tidalcon = { path = "../tidalcon/crates/tidalcon" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+See [the README](../README.md#crate-features) for the crate's feature flags.
+
+## 3. A complete program
+
+This program finds the first receiver, attaches, prints what is playing, pauses, and leaves.
+
+```rust,no_run
+use std::time::Duration;
+use tidalcon::{Outcome, Session, discover, enroll};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), tidalcon::Error> {
+    // 1. Find receivers on the local network.
+    let receivers = discover(Duration::from_secs(3)).await?;
+    let Some(receiver) = receivers.first() else {
+        println!("no receivers found");
+        return Ok(());
+    };
+    println!("using {} ({})", receiver.name, receiver.model);
+
+    // 2. Read the receiver's certificate fingerprint. A real program does this once,
+    //    stores the pin, and reuses it (section 5).
+    let pin = enroll(receiver.addr).await?;
+
+    // 3. Attach with the TIDAL account's numeric user id.
+    let session = Session::attach(receiver.addr, pin, "123456789").await?;
+
+    // 4. The receiver reports its state right after admission. Wait for it, briefly.
+    let mut state = session.state();
+    let _ = tokio::time::timeout(Duration::from_secs(3), state.wait_for(|s| s.player.is_some())).await;
+    if let Some(media) = &state.borrow().media {
+        println!("now playing: {:?} by {:?}", media.title, media.artists);
+    }
+
+    // 5. Send a command and look at how far it was confirmed.
+    match session.pause().await? {
+        Outcome::Confirmed => println!("paused"),
+        other => println!("pause was not confirmed: {other:?}"),
+    }
+
+    // 6. Leave. Playback is not affected.
+    session.detach().await;
+    Ok(())
+}
+```
+
+The rest of this guide takes each step in turn.
+
+## 4. Finding receivers
+
+`discover` browses the local network (mDNS) for the given time and returns what answered.
+
+```rust
+use std::time::Duration;
+
+async fn list() -> Result<(), tidalcon::Error> {
+    for r in tidalcon::discover(Duration::from_secs(3)).await? {
+        println!("{}  {} ({})  {}", r.id, r.name, r.model, r.addr);
+    }
+    Ok(())
+}
+```
+
+Things to know:
+
+- It always waits the full timeout. There is no way to know that every receiver has answered.
+- Finding nothing is an empty list, not an error.
+- The list is sorted by id and has one entry per device, even if the device was seen on
+  several network interfaces.
+- `Receiver::id` is the stable identity. Names and addresses can change; store things by id.
+- `name` and `model` are text from the network. Escape them before printing to a terminal.
+
+If you already know the address (`ip:port`), you do not need discovery at all: `enroll` and
+`Session::attach` take a `SocketAddr`.
+
+If your application already runs an mDNS browser, do not start a second one. Convert each
+resolved `_tidalconnect._tcp.local.` service into a `tidalcon::Record` and call
+`tidalcon::select`, which applies the same rules without doing any I/O.
+
+## 5. Trusting a receiver
+
+A receiver's TLS certificate names no host, so the usual "does the certificate match the host
+name" check is impossible. The library uses **certificate pinning** instead:
+
+1. `enroll(addr)` connects once and returns a `Pin`: the SHA-256 of the certificate the device
+   presented. Nothing else is exchanged, and no session is started.
+2. You store the pin.
+3. Every `Session::attach` with that pin checks the certificate during the TLS handshake. If it
+   differs, the attach fails with `Error::PinMismatch` and **nothing has been sent**.
+
+A `Pin` prints as 64 hex digits and parses back from them, so it can be stored in any text
+format. It is not a secret.
+
+```rust
+use std::collections::BTreeMap;
+use tidalcon::{Error, Pin, Receiver, enroll};
+
+/// Returns the stored pin for `receiver`, enrolling it first if it is new.
+async fn pin_for(receiver: &Receiver, store: &mut BTreeMap<String, String>) -> Result<Pin, Error> {
+    if let Some(hex) = store.get(&receiver.id) {
+        return hex.parse();
+    }
+    // First contact: ask the user before trusting a new device.
+    let pin = enroll(receiver.addr).await?;
+    store.insert(receiver.id.clone(), pin.to_string());
+    Ok(pin)
+}
+```
+
+Enrollment is *trust on first use*: `enroll` accepts whatever certificate the device at that
+address presents. So:
+
+- Enroll on a network you trust, as a deliberate user action ("add this device").
+- Never re-enroll automatically after `Error::PinMismatch`. A mismatch means the device was
+  replaced or factory-reset, or something else is answering at its address. Tell the user and
+  let them decide.
+
+## 6. Attaching
+
+```rust
+use tidalcon::{Error, Pin, Session};
+use std::net::SocketAddr;
+
+async fn connect(addr: SocketAddr, pin: Pin, user_id: &str) -> Result<Session, Error> {
+    let session = Session::attach(addr, pin, user_id).await?;
+    println!("joined an existing session: {}", session.joined());
+    Ok(session)
+}
+```
+
+`attach` opens the connection, verifies the pin, asks the receiver to admit the controller, and
+returns when it does. It does not change anything on the receiver.
+
+- `joined()` is `true` when the receiver already had a session. `false` is believed to mean it
+  had none and created an empty one. Both are usable.
+- The receiver sends its current state immediately *after* admission, so `state()` is still
+  empty at the instant `attach` returns and fills in a few milliseconds later.
+  [Section 7](#7-reading-state) shows how to wait for it.
+- Connecting is bounded by 10 seconds and admission by 15 seconds. `Session::attach_with` takes
+  an `Options` value to change the admission, command and keepalive timings; the defaults match
+  the official apps and are right for real receivers.
+
+A `Session` is `Send + Sync` and all its methods take `&self`. Put it in an `Arc` to use it from
+several tasks; commands may be awaited concurrently.
+
+## 7. Reading state
+
+`session.state()` returns a `tokio::sync::watch::Receiver<State>`. A `State` has five parts:
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `player` | `Option<PlayerStatus>` | play state (`Idle`, `Buffering`, `Playing`, `Paused`), position and track length in milliseconds |
+| `media` | `Option<Media>` | the current track: ids, title, artists, album, length, cover URL |
+| `queue` | `Option<QueueRef>` | the queue's id, repeat mode and shuffle flag |
+| `device` | `Option<DeviceStatus>` | volume (`0.0` to `1.0`) and mute |
+| `connection` | `Connection` | `Attached`, or `Closed(reason)` |
+
+The state is a **mirror**: it changes only when the receiver reports something, never because
+you sent a command. Each part is `None` until first reported, and a receiver with nothing
+loaded may never report `media` or `queue`.
+
+### Reading it once
+
+```rust
+use tidalcon::Session;
+
+fn volume_percent(session: &Session) -> Option<u8> {
+    let state = session.state();
+    let level = state.borrow().device.as_ref()?.level;
+    Some((level * 100.0).round() as u8)
+}
+```
+
+Do not hold the value returned by `borrow()` across an `.await`; clone what you need.
+
+### Waiting for a condition
+
+```rust
+use std::time::Duration;
+use tidalcon::{PlayerState, Session};
+
+/// Waits up to five seconds for the receiver to report that it is playing.
+async fn wait_until_playing(session: &Session) -> bool {
+    let mut state = session.state();
+    let playing = state.wait_for(|s| s.player.as_ref().is_some_and(|p| p.state == PlayerState::Playing));
+    matches!(tokio::time::timeout(Duration::from_secs(5), playing).await, Ok(Ok(_)))
+}
+```
+
+Always put a timeout around `wait_for`: the condition may never come true.
+
+### Following changes
+
+```rust
+use tidalcon::Session;
+
+async fn follow(session: &Session) {
+    let mut state = session.state();
+    while state.changed().await.is_ok() {
+        let now = state.borrow_and_update().clone();
+        println!("{:?} {:?}", now.player.map(|p| p.state), now.media.and_then(|m| m.title));
+    }
+    // `changed` fails once the session has closed. The last state says why.
+    println!("closed: {:?}", state.borrow().connection);
+}
+```
+
+A watch channel holds only the latest value. A slow reader skips intermediate states instead of
+queueing them, which is what a user interface wants.
+
+### The position is not a clock
+
+While playing, the receiver reports its position about every 500 ms. While paused it reports
+nothing. `PlayerStatus::progress_ms` is therefore the *last reported* position. For a smooth
+progress bar, remember when each report arrived and extrapolate:
+
+```rust
+use std::time::Instant;
+use tidalcon::{PlayerState, PlayerStatus};
+
+/// Estimates the current position in milliseconds from the last report.
+fn position_now(status: &PlayerStatus, reported_at: Instant) -> u64 {
+    let elapsed = match status.state {
+        PlayerState::Playing => reported_at.elapsed().as_millis() as u64,
+        _ => 0,
+    };
+    let position = status.progress_ms + elapsed;
+    if status.duration_ms > 0 { position.min(status.duration_ms) } else { position }
+}
+```
+
+### Other rules of the mirror
+
+- A report replaces its whole part. You never see half-updated media.
+- An `Idle` player does not clear `media` or `queue`; they keep their last values.
+- When the queue id changes, `media` is cleared until the receiver reports the new track.
+- After the connection closes, the other parts keep their last values and stop changing.
+
+## 8. Controlling playback
+
+| Method | Does | Best outcome |
+| --- | --- | --- |
+| `play()` | resumes what is loaded | `Confirmed` |
+| `pause()` | pauses | `Confirmed` |
+| `seek(position)` | jumps within the current track | `Acknowledged` |
+| `next()` / `previous()` | moves in the queue | `Acknowledged` |
+| `set_volume(level)` | sets device volume, `0.0` to `1.0` | `Confirmed` |
+| `set_mute(mute)` | mutes or unmutes; volume is kept | `Confirmed` |
+| `play_track(account, track)` | starts a new track ([section 9](#9-starting-a-track)) | `Confirmed` |
+
+### Outcomes
+
+A receiver answers a command in two independent ways: a **result code** sent to the controller
+that asked, and a **state report** sent to everyone. They can arrive in either order, and either
+can go missing. So a command does not return "ok" or "failed"; it returns an `Outcome`
+describing what arrived before the command timeout (15 seconds by default):
+
+| Outcome | What arrived | What it means for you |
+| --- | --- | --- |
+| `Confirmed` | result 0 **and** the state the command aims for | Done. |
+| `Acknowledged` | result 0 only | Accepted. The effect is not visible yet, or the command has no single state to aim for. |
+| `Unconfirmed` | no result, or the connection closed | Unknown. It may have happened. |
+| `Rejected(code)` | a nonzero result code | Refused. `1002` means "not possible in the current state". |
+
+```rust
+use tidalcon::{Error, Outcome, Session};
+
+async fn pause(session: &Session) -> Result<(), Error> {
+    match session.pause().await? {
+        Outcome::Confirmed => println!("paused"),
+        Outcome::Acknowledged => println!("accepted; waiting for the receiver to report it"),
+        Outcome::Unconfirmed => println!("no answer from the receiver"),
+        Outcome::Rejected(code) => println!("refused (code {code})"),
+    }
+    Ok(())
+}
+```
+
+Three rules follow from this design:
+
+1. **The library never retries.** A command is sent at most once.
+2. **Do not blindly repeat an `Unconfirmed` command.** Repeating `next()` could skip two
+   tracks. Look at the state, then decide.
+3. **The state is the truth.** Even a `Rejected` command was seen to change things on occasion.
+   Show the user what the mirror says, not what you asked for.
+
+`Err(Error::Closed)` is different from all four outcomes: it means the session had already
+ended, and the command was never sent.
+
+### Volume
+
+`set_volume` changes the device's real output level, for every listener in the room. `0.0` is
+silent and `1.0` is full. Values outside that range are refused with `Error::InvalidArgument`
+before anything is sent.
+
+```rust
+use tidalcon::{Error, Session};
+
+async fn quieter(session: &Session) -> Result<(), Error> {
+    let current = session.state().borrow().device.as_ref().map(|d| d.level);
+    if let Some(level) = current {
+        session.set_volume((level - 0.05).max(0.0) as f32).await?;
+    }
+    Ok(())
+}
+```
+
+## 9. Starting a track
+
+The commands in section 8 act on what the receiver already has loaded. `play_track` loads
+something new: one track, replacing the current queue.
+
+```rust
+use std::time::Duration;
+use tidalcon::{Account, Error, Outcome, Session, Track};
+
+async fn start(session: &Session, access_token: String) -> Result<(), Error> {
+    let account = Account { access_token, country_code: "US".into() };
+    let track = Track {
+        id: "1234567".into(),                  // the number at the end of a tidal.com/track/… link
+        title: "A Song".into(),
+        artists: vec!["An Artist".into()],
+        album: "An Album".into(),
+        duration: Duration::from_secs(215),
+    };
+    match session.play_track(&account, &track).await {
+        Ok(Outcome::Confirmed) => println!("playing"),
+        Ok(other) => println!("sent, but not confirmed: {other:?}"),
+        Err(Error::Cloud { status: Some(401) }) => println!("the access token was refused"),
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+```
+
+What happens:
+
+1. The library creates a queue holding that one track at TIDAL's queue service, using your
+   access token.
+2. It tells the receiver to load the queue. The receiver fetches the audio itself.
+3. `Confirmed` means the receiver returned result 0 **and** then reported both the requested
+   track as current and a playing state.
+
+Things to know:
+
+- **The access token is given to the receiver.** The receiver needs it to fetch the audio, and
+  the official apps do the same. The token also goes to TIDAL's queue service. A refresh token
+  is never sent to either.
+- **Only `id` selects the track.** Title, artists, album and duration are shown by the receiver
+  and by other controllers as you gave them; the library does not look anything up. Pass
+  accurate metadata.
+- **Nothing is sent to the receiver if the queue service fails.** You get
+  `Error::Cloud { status }` and the current playback is untouched.
+- **To confirm that audio is really playing**, check that the reported position advances:
+  read `progress_ms`, wait a few seconds, read it again.
+- Each request to the queue service is bounded by 15 seconds, is never retried, and does not
+  follow redirects.
+
+Starting an album or playlist, adding to the queue, shuffle and repeat are not implemented.
+
+## 10. Leaving, and losing the connection
+
+`session.detach().await` leaves politely: it closes the connection and returns within about
+three seconds. **Playback continues**, and other controllers stay attached. Dropping the
+`Session` does the same in the background.
+
+The library never ends the receiver's session for everyone, and has no command to stop playback
+other than `pause()`.
+
+A session can also end without you asking. `State::connection` then becomes
+`Connection::Closed(reason)`:
+
+| `CloseReason` | Cause |
+| --- | --- |
+| `Detached` | You called `detach()` or dropped the session. |
+| `SessionEnded` | The receiver announced that the session is over for everyone. |
+| `PingTimeout` | The receiver stopped answering keepalive pings (15 s by default). It probably lost power or network. |
+| `Transport` | The connection broke, or the receiver closed it. |
+
+When that happens:
+
+- commands still waiting return `Ok(Outcome::Unconfirmed)`;
+- every later command returns `Err(Error::Closed)`;
+- `state().changed()` returns an error, and the last state stays readable.
+
+**There is no automatic reconnect.** If you want one, attach again, and wait between attempts:
+
+```rust
+use std::net::SocketAddr;
+use std::time::Duration;
+use tidalcon::{CloseReason, Connection, Error, Pin, Session};
+
+/// Stays attached until the user detaches or the pin stops matching.
+async fn stay_attached(addr: SocketAddr, pin: Pin, user_id: &str) -> Result<(), Error> {
+    loop {
+        match Session::attach(addr, pin, user_id).await {
+            Ok(session) => {
+                let mut state = session.state();
+                while state.changed().await.is_ok() { /* update the user interface */ }
+                if state.borrow().connection == Connection::Closed(CloseReason::Detached) {
+                    return Ok(());
+                }
+            }
+            // Never retry these: the user has to act.
+            Err(e @ (Error::PinMismatch | Error::InvalidArgument)) => return Err(e),
+            Err(_) => {}
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+```
+
+## 11. Sharing a receiver with the official apps
+
+Your program and the TIDAL apps can be attached to the same receiver at the same time. This was
+measured on 2026-11-11 with one receiver, the Android app (2.212.0) and the Windows app:
+
+- **Attaching does not disturb anyone.** Other controllers are not told that you joined, and
+  the protocol offers no list of who is attached.
+- **Everyone sees every change.** A pause from the Android app reached this library's mirror;
+  a `play_track` from this library appeared in both apps.
+- **The Android app joins without taking over.** When the receiver was selected in the Android
+  app, it showed the track this library had started and left it playing.
+- **The Windows app takes over when the receiver is selected in it.** It loaded its own queue,
+  replacing what was playing (two times out of two). Once connected, it followed tracks started
+  by this library.
+- **Results are private, state is public.** Only the controller that sent a command gets its
+  result code; everyone gets the resulting state.
+
+One unexplained event: once, with both apps and this library attached, the receiver dropped
+every controller connection at the moment a pause took effect. It did not happen again. Write
+your application so that a closed session is an ordinary event
+([section 10](#10-leaving-and-losing-the-connection)).
+
+## 12. Error reference
+
+Every fallible function returns `tidalcon::Error`. The messages are fixed text with no ids,
+tokens, URLs or payloads, so they are safe to log and to show. The enum is `#[non_exhaustive]`:
+always include a wildcard arm when matching.
+
+| Error | Returned by | Cause | What to do |
+| --- | --- | --- | --- |
+| `Discovery` | `discover` | mDNS could not start or stopped working | Check that the machine has a network interface that allows multicast. |
+| `Ambiguous` | `discover`, `select` | One receiver id is advertised at two different host names or ports | Usually transient; try again. |
+| `Tls` | `enroll`, `attach` | No TCP connection or TLS handshake within 10 s | The receiver is off, asleep, or at another address. Discover again. |
+| `PinMismatch` | `attach` | The certificate is not the enrolled one | Stop and ask the user ([section 5](#5-trusting-a-receiver)). |
+| `WebSocket` | `attach` | The WebSocket upgrade or the first write failed | Try again later. |
+| `AdmissionTimeout` | `attach` | The receiver did not answer the admission request | Try again later. |
+| `SessionError` | `attach` | The receiver refused the admission | Check the user id. |
+| `SessionEnded` | `attach` | The receiver ended the session during admission | Attach again. |
+| `Closed` | `attach`, all commands | The connection closed during admission, or the session had already ended | Attach again. |
+| `InvalidArgument` | `Pin::from_str`, `discover`, `attach`, `seek`, `set_volume`, `play_track` | An argument was refused before anything was sent | Fix the argument; each function documents its rules. |
+| `Cloud { status }` | `play_track` | TIDAL's queue service failed | `Some(401)`: the token is expired or invalid. `None`: no connection, a timeout, or an unreadable reply. |
+
+The library does not panic on anything a receiver or TIDAL sends.
+
+## 13. Testing with the simulator
+
+With the `sim` feature, `tidalcon::sim::SimReceiver` is a receiver that runs inside your test
+process. It listens on `127.0.0.1` with real TLS and a real WebSocket, so your code goes through
+exactly the same paths as with hardware.
+
+```toml
+[dev-dependencies]
+tidalcon = { path = "../tidalcon/crates/tidalcon", features = ["sim"] }
+serde_json = "1"   # the simulator's state reports are serde_json values
+tokio = { version = "1", features = ["macros", "rt"] }
+```
+
+A first test. (It is shown as a program so that this guide's examples can be compiled and run;
+in your project, make it a `#[tokio::test]`.)
+
+```rust
+use tidalcon::sim::{SimConfig, SimReceiver};
+use tidalcon::{Outcome, PlayerState, Session};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), tidalcon::Error> {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let session = Session::attach(sim.addr(), sim.pin(), "12345").await?;
+
+    assert_eq!(session.play().await?, Outcome::Confirmed);
+    let state = session.state().borrow().clone();
+    assert_eq!(state.player.unwrap().state, PlayerState::Playing);
+
+    session.detach().await;
+    Ok(())
+}
+```
+
+By default the simulator starts with a track loaded and paused, and answers every command the
+way a real receiver was observed to.
+
+### Making a command go wrong
+
+`sim.fault(...)` changes how the *next* command is answered:
+
+| `Fault` | The simulator | A command such as `play()` returns |
+| --- | --- | --- |
+| `NoResult` | reports the state, sends no result | `Unconfirmed`, at the command timeout |
+| `NoState` | sends result 0, reports no state | `Acknowledged`, at the command timeout |
+| `ResultCode(code)` | sends only that result code | `Rejected(code)` |
+| `LateResult(delay)` | reports the state, sends result 0 after `delay` | `Confirmed` if in time |
+| `ResultBeforeState` | sends result 0 first, then the state | `Confirmed` |
+| `MalformedJson` | sends broken JSON, then the normal reply | `Confirmed` |
+| `UnknownCommand` | sends an unknown message, then the normal reply | `Confirmed` |
+| `HeldResult` | sends nothing until `sim.release()` | pending until released |
+
+Use a short command timeout so that the timeout cases do not take 15 seconds:
+
+```rust
+use std::time::Duration;
+use tidalcon::sim::{Fault, SimConfig, SimReceiver};
+use tidalcon::{Options, Outcome, Session};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), tidalcon::Error> {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let options = Options { command_timeout: Duration::from_millis(200), ..Options::default() };
+    let session = Session::attach_with(sim.addr(), sim.pin(), "12345", options).await?;
+
+    sim.fault(Fault::ResultCode(1002));
+    assert_eq!(session.pause().await?, Outcome::Rejected(1002));
+
+    sim.fault(Fault::NoResult);
+    assert_eq!(session.play().await?, Outcome::Unconfirmed);
+
+    session.detach().await;
+    Ok(())
+}
+```
+
+### Breaking the connection
+
+```rust
+use tidalcon::sim::{SimConfig, SimReceiver};
+use tidalcon::{CloseReason, Connection, Error, Session};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Error> {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let session = Session::attach(sim.addr(), sim.pin(), "12345").await?;
+    let mut state = session.state();
+
+    sim.drop_connections();   // like pulling the receiver's power cord
+    let closed = state.wait_for(|s| s.connection != Connection::Attached).await.unwrap().clone();
+    assert_eq!(closed.connection, Connection::Closed(CloseReason::Transport));
+    assert!(matches!(session.pause().await, Err(Error::Closed)));
+    Ok(())
+}
+```
+
+| To get | Call |
+| --- | --- |
+| `CloseReason::Transport` | `sim.drop_connections()` or `sim.send_close()` |
+| `CloseReason::SessionEnded` | `sim.end_session()` |
+| `CloseReason::PingTimeout` | `sim.ignore_pings(true)`, with short `ping_interval` and `ping_timeout` options |
+| `Error::PinMismatch` | attach with any pin other than `sim.pin()` |
+| `Error::WebSocket` | `sim.answer_upgrades(false)` before attaching |
+| `Error::AdmissionTimeout` | `sim.answer_admission(false)` before attaching, with a short `admission_timeout` |
+
+### Other tools
+
+- `sim.broadcast(json)` sends any state report to every attached controller, as if another
+  controller had changed something.
+- `sim.received()` returns every message the simulator was sent, for asserting on exactly what
+  your code caused. It includes user ids and access tokens verbatim; do not print it.
+- `SimConfig` sets the initial state: `SimConfig { joined: false, snapshot: vec![], ..SimConfig::default() }`
+  is a receiver with nothing loaded.
+- To test `play_track`, also run a local mock HTTP server and put its address in
+  `Options::queue_url`. This crate's own tests do that with the `wiremock` crate; see
+  `crates/tidalcon/tests/play_track.rs`.
+
+The simulator follows this repository's protocol document. A passing test shows that your code
+agrees with that document. It does not show that your code works with every real receiver.
+
+## 14. Security, privacy and logging
+
+- **The local network is the trust boundary.** A receiver admits a controller that presents a
+  TIDAL user id; no password or token is involved. The pin protects *you* from talking to the
+  wrong device. It does not stop other devices on the network from controlling the receiver.
+- **What is sent where:**
+
+  | Data | Sent to | When |
+  | --- | --- | --- |
+  | nothing | the receiver | `enroll` (TLS handshake only) |
+  | user id | the receiver, after the pin check | `attach` |
+  | access token | TIDAL's queue service, and the receiver | `play_track` only |
+  | refresh token | nobody | never |
+
+- **This crate's own output is redacted.** `Debug` and `Display` of its types and errors leave
+  out user ids, session ids and access tokens.
+- **One dependency is not.** `tungstenite` logs complete WebSocket frames at `TRACE` and close
+  frames at `DEBUG` through the `log` crate. Those frames contain the user id and, for
+  `play_track`, the access token. **Do not enable `TRACE` or `DEBUG` for the `tungstenite` and
+  `tokio_tungstenite` log targets** in a build that handles real sessions.
+- **Receiver text is untrusted.** Names, titles and model strings come from the network. Escape
+  them before writing to a terminal or embedding them in HTML.
+- **TLS.** Connections to receivers use TLS 1.2 or 1.3 with the pinned certificate. Requests to
+  TIDAL use normal certificate validation against the platform's trust store. The crypto
+  provider is passed to rustls explicitly; no process-wide default is installed.
+
+## 15. What is verified and what is not
+
+This library was built from measurements of real devices, not from an official specification.
+It implements only what was measured.
+
+**Verified live** (one WiiM streamer, 2026-11-11):
+
+- discovery, enrollment, attaching and detaching;
+- state mirroring, `play`, `pause`, and volume;
+- `play_track` with a third-party access token, confirmed both by this library's outcome and
+  independently by the device's own status interface;
+- running alongside the official Android and Windows apps ([section 11](#11-sharing-a-receiver-with-the-official-apps)).
+
+**Tested only against the simulator:** `seek`, `next`, `previous`, `set_mute`, every failure
+path, and the aws-lc-rs crypto provider.
+
+**Not verified:**
+
+- any other receiver model;
+- whether playback started by `play_track` continues after the access token expires;
+- what `joined() == false` means exactly (the interpretation in section 6 is inferred).
+
+**Not implemented:**
+
+- starting albums, playlists or multi-track queues; queue editing; shuffle and repeat;
+- automatic reconnect;
+- ending the receiver's session for all controllers;
+- a list of attached controllers (the protocol showed none);
+- IPv6-only receivers on link-local addresses.
+
+## 16. Troubleshooting
+
+**`discover` returns nothing.**
+The receiver and your machine must be on the same network segment: mDNS does not cross routers
+or most guest and IoT network isolation. A local firewall must allow UDP port 5353. Virtual
+machines and containers often do not receive multicast at all. Try a longer timeout. If you
+know the address, skip discovery.
+
+**`attach` fails with `Tls`.**
+Nothing answered at that address within 10 seconds. The receiver may be off or asleep, or its
+address may have changed: run discovery again and use the new `addr` with the same stored pin.
+
+**`attach` fails with `PinMismatch`.**
+The device presents a different certificate than at enrollment. See
+[section 5](#5-trusting-a-receiver). Do not re-enroll automatically.
+
+**`attach` succeeds but the state stays empty.**
+The state arrives just after `attach` returns: wait for it (section 7). If `joined()` is `false`
+or nothing is loaded on the receiver, `media` and `queue` may stay `None`; only `device` is
+then reported.
+
+**A command returns `Unconfirmed`.**
+The receiver sent no result within the timeout. Look at the state to see whether the command
+took effect. If the session has closed, attach again.
+
+**A command returns `Rejected(1002)`.**
+The receiver cannot do that in its current state, for example `pause()` with nothing loaded.
+
+**`play_track` fails with `Cloud { status: Some(401) }`.**
+The access token has expired or is not valid for the queue service. Refresh it in your
+application and try again.
+
+**`play_track` returns `Acknowledged`.**
+The receiver accepted the request but did not report the track playing within the timeout.
+Check the state after a few seconds; the receiver does not explain why a track fails to start.
+
+**The session closes with `PingTimeout`.**
+The receiver stopped answering. It usually lost power or its network connection.
+
+**Position seems frozen while paused, or jumps in half-second steps.**
+That is how receivers report it. See "The position is not a clock" in section 7.

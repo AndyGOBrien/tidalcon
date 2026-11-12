@@ -1,5 +1,66 @@
-//! Simulated receiver for tests (feature `sim`): a loopback TLS WebSocket server.
-//! A simulator pass proves consistency with the protocol document only.
+//! A simulated receiver for tests (feature `sim`).
+//!
+//! [`SimReceiver`] listens on `127.0.0.1` and behaves like a TIDAL Connect receiver: real TLS
+//! with a self-signed certificate, a real WebSocket, admission, state reports and command
+//! results. A [`Session`](crate::Session) cannot tell the difference, so your tests exercise
+//! the same code paths as production, with no hardware, account or network.
+//!
+//! It is built for testing how your application reacts to a receiver, including a misbehaving
+//! one:
+//!
+//! * **Script the start.** [`SimConfig`] sets whether the controller joins an existing
+//!   session and what state the receiver reports first.
+//! * **Break one reply.** [`SimReceiver::fault`] makes the next command go wrong in a chosen
+//!   way ([`Fault`]): no result, a refusal, a late result, garbage.
+//! * **Break the connection.** [`drop_connections`](SimReceiver::drop_connections),
+//!   [`end_session`](SimReceiver::end_session), [`ignore_pings`](SimReceiver::ignore_pings)
+//!   and friends produce each [`CloseReason`](crate::CloseReason).
+//! * **Act as another controller.** [`broadcast`](SimReceiver::broadcast) pushes any state
+//!   report to every attached controller.
+//! * **Inspect.** [`received`](SimReceiver::received) returns every message the simulator was
+//!   sent.
+//!
+//! By default each command gets the reply a real receiver was observed to give: `play` and
+//! `pause` report the new player state, `set_volume` and `set_mute` the new device status,
+//! `seek` the new position, `next` and `previous` a new track, and `play_track` a new queue,
+//! the track, a buffering state and then a playing state. Each is followed or interleaved with
+//! result 0, in the observed order.
+//!
+//! <div class="warning">
+//!
+//! The simulator follows this crate's protocol document. Passing against it shows that your
+//! code agrees with that document, not that it works with every real receiver.
+//!
+//! </div>
+//!
+//! # Examples
+//!
+//! ```
+//! use tidalcon::sim::{Fault, SimConfig, SimReceiver};
+//! use tidalcon::{Outcome, PlayerState, Session};
+//!
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() -> Result<(), tidalcon::Error> {
+//! let sim = SimReceiver::start(SimConfig::default()).await;
+//! let session = Session::attach(sim.addr(), sim.pin(), "12345").await?;
+//! assert!(session.joined());
+//!
+//! // A well-behaved reply.
+//! assert_eq!(session.play().await?, Outcome::Confirmed);
+//! assert_eq!(session.state().borrow().player.as_ref().unwrap().state, PlayerState::Playing);
+//!
+//! // The next command is refused.
+//! sim.fault(Fault::ResultCode(1002));
+//! assert_eq!(session.pause().await?, Outcome::Rejected(1002));
+//!
+//! session.detach().await;
+//! # Ok(()) }
+//! ```
+//!
+//! [`Session::play_track`](crate::Session::play_track) also talks to TIDAL's queue service
+//! over HTTP. To test it, run a local mock HTTP server and put its address in
+//! [`Options::queue_url`](crate::Options::queue_url); this crate's own tests use the
+//! `wiremock` crate for that (`tests/play_track.rs`).
 
 use crate::Pin;
 use futures_util::{SinkExt, StreamExt};
@@ -19,15 +80,37 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::Message;
 
+/// How a [`SimReceiver`] starts out.
+///
+/// `Debug` output shows only `joined`, the snapshot length and `tls12_only`.
+///
+/// # Examples
+///
+/// A receiver with no session and nothing loaded:
+///
+/// ```
+/// use tidalcon::sim::SimConfig;
+///
+/// let empty = SimConfig { joined: false, snapshot: vec![], ..SimConfig::default() };
+/// ```
 #[derive(Clone)]
 pub struct SimConfig {
-    pub joined: bool, pub session_id: String, pub snapshot: Vec<Value>,
-    /// Offer TLS 1.2 only, so controllers verify a TLS 1.2 handshake signature (default: 1.2 and 1.3).
+    /// What the simulator answers for [`Session::joined`](crate::Session::joined).
+    pub joined: bool,
+    /// What the simulator answers for [`Session::session_id`](crate::Session::session_id).
+    pub session_id: String,
+    /// The state reports sent to each controller right after admission, in this order, as raw
+    /// protocol JSON (`notifyQueueChanged`, `notifyDeviceStatusChanged`, `notifyMediaChanged`,
+    /// `notifyPlayerStatusChanged`). Later commands and broadcasts update it.
+    pub snapshot: Vec<Value>,
+    /// Offers TLS 1.2 only, to exercise a controller's TLS 1.2 path. Default: 1.2 and 1.3.
     pub tls12_only: bool,
 }
 
 impl Default for SimConfig {
-    /// Joined session "1"; snapshot: queue, device (0.14, unmuted), media, player PAUSED 1000/200000; TLS 1.2 and 1.3.
+    /// Returns a joined session with id `"1"` that has a track loaded and paused: a queue, a
+    /// volume of 0.14 (unmuted), one track of 200 s, and a paused player at 1 s. TLS 1.2 and
+    /// 1.3 are offered.
     fn default() -> SimConfig {
         SimConfig { joined: true, session_id: "1".into(), snapshot: vec![
             json!({"command": "notifyQueueChanged", "queueInfo": {"maxAfterSize": 10, "maxBeforeSize": 10, "queueId": "sim-queue-1", "repeatMode": "OFF", "shuffled": false}}),
@@ -46,24 +129,37 @@ impl fmt::Debug for SimConfig {
     }
 }
 
-/// A deviation from the default reply, for the next command only.
+/// A way for the simulator to answer one command wrongly. Set with [`SimReceiver::fault`].
+///
+/// A fault applies to the next command only; after that the simulator behaves normally again.
+/// The outcomes below are what a [`Session`](crate::Session) command with a target state
+/// (such as `play`) returns.
 #[derive(Debug, Clone)]
 pub enum Fault {
-    /// State notifications only.
+    /// Sends the state reports but no result. The command settles as
+    /// [`Outcome::Unconfirmed`](crate::Outcome::Unconfirmed) at its timeout.
     NoResult,
-    /// The result arrives this long after the state.
+    /// Sends the state reports, then result 0 after this delay. `Confirmed` if the delay is
+    /// shorter than the command timeout, else `Unconfirmed`.
     LateResult(Duration),
-    /// Only a result with this code; the state does not change.
+    /// Sends only a result with this code, and changes no state. A nonzero code gives
+    /// [`Outcome::Rejected`](crate::Outcome::Rejected).
     ResultCode(i64),
-    /// Only result 0; the state does not change.
+    /// Sends only result 0, and changes no state. The command settles as
+    /// [`Outcome::Acknowledged`](crate::Outcome::Acknowledged) at its timeout.
     NoState,
-    /// The result before the state notifications.
+    /// Sends result 0 before the state reports instead of among or after them. Still
+    /// `Confirmed`: order does not matter.
     ResultBeforeState,
-    /// `{not json` to the requester before the normal reply.
+    /// Sends the text `{not json` to the requester, then the normal reply. A controller must
+    /// ignore it.
     MalformedJson,
-    /// `{"command": "notifySomethingNew"}` to the requester before the normal reply.
+    /// Sends a message with an unknown command name to the requester, then the normal reply. A
+    /// controller must ignore it.
     UnknownCommand,
-    /// Nothing until `SimReceiver::release`, which sends only result 0; the state does not change.
+    /// Sends nothing and changes no state until [`SimReceiver::release`] is called, which then
+    /// sends only result 0. Use it to hold a command pending while the test does something
+    /// else.
     HeldResult,
 }
 
@@ -156,11 +252,22 @@ impl Shared {
     }
 }
 
-/// Listens on `127.0.0.1`; dropping it closes the listener and every connection.
+/// A simulated receiver listening on `127.0.0.1`.
+///
+/// Start one per test; each gets its own port and certificate, so tests can run in parallel.
+/// Dropping it closes the listener and every connection. See the [module documentation](self)
+/// for an example.
 pub struct SimReceiver { addr: SocketAddr, pin: Pin, shared: Arc<Shared>, task: AbortHandle }
 
 impl SimReceiver {
-    /// Binds `127.0.0.1:0` with a fresh self-signed certificate that has no SAN (protocol §5.2).
+    /// Starts a simulator on a free loopback port, with a fresh self-signed certificate that,
+    /// like a real receiver's, names no host (protocol §5.2).
+    ///
+    /// Must be called inside a Tokio runtime.
+    ///
+    /// # Panics
+    ///
+    /// Panics if it cannot bind a loopback port or generate its certificate.
     pub async fn start(config: SimConfig) -> SimReceiver {
         let (cert, key) = certificate();
         let pin = Pin(Sha256::digest(&cert).into());
@@ -176,51 +283,101 @@ impl SimReceiver {
         let task = tokio::spawn(serve(listener, TlsAcceptor::from(Arc::new(tls)), shared.clone())).abort_handle();
         SimReceiver { addr, pin, shared, task }
     }
+    /// Returns the address to attach to.
     pub fn addr(&self) -> SocketAddr { self.addr }
+    /// Returns the pin of the simulator's certificate, as [`enroll`](crate::enroll) would.
     pub fn pin(&self) -> Pin { self.pin }
-    /// Every text message from any controller, in arrival order (non-JSON text as a JSON string),
-    /// verbatim: `startSession`'s user id and `loadCloudQueue`'s access token included. Nothing else
-    /// here (`SimConfig`'s `Debug`, the snapshot later admissions get) carries the token.
+    /// Returns every text message received from any controller, in arrival order.
+    ///
+    /// Messages are verbatim (text that is not JSON appears as a JSON string), so they include
+    /// the user id sent at admission and the access token sent by `play_track`. Nothing else
+    /// the simulator exposes carries the token.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use tidalcon::sim::{SimConfig, SimReceiver};
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), tidalcon::Error> {
+    /// let sim = SimReceiver::start(SimConfig::default()).await;
+    /// let session = tidalcon::Session::attach(sim.addr(), sim.pin(), "12345").await?;
+    /// session.set_mute(true).await?;
+    /// let last = sim.received().pop().unwrap();
+    /// assert_eq!((&last["command"], &last["mute"]), (&"setMute".into(), &true.into()));
+    /// # Ok(()) }
+    /// ```
     pub fn received(&self) -> Vec<Value> { self.shared.received.lock().unwrap().clone() }
-    /// Completed WebSocket upgrades (counted once the server side of the upgrade returned).
+    /// Returns how many WebSocket upgrades have completed, that is, how many controller
+    /// connections got as far as being able to send messages.
     pub fn upgrades(&self) -> usize { self.shared.upgrades.load(Ordering::SeqCst) }
-    /// Decrypted application bytes read from all controllers (HTTP upgrade included).
+    /// Returns how many decrypted bytes were read from all controllers, the HTTP upgrade
+    /// included. Zero proves that a controller sent nothing after the TLS handshake.
     pub fn app_bytes(&self) -> usize { self.shared.app_bytes.load(Ordering::SeqCst) }
-    /// Connections whose server-side handling has fully ended, failed TLS handshakes included.
+    /// Returns how many connections have fully ended on the simulator's side, failed TLS
+    /// handshakes included.
     pub fn finished(&self) -> usize { self.shared.finished.load(Ordering::SeqCst) }
-    /// Sends `message` to every connected controller; a state notification also becomes part of
-    /// the snapshot later admissions get.
+    /// Sends `message` (raw protocol JSON) to every connected controller, as if the receiver's
+    /// state had changed by itself or through another controller.
+    ///
+    /// A state report also replaces its kind in the snapshot that later admissions get.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use tidalcon::sim::{SimConfig, SimReceiver};
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), tidalcon::Error> {
+    /// let sim = SimReceiver::start(SimConfig::default()).await;
+    /// let session = tidalcon::Session::attach(sim.addr(), sim.pin(), "12345").await?;
+    /// let mut state = session.state();
+    /// sim.broadcast(serde_json::json!({"command": "notifyDeviceStatusChanged", "volume": {"level": 0.5, "mute": true}}));
+    /// let muted = state.wait_for(|s| s.device.as_ref().is_some_and(|d| d.mute)).await.is_ok();
+    /// assert!(muted);
+    /// # Ok(()) }
+    /// ```
     pub fn broadcast(&self, message: Value) {
         let mut playback = self.shared.playback.lock().unwrap();
         playback.record(&message);
         self.shared.send(|_| true, &[message]);
     }
-    /// `false`: drop each new connection once its TLS handshake is done, without answering the
-    /// WebSocket upgrade.
+    /// With `false`, drops each new connection after its TLS handshake without answering the
+    /// WebSocket upgrade, so attaching fails with [`Error::WebSocket`](crate::Error::WebSocket).
     pub fn answer_upgrades(&self, answer: bool) { self.shared.upgrade.store(answer, Ordering::SeqCst); }
-    /// `false`: stay silent on `startSession` (no `notifySessionStarted`, no snapshot).
+    /// With `false`, stays silent when a controller asks to be admitted, so attaching fails
+    /// with [`Error::AdmissionTimeout`](crate::Error::AdmissionTimeout).
     pub fn answer_admission(&self, answer: bool) { self.shared.admit.store(answer, Ordering::SeqCst); }
-    /// Close frames received from controllers.
+    /// Returns how many WebSocket Close frames controllers have sent. A clean
+    /// [`detach`](crate::Session::detach) sends one.
     pub fn closes(&self) -> usize { self.shared.closes.load(Ordering::SeqCst) }
-    /// Applies `fault` to the next command from any controller, then reverts to the default.
+    /// Makes the simulator answer the next command, from any controller, with `fault`. The
+    /// command after that is answered normally.
     pub fn fault(&self, fault: Fault) { *self.shared.fault.lock().unwrap() = Some(fault); }
-    /// Stops reading from every controller socket, current and future (after the WebSocket
-    /// upgrade), so their writes back up. Messages to controllers still go out.
+    /// Stops reading from every controller connection, current and future, so that
+    /// controllers' writes eventually stall. Messages to controllers still go out. This cannot
+    /// be undone.
     pub fn stop_reading(&self) { self.shared.reading.store(false, Ordering::SeqCst); }
-    /// Sends a WebSocket Close frame to every connected controller but keeps each TCP connection
-    /// open (the controller's Close reply is still read and counted) until the sim is dropped.
+    /// Sends a WebSocket Close frame to every connected controller, which ends their sessions
+    /// with [`CloseReason::Transport`](crate::CloseReason::Transport).
+    ///
+    /// The TCP connections stay open until the simulator is dropped, so each controller's
+    /// Close reply is still read and counted by [`closes`](SimReceiver::closes).
     pub fn send_close(&self) { self.shared.post(|_| true, &[Out::CloseAndHold]); }
-    /// While set, Ping frames from controllers are discarded unread, so none is answered.
+    /// While `true`, leaves controllers' keepalive pings unanswered, which ends their sessions
+    /// with [`CloseReason::PingTimeout`](crate::CloseReason::PingTimeout) once
+    /// [`Options::ping_timeout`](crate::Options::ping_timeout) has passed.
     pub fn ignore_pings(&self, ignore: bool) { self.shared.ignore_pings.store(ignore, Ordering::SeqCst); }
-    /// Ping frames discarded so far because of `ignore_pings`.
+    /// Returns how many pings have been left unanswered because of
+    /// [`ignore_pings`](SimReceiver::ignore_pings).
     pub fn ignored_pings(&self) -> usize { self.shared.ignored_pings.load(Ordering::SeqCst) }
-    /// Sends a Ping frame (empty payload) to every connected controller.
+    /// Sends a WebSocket Ping frame to every connected controller.
     pub fn ping(&self) { self.shared.post(|_| true, &[Out::Send(Message::Ping(Default::default()))]); }
-    /// Drops every controller connection without a Close frame.
+    /// Cuts every controller connection without a Close frame, like a receiver losing power.
+    /// Sessions end with [`CloseReason::Transport`](crate::CloseReason::Transport).
     pub fn drop_connections(&self) { self.shared.post(|_| true, &[Out::Drop]); }
-    /// Broadcasts `notifySessionEnded`.
+    /// Tells every controller that the session has ended. Sessions end with
+    /// [`CloseReason::SessionEnded`](crate::CloseReason::SessionEnded).
     pub fn end_session(&self) { self.broadcast(json!({"command": "notifySessionEnded"})); }
-    /// Sends every result withheld by `Fault::HeldResult` to its requester.
+    /// Sends every result withheld by [`Fault::HeldResult`] to the controller waiting for it.
     pub fn release(&self) {
         for (to, result) in self.shared.held.lock().unwrap().drain(..) { let _ = to.send(Out::Send(Message::text(result.to_string()))); }
     }

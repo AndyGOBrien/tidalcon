@@ -6,9 +6,26 @@ use rustls_platform_verifier::BuilderVerifierExt;
 use serde_json::{Value, json};
 use std::{fmt, sync::Arc, time::Duration};
 
-/// A TIDAL account's credentials for starting playback. `Debug` redacts the token.
+/// The TIDAL account that [`Session::play_track`](crate::Session::play_track) starts playback
+/// for.
+///
+/// This crate does not log in to TIDAL: your application supplies the token. `Debug` output
+/// replaces the token with `<redacted>`.
+///
+/// # Examples
+///
+/// ```
+/// let account = tidalcon::Account { access_token: "secret".into(), country_code: "US".into() };
+/// assert!(!format!("{account:?}").contains("secret"));
+/// ```
 #[derive(Clone, PartialEq)]
-pub struct Account { pub access_token: String, pub country_code: String }
+pub struct Account {
+    /// An OAuth access token for the account, without the `Bearer ` prefix. It is sent to
+    /// TIDAL's queue service and handed to the receiver.
+    pub access_token: String,
+    /// The account's two-letter country code, for example `US`.
+    pub country_code: String,
+}
 
 impl fmt::Debug for Account {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -16,9 +33,38 @@ impl fmt::Debug for Account {
     }
 }
 
-/// A TIDAL track and the metadata the receiver displays.
+/// The track that [`Session::play_track`](crate::Session::play_track) starts.
+///
+/// Only `id` decides what is played. The other fields are display metadata passed to the
+/// receiver as given; this crate does not look anything up.
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Duration;
+///
+/// let track = tidalcon::Track {
+///     id: "1234567".into(),
+///     title: "A Song".into(),
+///     artists: vec!["An Artist".into()],
+///     album: "An Album".into(),
+///     duration: Duration::from_secs(215),
+/// };
+/// ```
 #[derive(Debug, Clone, PartialEq)]
-pub struct Track { pub id: String, pub title: String, pub artists: Vec<String>, pub album: String, pub duration: Duration }
+pub struct Track {
+    /// TIDAL's numeric track id, as a string: the number at the end of a `tidal.com/track/…`
+    /// link. Must not be empty.
+    pub id: String,
+    /// The track title.
+    pub title: String,
+    /// The artist names, main artist first.
+    pub artists: Vec<String>,
+    /// The album title.
+    pub album: String,
+    /// The track length. Sent as whole milliseconds.
+    pub duration: Duration,
+}
 
 /// Bound on each queue-service request, connect to body.
 const TIMEOUT: Duration = Duration::from_secs(15);

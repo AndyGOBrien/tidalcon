@@ -83,8 +83,29 @@ pub(crate) async fn connect(addr: SocketAddr, pin: Pin) -> Result<Ws, Error> {
     }
 }
 
-/// Fetches the receiver's leaf pin: TLS handshake only (signatures still verified), then close.
-/// Sends nothing over the connection and does not upgrade to WebSocket.
+/// Reads the certificate fingerprint of the receiver at `addr`, for [`Session::attach`](crate::Session::attach)
+/// to check on every later connection.
+///
+/// It performs a TLS handshake and closes: nothing is sent over the connection, and no session
+/// is started. The handshake still proves the device holds the certificate's private key.
+///
+/// This is trust on first use: whatever certificate the device at `addr` presents is accepted.
+/// Call it once per receiver, on a network you trust, and store the result keyed by
+/// [`Receiver::id`](crate::Receiver::id). Do not call it again automatically after an
+/// [`Error::PinMismatch`]; that would defeat the pin.
+///
+/// # Errors
+///
+/// [`Error::Tls`] if the connection or handshake fails or takes longer than 10 seconds.
+///
+/// # Examples
+///
+/// ```no_run
+/// # async fn run(receiver: tidalcon::Receiver) -> Result<(), tidalcon::Error> {
+/// let pin = tidalcon::enroll(receiver.addr).await?;
+/// println!("store this for {}: {pin}", receiver.id);
+/// # Ok(()) }
+/// ```
 pub async fn enroll(addr: SocketAddr) -> Result<Pin, Error> {
     handshake(addr, None, Instant::now() + TIMEOUT).await.map(|(_, pin)| pin)
 }

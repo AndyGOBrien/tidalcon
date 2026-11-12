@@ -1,13 +1,203 @@
-//! TIDAL Connect controller library. See `docs/spec.md`.
+//! A TIDAL Connect controller: find a receiver on the local network, attach to its playback
+//! session, watch what it is playing, and control it.
+//!
+//! A TIDAL Connect *receiver* (a streamer, speaker or AV receiver) fetches and plays TIDAL audio
+//! by itself. A *controller* (normally the TIDAL app) only tells it what to do over the local
+//! network. This crate is a controller. It needs a [Tokio] runtime and nothing else from your
+//! application.
+//!
+//! ```no_run
+//! use std::time::Duration;
+//! use tidalcon::{Outcome, Session, discover, enroll};
+//!
+//! # async fn run() -> Result<(), tidalcon::Error> {
+//! // Find receivers, then pick one. Here: the first.
+//! let receivers = discover(Duration::from_secs(3)).await?;
+//! let Some(receiver) = receivers.first() else { return Ok(()) };
+//!
+//! // Remember the receiver's certificate (once), then attach as a TIDAL user.
+//! let pin = enroll(receiver.addr).await?;
+//! let session = Session::attach(receiver.addr, pin, "123456789").await?;
+//!
+//! // Control it. Every command reports how far it was confirmed.
+//! if session.pause().await? == Outcome::Confirmed {
+//!     println!("{} is paused", receiver.name);
+//! }
+//! session.detach().await;
+//! # Ok(()) }
+//! ```
+//!
+//! # Overview
+//!
+//! The whole API is three functions and one type:
+//!
+//! * [`discover`] lists the receivers on the local network as [`Receiver`]s.
+//! * [`enroll`] reads a receiver's certificate fingerprint, a [`Pin`]. Store it; every later
+//!   connection is refused unless the receiver presents the same certificate.
+//! * [`Session::attach`] connects and joins the receiver's session. A [`Session`] then gives you
+//!   * the receiver's [`State`] (player, media, queue, volume, connection), kept up to date in
+//!     a [`tokio::sync::watch`] channel by [`Session::state`];
+//!   * the commands [`play`](Session::play), [`pause`](Session::pause), [`seek`](Session::seek),
+//!     [`next`](Session::next), [`previous`](Session::previous),
+//!     [`set_volume`](Session::set_volume), [`set_mute`](Session::set_mute) and
+//!     [`play_track`](Session::play_track), each returning an [`Outcome`];
+//!   * [`detach`](Session::detach), which leaves without stopping playback.
+//!
+//! Attaching does not interrupt anything: other controllers, including the official apps, stay
+//! attached and see the same state.
+//!
+//! # Trusting a receiver
+//!
+//! Receivers present a certificate with no hostname in it, so ordinary TLS validation cannot
+//! work. This crate pins the certificate instead: [`enroll`] returns the SHA-256 of whatever
+//! certificate the device at that address presents, and [`Session::attach`] fails with
+//! [`Error::PinMismatch`], before sending anything, if it later differs.
+//!
+//! Enrollment is trust on first use. Do it on a network you trust, show the user which device
+//! they are enrolling, and store the pin (its [`Display`](std::fmt::Display) and
+//! [`FromStr`] forms are 64 hex digits). A later [`Error::PinMismatch`] means
+//! the device was replaced or reset, or something is impersonating it: ask the user before
+//! enrolling again.
+//!
+//! # Reading state
+//!
+//! [`Session::state`] returns a [`watch::Receiver`](tokio::sync::watch::Receiver) of [`State`].
+//! Every part of the state is `None` until the receiver reports it; the first reports arrive
+//! just after [`Session::attach`] returns.
+//!
+//! ```no_run
+//! # async fn run(session: tidalcon::Session) {
+//! let mut state = session.state();
+//! while state.changed().await.is_ok() {
+//!     let now = state.borrow_and_update().clone();
+//!     if let (Some(player), Some(media)) = (&now.player, &now.media) {
+//!         println!("{:?}: {:?} at {} ms", player.state, media.title, player.progress_ms);
+//!     }
+//! }
+//! // The loop ends when the session has closed; `connection` says why.
+//! println!("closed: {:?}", state.borrow().connection);
+//! # }
+//! ```
+//!
+//! The receiver pushes its position about twice a second while playing and not at all while
+//! paused, so [`PlayerStatus::progress_ms`] is the last reported position, not a running clock.
+//!
+//! # Command outcomes
+//!
+//! A command is not simply "ok" or "failed". The receiver answers with a result code and,
+//! separately, reports its new state. [`Outcome`] says which of those arrived within the command
+//! timeout (15 s by default):
+//!
+//! | Outcome | The receiver sent | Treat it as |
+//! | --- | --- | --- |
+//! | [`Confirmed`](Outcome::Confirmed) | result 0 and the state the command aims for | done |
+//! | [`Acknowledged`](Outcome::Acknowledged) | result 0 only | accepted; watch the state |
+//! | [`Unconfirmed`](Outcome::Unconfirmed) | no result (or the connection closed) | unknown; it may still have happened |
+//! | [`Rejected(code)`](Outcome::Rejected) | a nonzero result code | refused; check the state anyway |
+//!
+//! `seek`, `next` and `previous` have no single state to aim for, so their best outcome is
+//! `Acknowledged`. This crate never retries or replays a command. Do not blindly repeat an
+//! `Unconfirmed` one: look at the state first.
+//!
+//! # Starting a track
+//!
+//! The commands above act on whatever the receiver is already playing.
+//! [`Session::play_track`] starts something new: it creates a one-track queue at TIDAL's queue
+//! service and tells the receiver to load it. It needs an [`Account`] (a TIDAL access token and
+//! country code) and a [`Track`].
+//!
+//! <div class="warning">
+//!
+//! `play_track` gives the access token to the receiver, as the official apps do, and sends it
+//! to TIDAL's queue service. No refresh token is ever sent.
+//!
+//! </div>
+//!
+//! # Errors
+//!
+//! Every fallible call returns [`Error`]. Its messages are fixed text: they never contain user
+//! ids, session ids, tokens, URLs or payloads, so they are safe to log and show. Nothing in this
+//! crate panics on network input.
+//!
+//! A session never reconnects. When the connection ends, [`State::connection`] becomes
+//! [`Connection::Closed`] with a [`CloseReason`], commands still waiting settle as
+//! [`Outcome::Unconfirmed`], and later commands return [`Error::Closed`]. Attach again to
+//! continue.
+//!
+//! # Crate features
+//!
+//! * **`ring`** *(enabled by default)*: use rustls with the ring crypto provider.
+//! * **`aws-lc-rs`**: use the aws-lc-rs provider instead. Choose it with
+//!   `default-features = false, features = ["aws-lc-rs"]` if your application already uses
+//!   aws-lc-rs, to avoid building two crypto libraries. It needs `cmake` and a C compiler.
+//! * **`sim`**: the [`sim`] module, a simulated receiver for tests.
+//!
+//! One of `ring` and `aws-lc-rs` is required. With both, ring is used. The provider is always
+//! passed to rustls explicitly; this crate never installs a process-wide default.
+//!
+//! # Testing without a receiver
+//!
+//! With the `sim` feature, [`sim::SimReceiver`] is a receiver on `127.0.0.1` that speaks the
+//! same protocol over real TLS, and can be told to misbehave. Use it in your own tests:
+//!
+//! ```toml
+//! [dev-dependencies]
+//! tidalcon = { path = "../tidalcon/crates/tidalcon", features = ["sim"] }
+//! ```
+//!
+//! # Limits
+//!
+//! This crate implements only what was measured against real devices, and says so where it is
+//! guessing.
+//!
+//! * Verified against one receiver model (a WiiM streamer), alongside the official Android and
+//!   Windows apps. Other receivers are untested.
+//! * [`Session::play_track`] starts a single track. Albums, playlists, queue edits, shuffle and
+//!   repeat are not implemented. Whether playback survives the access token expiring is unknown.
+//! * No automatic reconnect, and no way to end the receiver's session for everyone.
+//! * There is no list of the other controllers attached; the protocol showed none.
+//! * An IPv6-only receiver on a link-local address cannot be reached.
+//!
+//! # Privacy and logging
+//!
+//! `Debug` and `Display` output of this crate's types leaves out user ids, session ids and
+//! access tokens. One dependency does not: `tungstenite` logs complete WebSocket frames at
+//! `TRACE` level (and close frames at `DEBUG`) through the `log` crate, and those frames carry
+//! the user id and, for `play_track`, the access token.
+//!
+//! <div class="warning">
+//!
+//! Do not enable `TRACE` or `DEBUG` logging for the `tungstenite` and `tokio_tungstenite`
+//! targets in a build that handles real sessions.
+//!
+//! </div>
+//!
+//! # More documentation
+//!
+//! In the repository: `docs/guide.md` is the long-form user guide (worked examples, an error
+//! reference, troubleshooting), and `docs/tidal-connect-protocol.md` is the protocol reference
+//! this crate was built from. Section numbers such as "§8.2" in these docs refer to the latter.
+//!
+//! [Tokio]: https://tokio.rs
+
+#![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod discovery;
 pub mod protocol;
 mod cloud;
 mod session;
 #[cfg(feature = "sim")]
+#[cfg_attr(docsrs, doc(cfg(feature = "sim")))]
 pub mod sim;
 pub mod state;
 mod transport;
+
+// The examples in the Markdown docs are compiled and run as doctests.
+#[cfg(all(doctest, feature = "sim"))]
+#[doc = include_str!("../../../README.md")]
+#[doc = include_str!("../../../docs/guide.md")]
+struct MarkdownDocs;
 
 pub use cloud::{Account, Track};
 pub use discovery::{Receiver, Record, discover, select};
@@ -18,25 +208,97 @@ pub use transport::enroll;
 
 use std::{fmt, str::FromStr};
 
+/// Everything that can go wrong in this crate.
+///
+/// The messages are fixed text and never contain user ids, session ids, tokens, URLs or
+/// payloads. The enum is `#[non_exhaustive]`: match with a wildcard arm.
+///
+/// | Variant | Returned by | Meaning |
+/// | --- | --- | --- |
+/// | `Discovery` | [`discover`] | mDNS could not be started or stopped working |
+/// | `Ambiguous` | [`discover`], [`select`] | one receiver id was advertised at two endpoints |
+/// | `Tls` | [`enroll`], [`Session::attach`] | no TCP connection or TLS handshake within 10 s |
+/// | `PinMismatch` | [`Session::attach`] | the receiver's certificate is not the enrolled one |
+/// | `WebSocket` | [`Session::attach`] | the WebSocket upgrade or the first write failed |
+/// | `AdmissionTimeout` | [`Session::attach`] | the receiver did not admit the controller in time |
+/// | `SessionEnded` | [`Session::attach`] | the receiver ended the session during admission |
+/// | `SessionError` | [`Session::attach`] | the receiver refused the admission |
+/// | `Closed` | [`Session::attach`], every command | the connection is closed |
+/// | `InvalidArgument` | most calls | an argument was rejected before anything was sent |
+/// | `Cloud` | [`Session::play_track`] | TIDAL's queue service failed |
+///
+/// # Examples
+///
+/// ```no_run
+/// use tidalcon::{Error, Session};
+///
+/// # async fn run(addr: std::net::SocketAddr, pin: tidalcon::Pin) {
+/// match Session::attach(addr, pin, "123456789").await {
+///     Ok(session) => session.detach().await,
+///     Err(Error::PinMismatch) => eprintln!("this is not the receiver that was enrolled"),
+///     Err(Error::Tls | Error::WebSocket | Error::AdmissionTimeout) => eprintln!("receiver unreachable"),
+///     Err(other) => eprintln!("{other}"),
+/// }
+/// # }
+/// ```
 #[derive(Debug, thiserror::Error)] #[non_exhaustive]
 pub enum Error {
+    /// The mDNS browse could not be started, or its event channel failed.
     #[error("receiver discovery failed")] Discovery,
+    /// Advertisements for one receiver id disagree on host name or port, so there is no single
+    /// address to connect to.
     #[error("receiver identity is ambiguous")] Ambiguous,
+    /// The TCP connection or TLS handshake failed or did not finish within 10 seconds, for a
+    /// reason other than a pin mismatch.
     #[error("TLS connection failed")] Tls,
+    /// The receiver presented a certificate other than the enrolled one. Nothing was sent to it.
     #[error("receiver certificate does not match the enrolled pin")] PinMismatch,
+    /// The WebSocket upgrade failed or timed out, or the admission request could not be written.
     #[error("WebSocket connection failed")] WebSocket,
+    /// The receiver did not answer the admission request within
+    /// [`Options::admission_timeout`].
     #[error("receiver did not answer the admission in time")] AdmissionTimeout,
+    /// The receiver announced the end of the session while the controller was being admitted.
     #[error("the session was ended by the receiver")] SessionEnded,
+    /// The receiver answered the admission request with an error. Its code is not kept.
     #[error("the receiver reported a session error")] SessionError,
+    /// The connection is closed: either it closed during admission, or a command was called on
+    /// a session that had already ended. [`State::connection`] holds the reason.
     #[error("the connection is closed")] Closed,
+    /// An argument was rejected before anything was sent. Each function documents its rules.
     #[error("invalid argument")] InvalidArgument,
-    /// The TIDAL queue service failed; carries only the HTTP status, if there was one.
-    #[error("the queue service request failed")] Cloud { status: Option<u16> },
+    /// TIDAL's queue service failed during [`Session::play_track`]. Nothing was sent to the
+    /// receiver.
+    #[error("the queue service request failed")] Cloud {
+        /// The HTTP status, if the service answered with a non-success status. `None` for a
+        /// connection failure, a timeout, or a reply that could not be understood. A `401` here
+        /// usually means the access token has expired.
+        status: Option<u16>,
+    },
 }
 
-/// SHA-256 of a receiver's leaf certificate DER (protocol §5.3). Shown as 64 lowercase hex digits.
+/// A receiver's certificate fingerprint: the SHA-256 of its leaf certificate (protocol §5.3).
+///
+/// Get one from [`enroll`], store it, and pass it to [`Session::attach`]. It is not secret.
+/// `Display` and `Debug` print 64 lowercase hex digits; [`FromStr`] reads them back.
+///
+/// # Examples
+///
+/// ```
+/// use tidalcon::Pin;
+///
+/// let text = "00".repeat(32);
+/// let pin: Pin = text.parse()?;
+/// assert_eq!(pin, Pin([0; 32]));
+/// assert_eq!(pin.to_string(), text);
+/// assert!("not a pin".parse::<Pin>().is_err());
+/// # Ok::<(), tidalcon::Error>(())
+/// ```
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Pin(pub [u8; 32]);
+pub struct Pin(
+    /// The SHA-256 digest.
+    pub [u8; 32],
+);
 
 impl fmt::Display for Pin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.iter().try_for_each(|b| write!(f, "{b:02x}")) }
@@ -45,7 +307,11 @@ impl fmt::Debug for Pin { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Resu
 
 impl FromStr for Pin {
     type Err = Error;
-    /// Exactly 64 hex digits, either case.
+    /// Parses exactly 64 hex digits, in either case.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] for anything else.
     fn from_str(s: &str) -> Result<Pin, Error> {
         if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(Error::InvalidArgument); }
         let mut pin = [0; 32];

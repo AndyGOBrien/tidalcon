@@ -1,17 +1,87 @@
-//! Receiver discovery over DNS-SD (protocol §4).
+//! Finding receivers on the local network (protocol §4).
+//!
+//! Receivers advertise the DNS-SD service `_tidalconnect._tcp.local.` over mDNS. [`discover`]
+//! browses for it and returns one [`Receiver`] per device. Discovery needs no account and sends
+//! nothing to the receivers themselves.
+//!
+//! If your application already runs its own mDNS browser, skip [`discover`]: turn each resolved
+//! service into a [`Record`] and call [`select`], which holds all the rules (which TXT keys
+//! matter, duplicate handling, address choice) and does no I/O.
 
 use crate::Error;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-/// One resolved `_tidalconnect._tcp` service instance.
-pub struct Record { pub txt: BTreeMap<String, String>, pub target: String, pub port: u16, pub addrs: Vec<IpAddr> }
-#[derive(Debug, Clone, PartialEq)]
-pub struct Receiver { pub id: String, pub name: String, pub model: String, pub addr: SocketAddr, pub txt: BTreeMap<String, String> }
+/// One resolved `_tidalconnect._tcp` service instance: the input of [`select`].
+///
+/// Only needed when you bring your own mDNS browser; [`discover`] builds these itself.
+pub struct Record {
+    /// The service's TXT record as key/value pairs. A record without an `id` key is ignored.
+    pub txt: BTreeMap<String, String>,
+    /// The SRV target host name, for example `device.local.`.
+    pub target: String,
+    /// The SRV port.
+    pub port: u16,
+    /// The addresses the target resolved to. A receiver with none is left out.
+    pub addrs: Vec<IpAddr>,
+}
 
-/// One receiver per TXT `id`, sorted by id (§4.4). Records of one id that disagree on
-/// target or port are ambiguous; the address is the first IPv4, else the first IPv6.
+/// A TIDAL Connect receiver found on the local network.
+///
+/// # Examples
+///
+/// ```no_run
+/// # async fn run() -> Result<(), tidalcon::Error> {
+/// for r in tidalcon::discover(std::time::Duration::from_secs(3)).await? {
+///     println!("{}  {} ({}) at {}", r.id, r.name, r.model, r.addr);
+/// }
+/// # Ok(()) }
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct Receiver {
+    /// The device's stable identifier (TXT `id`). Use it as the key when you store a [`Pin`](crate::Pin):
+    /// names and addresses change, the id does not.
+    pub id: String,
+    /// The name the owner gave the device (TXT `fn`), for example "Living Room". Empty if not
+    /// advertised. This is untrusted text from the network: escape it before printing it to a
+    /// terminal.
+    pub name: String,
+    /// The model name (TXT `mn`). Empty if not advertised. Untrusted text, like `name`.
+    pub model: String,
+    /// Where to connect: pass it to [`enroll`](crate::enroll) and [`Session::attach`](crate::Session::attach).
+    /// The first IPv4 address if there is one, else the first IPv6 address.
+    pub addr: SocketAddr,
+    /// The complete TXT record, including keys this crate does not interpret (`ve`, the
+    /// protocol version, and `ca`, a capability field).
+    pub txt: BTreeMap<String, String>,
+}
+
+/// Turns resolved mDNS records into receivers: one per TXT `id`, sorted by id (§4.4).
+///
+/// Records without an `id`, and receivers without any address, are dropped. Several records
+/// with the same id (one device seen on two interfaces, say) are merged.
+///
+/// # Errors
+///
+/// [`Error::Ambiguous`] if records with the same id disagree on target or port.
+///
+/// # Examples
+///
+/// ```
+/// use tidalcon::{Record, select};
+///
+/// let record = Record {
+///     txt: [("id", "abc"), ("fn", "Kitchen"), ("mn", "Streamer")].map(|(k, v)| (k.into(), v.into())).into(),
+///     target: "kitchen.local.".into(),
+///     port: 2019,
+///     addrs: vec!["192.0.2.7".parse().unwrap()],
+/// };
+/// let receivers = select(vec![record])?;
+/// assert_eq!(receivers[0].name, "Kitchen");
+/// assert_eq!(receivers[0].addr, "192.0.2.7:2019".parse().unwrap());
+/// # Ok::<(), tidalcon::Error>(())
+/// ```
 pub fn select(records: Vec<Record>) -> Result<Vec<Receiver>, Error> {
     let mut groups: BTreeMap<String, Vec<Record>> = BTreeMap::new();
     for r in records { if let Some(id) = r.txt.get("id").cloned() { groups.entry(id).or_default().push(r); } }
@@ -28,8 +98,33 @@ pub fn select(records: Vec<Record>) -> Result<Vec<Receiver>, Error> {
     Ok(out)
 }
 
-/// Browses `_tidalconnect._tcp.local.` for `timeout`, then `select`s the resolved services.
-/// A timeout too large to add to now is `InvalidArgument`; a failed event channel is `Discovery`.
+/// Browses the local network for receivers.
+///
+/// Always waits the whole `timeout`, then returns what answered, sorted by id. Finding nothing
+/// is not an error: the result is an empty `Vec`. A few seconds is normally enough; the
+/// protocol research used 12 seconds as its upper bound.
+///
+/// Dropping the returned future stops the browse.
+///
+/// # Errors
+///
+/// * [`Error::Discovery`] if the mDNS browse cannot be started or fails while running.
+/// * [`Error::Ambiguous`] if one receiver id is advertised at two different endpoints.
+/// * [`Error::InvalidArgument`] if `timeout` is too large to add to the current time.
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::time::Duration;
+///
+/// # async fn run() -> Result<(), tidalcon::Error> {
+/// let receivers = tidalcon::discover(Duration::from_secs(3)).await?;
+/// match receivers.iter().find(|r| r.name == "Living Room") {
+///     Some(r) => println!("found it at {}", r.addr),
+///     None => println!("{} receivers, but not that one", receivers.len()),
+/// }
+/// # Ok(()) }
+/// ```
 pub async fn discover(timeout: Duration) -> Result<Vec<Receiver>, Error> {
     let deadline = tokio::time::Instant::now().checked_add(timeout).ok_or(Error::InvalidArgument)?;
     let daemon = Shutdown(mdns_sd::ServiceDaemon::new().map_err(|_| Error::Discovery)?);
