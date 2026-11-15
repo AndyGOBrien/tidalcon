@@ -391,8 +391,14 @@ per-controller one. `0.0` is the bottom of the scale and `1.0` the top; how that
 loudness is up to the device. Values outside that range are refused with
 `Error::InvalidArgument` before anything is sent.
 
-`set_volume` and `set_mute` have only been run against the simulator. In particular, whether
-`set_mute` really silences a device has not been checked.
+This library's `set_volume` and `set_mute` have only been run against the simulator. The
+research behind the library did capture the official Windows app sending the same two commands
+to the tested receiver (protocol reference, section 9.3):
+
+- Levels of 0.04 and 0.14 matched 4 and 14 on that device's own 0 to 100 volume scale. Two
+  points on one device; no general mapping is claimed.
+- When the app muted, it sent the mute flag *and* a level of 0, and the device's own mute
+  indicator stayed off. Whether `set_mute` alone silences a device is unknown.
 
 ```rust
 use tidalcon::{Error, Session};
@@ -477,7 +483,7 @@ A session can also end without you asking. `State::connection` then becomes
 | `CloseReason` | Cause |
 | --- | --- |
 | `Detached` | You called `detach()` or dropped the session. |
-| `SessionEnded` | The receiver announced that the session is over for everyone. |
+| `SessionEnded` | The receiver announced that the session is over for everyone: another controller ended it, or the receiver timed it out. |
 | `PingTimeout` | The receiver stopped answering keepalive pings (15 s by default). It probably lost power or network. |
 | `Transport` | The connection broke, or the receiver closed it. |
 
@@ -740,11 +746,15 @@ It implements only what was measured.
 - running alongside the official Android and Windows apps ([section 11](#11-sharing-a-receiver-with-the-official-apps)).
 
 **Tested only against the simulator:** `play`, `seek`, `next`, `previous`, `set_volume`,
-`set_mute`, every failure path, and the aws-lc-rs crypto provider.
+`set_mute`, every failure path, and the aws-lc-rs crypto provider. The messages these commands
+send follow captures of the official apps controlling the same receiver model
+(`fixtures/observed/`). What is untested is this library sending them to a real device.
 
 **Not verified:**
 
-- any other receiver model;
+- any other receiver model. The research used a separate probe program, not this library, on
+  one AV receiver from another vendor: it was admitted and paused loaded playback once
+  (protocol reference, section 23). This library has never contacted that device;
 - whether playback started by `play_track` continues after the access token expires;
 - what `joined() == false` means exactly (the interpretation in section 6 is inferred).
 
@@ -778,7 +788,9 @@ The device presents a different certificate than at enrollment. See
 **`attach` succeeds but the state stays empty.**
 The state may arrive just after `attach` returns: wait for it (section 7). If `joined()` is `false`
 or nothing is loaded on the receiver, `media` and `queue` may stay `None`: an idle receiver
-reports its volume and perhaps an `Idle` player, and nothing else.
+reports its volume and perhaps an `Idle` player, and nothing else. The research saw the same on
+the first attach after a receiver restart: `joined() == false`, a new session, and no player or
+media report (protocol reference, section 23).
 
 **A command returns `Unconfirmed`.**
 No result arrived within the timeout, or the connection closed before the command settled. Look at the state to see whether the command
@@ -786,6 +798,17 @@ took effect. If the session has closed, attach again.
 
 **A command returns `Rejected(1002)`.**
 The receiver cannot do that in its current state, for example `pause()` with nothing loaded.
+
+**`play()` returns `Acknowledged`, and only after the full timeout.**
+The receiver accepted the command but never reported a playing state. An idle receiver does
+this: in the research, a play command sent to an `Idle` player returned result 0 and changed
+nothing, from the official Windows app as well (protocol reference, section 9.1). Start
+something with `play_track`.
+
+**`play_track` returns `Rejected(1003)`.**
+Check the state before treating it as a failure. In the research, a load sent by the official
+Android app received code 1003 while the receiver went on to play the requested queue
+(protocol reference, section 13.2).
 
 **`play_track` fails with `Cloud { status: Some(401) }`.**
 The access token has expired or is not valid for the queue service. Refresh it in your

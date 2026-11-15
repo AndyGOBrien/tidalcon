@@ -2,8 +2,8 @@
 
 2026-11-10. Approved by the user ("approved, go go"). Milestone 3, amended scope
 (see MILESTONES.md 2026-11-10 outcome). Protocol facts come from
-[the protocol reference](../../tidal-connect-protocol.md) and
-[ADR 0001](../../adr/0001-controller-boundaries.md); this document only decides
+[the protocol reference](tidal-connect-protocol.md) and
+ADR 0001 of the research project (not in this repository); this document only decides
 what to build.
 
 ## Goal

@@ -8,6 +8,14 @@
 | Demonstrated | WiiM shared sessions, recovered official controls/cloud shapes, bounded resume/restart/relay recovery, state ordering and Windows controller refresh |
 | Not demonstrated | Independent OAuth→queue→load; receiver renewal; complete feature parity; named presence/non-destructive protocol leave; Denon admission; gated lifecycle cases |
 
+> **About this copy.** This reference was written in a separate research project and copied here
+> unchanged, except for this note and its links. It cites that project's reports, evidence files
+> and probe by name (for example "Stage2", "E9", "Run H report"); those files are not part of this
+> repository, so the links to them were removed. The message fixtures are in
+> [`fixtures/`](../fixtures/README.md). The header's "Not demonstrated" row predates this
+> library: starting a single track with a third-party token has since been demonstrated with
+> `Session::play_track` (see [guide.md](guide.md), section 15). The rest of that row still holds.
+
 This document describes the TIDAL Connect *controller* protocol: how a program finds
 Connect receivers on a LAN, connects to one, joins its playback session and controls
 it. It is written so that the protocol can be implemented in any language or
@@ -15,9 +23,9 @@ framework. Where the evidence stops, the document says so and describes the
 experiment that would close the gap. The receiver role (making a device that plays
 TIDAL Connect) is described only where a controller depends on receiver behavior.
 
-The research history is in [milestone-1-results.md](milestone-1-results.md),
-[experiments.md](experiments.md) and [windows-baseline.md](windows-baseline.md).
-The working reference implementation is [probe/controller.py](../probe/controller.py).
+The research history is in milestone-1-results.md,
+experiments.md and windows-baseline.md.
+The working reference implementation is probe/controller.py.
 
 ## Contents
 
@@ -211,7 +219,7 @@ not a compatibility claim.
   formatted like json11 output (sorted keys, `", "` and `": "` separators) [O], which
   suggests related software on both ends [I].
 - The Windows client presented a different TLS fingerprint (no SNI, different cipher
-  order) [O]. Its Electron/Node implementation and observable LAN/HTTP boundaries are **[S/O]** in [Stage2 E21](milestone-2-stage2.md); unobserved internals remain unknown.
+  order) [O]. Its Electron/Node implementation and observable LAN/HTTP boundaries are **[S/O]** in Stage2 E21; unobserved internals remain unknown.
 
 ### 3.3 Identity model
 
@@ -327,7 +335,7 @@ mapping [O].
 - mDNS is link-local multicast. A VM or container behind NAT does not receive answers
   [O]: WinBoat's Windows guest sent queries but saw no answer in 45 s. Workarounds are
   an mDNS reflector, a scoped replay of the receiver's live advertisement
-  ([tools/mdns_guest.py](../tools/mdns_guest.py), used for the Windows baseline), or
+  (tools/mdns_guest.py, used for the Windows baseline), or
   manual address entry.
 - TCP to the Connect port worked from the NATed guest [O]. Only discovery needed help.
 
@@ -342,7 +350,7 @@ mapping [O].
 | Probe (Python `ssl`, OpenSSL) | not captured | not captured | library default | accepted | not captured |
 
 All rows are [O]. In both captured handshakes the receiver selected the client's
-first-preference TLS 1.3 suite [O]. One WiiM TLS1.2 admission/close succeeded **[O]** in E24; no broader suite/domain claim. [Evidence](../evidence/sanitized/m2-e24-tls12-stage3.json).
+first-preference TLS 1.3 suite [O]. One WiiM TLS1.2 admission/close succeeded **[O]** in E24; no broader suite/domain claim. Evidence.
 
 - **SNI.** RFC 6066 forbids IP literals in SNI [E]; the receiver tolerated one and also
   accepted none [O]. When connecting by IP address, omit SNI.
@@ -382,7 +390,7 @@ Consequences:
   certificate's distribution point (but `https`). No "TIDAL TS CA"
   certificate was found in the app's dex files or native library [S]. The official
   chain-validation policy is unknown [U].
-- **[O]** E18 returned one presented certificate from each receiver. Both reported issuer TIDAL TS CA, no SAN, serverAuth EKU and system verify code21. The WiiM leaf matched prior pins; Denon leaf differed. Denon validity years2021–2031. No Denon upgrade/admission. Same-vendor per-unit sharing and official enforcement remain **[U]**. [E18](../evidence/sanitized/m2-e18-tls.json).
+- **[O]** E18 returned one presented certificate from each receiver. Both reported issuer TIDAL TS CA, no SAN, serverAuth EKU and system verify code21. The WiiM leaf matched prior pins; Denon leaf differed. Denon validity years2021–2031. No Denon upgrade/admission. Same-vendor per-unit sharing and official enforcement remain **[U]**. E18.
 
 ### 5.3 Trust strategies for implementations
 
@@ -408,7 +416,7 @@ Whatever you choose, keep the TLS library's handshake verification. Only overrid
 chain and hostname validation. Pinning is meaningful only because the handshake proves
 possession of the pinned key: in TLS 1.3 through the `CertificateVerify` signature, and
 in TLS 1.2 through the `ServerKeyExchange` signature (ECDHE) or RSA key transport [E].
-See [16.4](#164-platform-notes) for per-platform recipes. The legacy probe checks its pin after WebSocket upgrade, before admission. The recovery owner verifies it before HTTP upgrade; loopback rejection tests confirm no HTTP/admission on mismatch. See [reconnecting.py](../probe/reconnecting.py) and [local tests](../probe/test_reconnecting.py); this is implementation behavior, not an official policy observation. The reference flow checks after TLS and before upgrade. Checking inside
+See [16.4](#164-platform-notes) for per-platform recipes. The legacy probe checks its pin after WebSocket upgrade, before admission. The recovery owner verifies it before HTTP upgrade; loopback rejection tests confirm no HTTP/admission on mismatch. See reconnecting.py and local tests; this is implementation behavior, not an official policy observation. The reference flow checks after TLS and before upgrade. Checking inside
 the TLS handshake callback is stricter still.
 
 ## 6. WebSocket layer
@@ -508,7 +516,7 @@ Ignore unknown fields. Log unknown commands with redaction and do not fail on th
 - Results reach only the requesting connection [O]: an observer attached during
   Windows and Android commands received their state changes but no
   `notifyRequestResult`.
-- Recommendation: process-unique IDs across connection generations; deliberate reuse is an explicit experiment option only. Report unmatched results; never silently match an old result to a new pending request. [Recovery owner](../probe/reconnecting.py).
+- Recommendation: process-unique IDs across connection generations; deliberate reuse is an explicit experiment option only. Report unmatched results; never silently match an old result to a new pending request. Recovery owner.
 
 ### 7.3 Serialization
 
@@ -517,18 +525,18 @@ Ignore unknown fields. Log unknown commands with redaction and do not fail on th
 - Key order is not significant. The probe sent `startSession` keys in a different
   order (`command, appId, appName, sessionCredential`) and was admitted [O].
 - Compact serialization admitted successfully in one E24 WiiM trial **[O]**;
-  general parsing tolerance remains **[U]**. [E24](../evidence/sanitized/m2-e24-compact-stage3.json).
+  general parsing tolerance remains **[U]**. E24.
 - Receiver progress/duration and sampled request/result IDs are integral **[O]**;
   Windows seek position can be fractional. Volume level is numeric. Preserve
-  observed types without inferring a complete accepted domain. [Fixtures](../evidence/sanitized/fixtures/observed/wiim-official-messages.json).
+  observed types without inferring a complete accepted domain. [Fixtures](../fixtures/observed/wiim-official-messages.json).
 - Text is UTF-8 [O].
 
 ### 7.4 Message catalog
 
 All observed command shapes below are from WiiM5.2.830031; Android2.212.0 and
-Windows2.43.2.0 reference scope differs by row. [Observed fixtures](../evidence/sanitized/fixtures/observed/wiim-official-messages.json),
-[Stage2](milestone-2-stage2.md), [Stage3](milestone-2-stage3.md) and the
-[matrix](milestone-2-feature-matrix.md) give attempts, sources and qualifications.
+Windows2.43.2.0 reference scope differs by row. [Observed fixtures](../fixtures/observed/wiim-official-messages.json),
+Stage2, Stage3 and the
+matrix give attempts, sources and qualifications.
 
 | Family | Status and scope | Details |
 | --- | --- | --- |
@@ -649,27 +657,27 @@ and queue and a natural item change. Neither establishes absence of unknown
 controllers or audible continuity. E4 ten/twenty-minute variants are inconclusive
 because official-client detachment cannot be proved. A separate1200.193s trial
 with a2.726s midpoint attachment ended joined:false; it does not isolate a reset
-timer. [Detachment and lifecycle evidence](milestone-2-stage2.md#detachment-audit-and-session-lifecycle--e3e4e15e17).
+timer. Detachment and lifecycle evidence.
 
 **[O/I/U]** In E3, A joined:false and B joined:true with the same non-null session
 1.750s later; A received a player/device snapshot rebroadcast at B admission.
 This supports new-session creation in that case, not an unconditional meaning
-for every joined:false. [E3](../evidence/sanitized/m2-e3-from-e4.json).
+for every joined:false. E3.
 General expiry, reboot/address-change behavior and cross-account rules remain unknown.
 
 ### 8.5 `resumeSession` and `endSession`
 
-**[S/O]** Windows static construction recovered `resumeSession` with `sessionId` only (besides command), without requestId. [Lifecycle fixtures](../evidence/sanitized/fixtures/observed/wiim-lifecycle-messages.json). Two valid probe
+**[S/O]** Windows static construction recovered `resumeSession` with `sessionId` only (besides command), without requestId. [Lifecycle fixtures](../fixtures/observed/wiim-lifecycle-messages.json). Two valid probe
 trials returned notifySessionResumed/snapshots; two invalid trials returned
 notifySessionError1102. Both used a loaded session with a successful Pause control.
 The earlier empty-session Pause1002 case sent no resume. Runtime official resume
-was not captured. [E15 cases](milestone-2-stage3.md#presence-authority-and-lifecycle--e13e15e23),
-[fixed-tooling repeat](milestone-2-stage3c.md).
+was not captured. E15 cases,
+fixed-tooling repeat.
 
 **[O]** Android disconnect emitted endSession(sessionId,stopCasting); the two-probe Stage2 experiment
 used the live Android-created session, with both joined:true0.7s apart. Session
 end was shared, so endSession is not a demonstrated harmless per-controller leave.
-[End evidence](../evidence/sanitized/m2-e15-end.json). **[U]** A distinct protocol
+End evidence. **[U]** A distinct protocol
 non-destructive leave/ownership-transfer method remains unresolved. Recommendation:
 leave by terminally closing the socket; never send endSession implicitly.
 
@@ -742,8 +750,8 @@ probe Play and one official Windows Play while IDLE returned0 without changing
 IDLE. ACK0 alone does not mean playback started. BUFFERING/Play then cleanup
 Pause retained an old-item counter (10.1.1), whereas BUFFERING/Pause yielded
 PAUSED0. These short windows do not establish a universal state table or receiver
-state at command arrival. [E9](../evidence/sanitized/m2-e9-state-matrix.json),
-[official IDLE case](../evidence/sanitized/m2-final-idle-reference.json).
+state at command arrival. E9,
+official IDLE case.
 
 ### 9.2 `stop`, `seek`, `next`, `previous`
 
@@ -752,8 +760,8 @@ and `previous(requestId)`; seek is milliseconds, with a fractional Windows sampl
 Do not substitute `progress` for `position`. **[S/O]** Static Windows Stop is
 `stop(requestId)`; one probe Stop0 from PAUSED produced IDLE. Official Stop UI
 support remains **[U]**, not unsupported merely because sampled screens lacked it.
-[E5](milestone-2-stage2.md), [official fixtures](../evidence/sanitized/fixtures/observed/wiim-official-messages.json),
-[E9](../evidence/sanitized/m2-e9-state-matrix.json).
+E5, [official fixtures](../fixtures/observed/wiim-official-messages.json),
+E9.
 
 ### 9.3 Volume and mute
 
@@ -763,8 +771,8 @@ support remains **[U]**, not unsupported merely because sampled screens lacked i
 while the app also changed level0/.14. No audible-mute conclusion. One malformed
 cleanup using `volume` instead of `level` returned0 without intended effect.
 Recommendation: distinguish ACK from fresh state and external effect. Range endpoints
-and uniform vendor mapping remain **[U]**. [D features](../evidence/sanitized/m2-stage3d-features.json),
-[Stage3 volume analysis](milestone-2-stage3.md#reference-features-and-queue--e22e8).
+and uniform vendor mapping remain **[U]**. D features,
+Stage3 volume analysis.
 
 ### 9.4 Queue navigation and modes
 
@@ -773,15 +781,15 @@ and uniform vendor mapping remain **[U]**. [D features](../evidence/sanitized/m2
 captured. Both clients explicitly set ALL/shuffle; Android ONE/OFF were captured
 in Stage2, Windows explicit ONE/OFF remain untested. Windows cloud-load
 queueInfo.repeatMode was lowercase `off`, while receiver snapshots were `OFF`;
-preserve case by field/context. [Fixtures](../evidence/sanitized/fixtures/observed/wiim-official-messages.json),
-[matrix](milestone-2-feature-matrix.md).
+preserve case by field/context. [Fixtures](../fixtures/observed/wiim-official-messages.json),
+matrix.
 
 **[O]** Windows cloud PATCH reorder204, PUT add200, DELETE remove204 were followed
 by refreshQueue0 and receiver REFRESH_REQUESTED. D's conditional move/inverse204
 restored the exact47-item disposable queue order. Android queue edits are untested;
 independent interactive probe queue editing is unimplemented. **[I]** Cloud service
 stores the queue; the receiver owns active playback state and queue selection.
-[E8](../evidence/sanitized/m2-stage3-features.json), [E14](../evidence/sanitized/m2-e14-natural.json).
+E8, E14.
 
 ## 10. Notification reference
 
@@ -827,7 +835,7 @@ Cadence and behavior [O]:
 **[O/I]** In E14's natural188000ms→188000ms transition the first lower,
 new-item-attributed progress arrived513.203ms after media change. Status has no
 item identity, so association is inferred; duration equality cannot validate it.
-[E14](../evidence/sanitized/m2-e14-natural.json).
+E14.
 
 **[O]** A separate E9 sequence was PLAYING37059/270000 → official Next → IDLE0/0 →
 new media → BUFFERING0/432000 → probe Play ACK0 → probe Pause → PAUSED37570/270000.
@@ -835,7 +843,7 @@ The same new item still had PAUSED(37570/270000), 45.614005s later. **[I]** That
 and duration belong to the preceding item; importantly, they returned *after* an
 initial zero/new-duration status. In the contrasting BUFFERING/Pause case,
 PLAYING21084/173000 → PLAYING21595/173000 → IDLE0/0 → new media → BUFFERING0/270000 →
-PAUSED0/270000. [E9 sequences](../evidence/sanitized/m2-e9-state-matrix.json).
+PAUSED0/270000. E9 sequences.
 
 **Recommendation:** separate raw state from position-display certainty. On media
 change reset certainty. A lower counter, zero, matching duration or a first snapshot
@@ -985,7 +993,7 @@ Historical heading retained for incoming links. SessionResumed/Ended/Error are
 now **[O]** in scoped E15 trials (§8.5); session-error1102 and ended.suspended were
 captured. Remaining playback/cloud error and local-queue families are **[S/U]**.
 The table's semantic names remain static leads unless §8.5 supplies an observation.
-[Stage2](milestone-2-stage2.md), [Stage3 E15](milestone-2-stage3.md).
+Stage2, Stage3 E15.
 
 | Notification | Probable meaning [I] | Related SDK model [S] |
 | --- | --- | --- |
@@ -1007,7 +1015,7 @@ the user without treating them as transport failures. Log `requestQueueItems`
 
 ### 11.1 Authority
 
-The receiver reports active session/queue/current-item/player/volume state **[O]**; cloud queue creation/editing is separately observed in E6/E8. Receiver execution authority and cloud queue storage ownership are **[I]**. [Authority evidence](milestone-2-stage2.md#cloud-credentials-authority-and-standalone-limits--e6). A controller keeps a mirror and changes it only from notifications, never
+The receiver reports active session/queue/current-item/player/volume state **[O]**; cloud queue creation/editing is separately observed in E6/E8. Receiver execution authority and cloud queue storage ownership are **[I]**. Authority evidence. A controller keeps a mirror and changes it only from notifications, never
 from its own command (the receiver may reject or reorder).
 
 ### 11.2 Mirror structure
@@ -1137,10 +1145,10 @@ Treat snapshots as idempotent; they are not new events.
   are interrupted start and expired delegated credential **[I/U]**. D's later
   same-queue post-expiry Next+Play worked on a different item, without isolating cache
   or active credentials. Sampled mirrors at0.8s cannot characterize the conflict.
-  [Raw sequences and ACK-timestamp caveat](../evidence/sanitized/m2-e10-reviewed.json).
+  Raw sequences and ACK-timestamp caveat.
 - **[U]** Named controller presence and non-destructive protocol leave remain unmet
   requirements. Process departure/socket closure evidence is not a roster API.
-  [E13](../evidence/sanitized/m2-e13-process-leave.json).
+  E13.
 
 ## 13. Starting playback
 
@@ -1150,14 +1158,14 @@ Treat snapshots as idempotent; they are not new events.
 cloud request bodies were recovered. These establish reference behavior, not
 independent authorization/bootstrap. Android Java HTTP observation disturbed UI
 state twice; no unchanged third attempt. Android runtime bodies remain **[U]**;
-Retrofit/DTO construction is **[S]**. [E6](milestone-2-stage2.md#cloud-credentials-authority-and-standalone-limits--e6).
+Retrofit/DTO construction is **[S]**. E6.
 
 **[O]** Windows POST `https://connectqueue.tidal.com/v1/queues` returned200;
 body keys were items/properties/repeat_mode/shuffled; items carried media_id/type/
 properties. Queue edits use PATCH/PUT/DELETE as §9.4. The controller then sends
 loadCloudQueue with requestId, queueInfo, currentMediaInfo, position, autoplay,
 contentServerInfo and queueServerInfo. Nested authInfo is significant; the old
-flat hypothetical schema is superseded by [observed fixtures](../evidence/sanitized/fixtures/observed/wiim-official-messages.json).
+flat hypothetical schema is superseded by [observed fixtures](../fixtures/observed/wiim-official-messages.json).
 Unknown values in fixtures are intentionally not usable templates.
 
 ### 13.2 Credential delegation and renewal
@@ -1168,7 +1176,7 @@ accessToken/refreshToken, queueServerInfo.authInfo.headerAuth and an unreviewed
 contentServerInfo.queryParameters value. Android accessToken is in bucket>=64,
 refreshToken in bucket<16. No values/prefixes/exact lengths are published.
 **[U]** Presence of refreshToken does not prove usable receiver refresh authority.
-[Credential inventory](../evidence/sanitized/m2-e6-credentials.json).
+Credential inventory.
 
 **[O]** E7 captured an accepted Windows delegation at00:34Z with decoded
 access-expiry minute01:10Z and matching queue; Next0 at01:11:00 produced a new
@@ -1185,13 +1193,13 @@ delegation still active at01:11Z remains inferred without receiver credential
 observation; other unseen controllers cannot generally be excluded. Receiver
 fetch/cache, autonomous refresh and later credential use remain unknown. Q15 is
 Blocked on refresh/use correlation; continuity is not renewal proof. Expiry
-claims are not signature validation. [E7](../evidence/sanitized/m2-e7-expiry.json),
-[user notes](../evidence/sanitized/m2-closeout-i-user-notes.json).
+claims are not signature validation. E7,
+user notes.
 
 **[O/I/U]** Android load1003 took full effect by queue/item and PLAYING within1991ms;
 the result arrived31.021ms after immediate refreshQueue. Supersession is a competing
 explanation for DEVICE_CANCELED; credential replacement cannot be inferred.
-[Review](../evidence/sanitized/m2-android-load-reviewed.json).
+Review.
 
 ### 13.3 Independent startup boundary
 
@@ -1202,15 +1210,15 @@ neither cloud access nor quality entitlement. Official login/session stores and
 runtime instrumentation remain research dependencies. Recommendation: separate
 account authorization, cloud queue access and receiver credential delegation in
 the Rust API; expose renewal as unresolved until correlated use is measured.
-See [ADR](adr/0001-controller-boundaries.md) and [results](milestone-2-results.md).
+See ADR and results.
 
 ### 13.4 Local queues
 
 **[S]** Android/Windows expose loadLocalQueue/loadMedia and requestQueueItems/
 respondQueueItems shapes. Conditional load requirements and a usable direct-media
 source remain **[U]**; no speculative live sends. Implementing a synthetic exchange
-does not establish receiver support. [E12 static recovery](../evidence/sanitized/m2-stage3c-e12-static.json),
-[D static follow-up](../evidence/sanitized/m2-stage3d-static.json).
+does not establish receiver support. E12 static recovery,
+D static follow-up.
 
 ## 14. Errors, timeouts and recovery
 
@@ -1249,7 +1257,7 @@ Recommendation: preserve nonzero results and reconcile fresh state; never assume
 no effect. **[O]** Empty-session Pause1002, load1003 with full eventual state effect,
 and invalid resume1102 were sampled; malformed seek unexpectedly returned0.
 The other names remain **[S/U]**, not exercised error families.
-[Stage2](milestone-2-stage2.md), [E9/E11a/E15 report](milestone-2-stage3.md).
+Stage2, E9/E11a/E15 report.
 
 ### 14.2 Timeouts
 
@@ -1271,12 +1279,12 @@ never replayed.
 
 ### 14.3 Recovery
 
-This policy is a recommendation, implemented in [reconnecting.py](../probe/reconnecting.py).
+This policy is a recommendation, implemented in reconnecting.py.
 Local TLS tests cover its invariants. **[O]** Fixed-tooling E1 bidirectional
 application-layer relay rejoined the same session after ping timeout; the host
 kernel still ACKed receiver TCP, so this is not real packet loss. Kernel-scoped
-E1 requires a user-run privileged step; E2/E16 remain gated. [Run C](milestone-2-stage3c.md),
-[step0](milestone-2-stage3-step0.md). §16.3 is historical illustrative pseudocode;
+E1 requires a user-run privileged step; E2/E16 remain gated. Run C,
+step0. §16.3 is historical illustrative pseudocode;
 the tested owner supersedes it where generation/ID handling differs.
 
 - On a socket error, close, ping timeout or failed send, retire the connection
@@ -1316,7 +1324,7 @@ the tested owner supersedes it where generation/ID handling differs.
   updates every 500 ms, and no other controller was running in the lab at that time.
   When Android reconnected 147.5 s later, the current track's progress had advanced
   147.4 s [O]. Whether the receiver still counted the silent connection as attached is
-  unverified [U]. E17 later sampled a300s known-client-detached interval with a natural item change [O] ([E17](../evidence/sanitized/m2-e17.json)); external-controller absence still cannot be proved. For Q20,
+  unverified [U]. E17 later sampled a300s known-client-detached interval with a natural item change [O] (E17); external-controller absence still cannot be proved. For Q20,
   when the receiver drops a half-open connection remains unknown [U].
 
 ## 15. Security and privacy
@@ -1324,7 +1332,7 @@ the tested owner supersedes it where generation/ID handling differs.
 ### 15.1 Trust model as observed
 
 - Admission rests on LAN reachability plus knowledge of the account's numeric user ID
-  **[O]** in tested same-account flows. Treat the identifier as control-authorizing private data. Other LAN hosts/accounts and account-to-queue checks remain **[U]**; no enumeration or cross-account inference. [Identity evidence](../evidence/sanitized/m2-identities.json).
+  **[O]** in tested same-account flows. Treat the identifier as control-authorizing private data. Other LAN hosts/accounts and account-to-queue checks remain **[U]**; no enumeration or cross-account inference. Identity evidence.
 - Do not test other accounts' IDs without their owners' consent. Do not enumerate IDs.
 - The controller authenticates the receiver only through TLS (section 5). The
   tested controllers sent no separate LAN bearer token/client certificate **[O]**. Additional receiver-side account checks remain **[U]**; same-account success cannot exclude them.
@@ -1345,7 +1353,7 @@ the tested owner supersedes it where generation/ID handling differs.
 
 The probe's pattern works well. It keeps raw messages in an owner-only directory
 outside the repository and prints only an allowlisted summary (`summary()` in
-[controller.py](../probe/controller.py)). It reports exceptions by class name only,
+controller.py). It reports exceptions by class name only,
 because exception text can contain credential-bearing URLs.
 
 ## 16. Implementation guide
@@ -1414,8 +1422,8 @@ stateDiagram-v2
 ### 16.3 Reference pseudocode
 
 Recommendation, not a statement about official implementation. The executable
-reference is [reconnecting.py](../probe/reconnecting.py), exercised by
-[focused TLS tests](../probe/test_reconnecting.py). The original M1 per-connection
+reference is reconnecting.py, exercised by
+focused TLS tests. The original M1 per-connection
 ID/reset/early-reader-exit sketch is superseded to retain late-frame evidence.
 
 ```text
@@ -1479,7 +1487,7 @@ replace only chain and hostname validation. Check the pin before sending
 **Unit tests (no hardware):**
 
 - WebSocket reassembly over partial reads, extended lengths, masking and fragments
-  ([tools/test_decode_tls.py](../tools/test_decode_tls.py) shows the cases).
+  (tools/test_decode_tls.py shows the cases).
 - Snapshot application in every order listed in 8.3.
 - Command completion with state-before-result, result-before-state, duplicates,
   `resultCode != 0` with no state change, a matching state later overwritten by
@@ -1490,7 +1498,7 @@ replace only chain and hostname validation. Check the pin before sending
   must not touch the new connection's state or requests.
 - The stale-duration window during track change (10.1).
 - Redaction: unknown fields never reach summaries
-  ([probe/test_privacy.py](../probe/test_privacy.py)).
+  (probe/test_privacy.py).
 - `customData` parsing for all three variants plus garbage.
 
 **Simulated receiver.** A small TLS WebSocket server makes integration tests
@@ -1519,7 +1527,7 @@ client at low volume. Attach and require `joined: true` and the existing
 `queueId`/`itemId`. Pause from your controller and confirm in the official app.
 Resume from the official app and require a fresh PLAYING notification. Repeat from a
 fresh process. Leave without `endSession`. Space actions at least 1.5 s apart, and
-never repeat a failing command blindly. See [reproduce.md](reproduce.md).
+never repeat a failing command blindly. See reproduce.md.
 
 ### 16.6 Conformance checklist
 
@@ -1572,7 +1580,7 @@ A controller conforming to this document:
 ### 17.1 Priority list
 
 This table preserves the original research questions. Their final dispositions,
-labels and sources are in [results §7](milestone-2-results.md#7-question-dispositions);
+labels and sources are in results §7;
 unknown wording below is the original experiment motivation, not current status.
 
 | # | Question | Why it matters | Experiment |
@@ -1594,7 +1602,7 @@ unknown wording below is the original experiment motivation, not current status.
 | Q15 | Credential renewal (`updateServerInfo`) and long sessions | Endurance | E7 |
 | Q16 | Queue editing and refresh; local queues and direct media loads | Full proof of concept | E8, E12 |
 | Q17 | Repeated, state-dependent and conflicting commands | Robustness | E9, E10 |
-| Q18 | Controller presence or ownership anywhere in the protocol | A stated project requirement ([MILESTONES.md](../MILESTONES.md)) | E13 |
+| Q18 | Controller presence or ownership anywhere in the protocol | A stated project requirement (MILESTONES.md) | E13 |
 | Q19 | Player/item association at track changes with equal durations | Correct position display (10.1) | E14 |
 | Q20 | Does playback continue with no controller attached? | Lifecycle and recovery expectations | E17 |
 
@@ -1815,16 +1823,16 @@ ms relative to the upgrade) [O]:
 
 ### B. Fixtures
 
-[Reviewed observed excerpts](../evidence/sanitized/fixtures/observed/wiim-official-messages.json)
+[Reviewed observed excerpts](../fixtures/observed/wiim-official-messages.json)
 carry private source paths, line numbers and hashes. Identity aliases are stable
 within the file; credentials and unreviewed values are removed. This is a schema
 fixture, not a complete event transcript. **[O]**
 
-[Synthetic TLS messages](../evidence/sanitized/m2-stage3-simulation-fixtures.json)
-and [fixture index](../evidence/sanitized/fixtures/README.md) are separate. Scripted
+Synthetic TLS messages
+and [fixture index](../fixtures/README.md) are separate. Scripted
 faults/reply ordering test implementation consistency only. Do not send aliases
 or synthetic IDs to a receiver. Framing/recovery/harness regression results and
-private rerun commands are in [reproduction](milestone-2-reproduce.md).
+private rerun commands are in reproduction.
 
 ### C. Static vocabulary (Android TIDAL 2.212.0)
 
@@ -1904,13 +1912,13 @@ Milestone2 superseding evidence (all WiiM live unless stated):
 
 | Sections | Sources and tested scope |
 | --- | --- |
-| 3–5 discovery/identity/trust | [Stage2](milestone-2-stage2.md), [E18](../evidence/sanitized/m2-e18-tls.json); WiiM5.2.830031, Denon HEOS3.139.173 handshake only |
-| 7–9,13 official schemas | [Observed fixtures](../evidence/sanitized/fixtures/observed/wiim-official-messages.json), [E6](../evidence/sanitized/m2-e6-credentials.json); Android2.212.0/Windows2.43.2.0 |
-| 8,12 lifecycle/authority | [Stage2](milestone-2-stage2.md), [Stage3](milestone-2-stage3.md), [run C](milestone-2-stage3c.md); exact trials/counts in matrix |
-| 10–11 state/item association | [E14](../evidence/sanitized/m2-e14-natural.json), [E9](../evidence/sanitized/m2-e9-state-matrix.json); D probe with Windows triggers |
-| 12 conflict | [Raw-derived B/C sequences](../evidence/sanitized/m2-e10-reviewed.json); C inconclusive |
-| 13 renewal | [E7](../evidence/sanitized/m2-e7-expiry.json); Windows controller refresh observed, receiver renewal unknown |
-| 14,16 recovery implementation | [Recovery owner](../probe/reconnecting.py), [focused tests](../probe/test_reconnecting.py); local proof + scoped live C relay/restart cases |
+| 3–5 discovery/identity/trust | Stage2, E18; WiiM5.2.830031, Denon HEOS3.139.173 handshake only |
+| 7–9,13 official schemas | [Observed fixtures](../fixtures/observed/wiim-official-messages.json), E6; Android2.212.0/Windows2.43.2.0 |
+| 8,12 lifecycle/authority | Stage2, Stage3, run C; exact trials/counts in matrix |
+| 10–11 state/item association | E14, E9; D probe with Windows triggers |
+| 12 conflict | Raw-derived B/C sequences; C inconclusive |
+| 13 renewal | E7; Windows controller refresh observed, receiver renewal unknown |
+| 14,16 recovery implementation | Recovery owner, focused tests; local proof + scoped live C relay/restart cases |
 
 The following Milestone1 index remains the source for unchanged baseline [O]/[S]
 claims, including framing, static vocabulary, initial snapshots and measured cadence.
@@ -1918,15 +1926,15 @@ A recommendation is never silently promoted to an observed protocol guarantee.
 
 | Topic | Repository evidence | Private evidence (run `20261002T152450Z-direct-takeover` unless noted) |
 | --- | --- | --- |
-| Run outcomes, latencies, state transitions | [probe-runs.json](../evidence/sanitized/probe-runs.json) | `probe-run-1` … `probe-run-8-windows-queue/raw.jsonl` |
-| Two-client baseline, queue replacement | [official-baseline.json](../evidence/sanitized/official-baseline.json), [windows-baseline.md](windows-baseline.md) | `probe-run-7-official-baseline/raw.jsonl`, `windows-official-baseline.pcap` |
-| Official plaintext (upgrade, commands, ping/pong) | [experiments.md](experiments.md) | `tls-live`, `tls-reconnect`, `decoded-live-final.jsonl`, `decoded-reconnect-final.jsonl` |
-| Discovery and TXT records | [lab.md](lab.md), [reproduce.md](reproduce.md) | `discovery.txt`, `probe-run-*/discovery.json`; Android pcaps for TTLs |
+| Run outcomes, latencies, state transitions | probe-runs.json | `probe-run-1` … `probe-run-8-windows-queue/raw.jsonl` |
+| Two-client baseline, queue replacement | official-baseline.json, windows-baseline.md | `probe-run-7-official-baseline/raw.jsonl`, `windows-official-baseline.pcap` |
+| Official plaintext (upgrade, commands, ping/pong) | experiments.md | `tls-live`, `tls-reconnect`, `decoded-live-final.jsonl`, `decoded-reconnect-final.jsonl` |
+| Discovery and TXT records | lab.md, reproduce.md | `discovery.txt`, `probe-run-*/discovery.json`; Android pcaps for TTLs |
 | TLS parameters | n/a | Android pcap `20261002T152005Z-android-connect-capture`; `windows-official-baseline.pcap` |
 | Receiver certificate | n/a | `receiver-cert.der` |
 | Stored device record | n/a | `android-preferences.tar` (`sc_device`) |
 | Static vocabulary | n/a | Run `20261002T144813Z-lab-baseline`: `apk/base.apk`, `apk/libDeviceComm.so`, `apk/libDeviceComm.strings` |
-| Credential provenance | [experiments.md](experiments.md#authorization-facts-and-unknowns) | `credential-provenance.json`, `perigee-metadata-provenance.json` |
+| Credential provenance | experiments.md | `credential-provenance.json`, `perigee-metadata-provenance.json` |
 
 The analysis in this document that goes beyond the Milestone 1 report (snapshot
 orderings, cadence statistics, TLS parameters, certificate fields, `customData`
@@ -1949,8 +1957,8 @@ identifiers are reproduced here.
 
 The dated baseline above remains scoped to its original trials. Current additions
 use Android2.212.0, Windows2.43.2.0, WiiM5.2.830031 and DenonHEOS3.139.173.
-[Run H report](milestone-2-closeout-h.md) and
-[allowlisted evidence](../evidence/sanitized/m2-closeout-h.json) identify private
+Run H report and
+allowlisted evidence identify private
 sources and attempt counts.
 
 - **[O]** Denon first probe admission joined:false; two later admissions joined:true.
@@ -1978,4 +1986,4 @@ sources and attempt counts.
 Run I user clarification: reported Denon use overlaps run H. Its42/unmuted sample
 may reflect user listening, stored input/power-on level, or official-load behavior;
 exact times/volume/input are pending. Causation remains **[U]**. No further Denon
-playback until answers and a safe procedure are agreed. [Run I](milestone-2-closeout-i.md).
+playback until answers and a safe procedure are agreed. Run I.
