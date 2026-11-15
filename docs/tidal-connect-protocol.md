@@ -14,7 +14,9 @@
 > repository, so the links to them were removed. The message fixtures are in
 > [`fixtures/`](../fixtures/README.md). The header's "Not demonstrated" row predates this
 > library: starting a single track with a third-party token has since been demonstrated with
-> `Session::play_track` (see [guide.md](guide.md), section 15). The rest of that row still holds.
+> `Session::play_track` (see [guide.md](guide.md), section 15). Section 23 also records
+> the research probe being admitted by the Denon receiver and pausing loaded playback there; this
+> library is untested on that receiver. The rest of that row still holds.
 
 This document describes the TIDAL Connect *controller* protocol: how a program finds
 Connect receivers on a LAN, connects to one, joins its playback session and controls

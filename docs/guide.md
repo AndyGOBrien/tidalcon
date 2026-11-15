@@ -483,7 +483,7 @@ A session can also end without you asking. `State::connection` then becomes
 | `CloseReason` | Cause |
 | --- | --- |
 | `Detached` | You called `detach()` or dropped the session. |
-| `SessionEnded` | The receiver announced that the session is over for everyone: another controller ended it, or the receiver timed it out. |
+| `SessionEnded` | The receiver announced that the session is over for everyone. Another controller ending the session was observed to cause this; a timeout on the receiver is a possible cause that was not verified. |
 | `PingTimeout` | The receiver stopped answering keepalive pings (15 s by default). It probably lost power or network. |
 | `Transport` | The connection broke, or the receiver closed it. |
 
