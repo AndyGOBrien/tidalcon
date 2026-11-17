@@ -22,6 +22,9 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      # The discovery test runs `discover` inside an empty network namespace (`unshare -rn`);
+      # Ubuntu runners block unprivileged user namespaces through AppArmor by default.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo test --locked --all-features
       - name: Test with aws-lc-rs as the only crypto provider
         run: cargo test --locked --no-default-features --features aws-lc-rs,sim
