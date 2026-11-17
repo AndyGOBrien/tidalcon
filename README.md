@@ -58,11 +58,11 @@ async fn main() -> Result<(), tidalcon::Error> {
 
 ## Installing
 
-The crate is not on crates.io. Depend on it by path or git, and add Tokio:
+The crate is not on crates.io. Depend on a release tag of the git repository, and add Tokio:
 
 ```toml
 [dependencies]
-tidalcon = { path = "../tidalcon/crates/tidalcon" }
+tidalcon = { git = "https://github.com/AndyGOBrien/tidalcon", tag = "v0.1.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -169,6 +169,16 @@ Exact versions from `Cargo.lock` (rustc 1.96.0, edition 2024):
 | ring | 0.17.14 | via rustls/rcgen, feature `ring` |
 | aws-lc-rs | 1.19.0 | via rustls/rcgen, feature `aws-lc-rs` (pulls aws-lc-sys 0.47.0) |
 
+## Releasing
+
+1. Bump `version` under `[workspace.package]` in `Cargo.toml`, run `cargo check` so `Cargo.lock`
+   follows, and commit.
+2. Tag that commit `v<version>` and push the tag.
+
+The `release` workflow runs the same checks as CI, confirms the tag matches the crate version,
+and publishes a GitHub release holding the packaged `.crate` file and its checksum. Consumers
+depend on the tag, as shown under [Installing](#installing).
+
 ## License
 
-MIT OR Apache-2.0.
+MIT ([LICENSE-MIT](LICENSE-MIT)) or Apache-2.0 ([LICENSE-APACHE](LICENSE-APACHE)), at your option.

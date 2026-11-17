@@ -1,0 +1,37 @@
+name: release
+# Pushing a v<version> tag verifies that commit and publishes a GitHub release
+# holding the packaged crate. Bump [workspace.package] version first: the tag
+# must match it. Consumers depend on the tag:
+#   tidalcon = { git = "https://github.com/AndyGOBrien/tidalcon", tag = "v0.1.0" }
+on:
+  push: { tags: ['v*'] }
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - name: The tag must match the crate version
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "tidalcon") | .version')
+          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME does not match crate version $version" >&2; exit 1; }
+      - run: cargo package --locked -p tidalcon
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        working-directory: target/package
+        run: |
+          sha256sum tidalcon-*.crate > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" tidalcon-*.crate SHA256SUMS --verify-tag --generate-notes
