@@ -239,6 +239,9 @@ struct Shared {
     held: Mutex<Vec<(Outgoing, Value)>>,
     /// Set by `before_pong`.
     before_pong: Mutex<Option<Value>>,
+    /// Set by `hold_pings`; the Ping frames held meanwhile, oldest first; frames released, for the
+    /// connection's reader; and that reader's waker.
+    hold_pings: AtomicBool, held_pings: Mutex<Vec<Vec<u8>>>, released: Mutex<Vec<u8>>, reader: Mutex<Option<std::task::Waker>>,
 }
 type Outgoing = mpsc::UnboundedSender<Out>;
 
@@ -289,7 +292,7 @@ impl SimReceiver {
         let addr = listener.local_addr().expect("bound address");
         let playback = Mutex::new(Playback { snapshot: config.snapshot.clone(), items: 1 });
         let shared = Arc::new(Shared { config, upgrade: AtomicBool::new(true), admit: AtomicBool::new(true), reading: AtomicBool::new(true), ignore_pings: AtomicBool::new(false), ignored_pings: AtomicUsize::new(0), fault: Mutex::default(), playback, received: Mutex::default(), upgrades: AtomicUsize::new(0), app_bytes: AtomicUsize::new(0),
-            finished: AtomicUsize::new(0), closes: AtomicUsize::new(0), outgoing: Mutex::default(), held: Mutex::default(), before_pong: Mutex::default() });
+            finished: AtomicUsize::new(0), closes: AtomicUsize::new(0), outgoing: Mutex::default(), held: Mutex::default(), before_pong: Mutex::default(), hold_pings: AtomicBool::new(false), held_pings: Mutex::default(), released: Mutex::default(), reader: Mutex::default() });
         let task = tokio::spawn(serve(listener, TlsAcceptor::from(Arc::new(tls)), shared.clone())).abort_handle();
         SimReceiver { addr, pin, shared, task }
     }
@@ -387,6 +390,26 @@ impl SimReceiver {
     /// Ping as a barrier (as [`Session::pause`](crate::Session::pause) does) reads it before the
     /// Pong.
     pub fn before_pong(&self, message: Value) { *self.shared.before_pong.lock().unwrap() = Some(message); }
+    /// While set, a controller's Ping frames are neither answered nor dropped but kept, in the
+    /// order they arrived, until [`release_ping`](SimReceiver::release_ping). Use it to decide
+    /// which Ping gets its Pong, and when. Meant for a single connection.
+    pub fn hold_pings(&self, hold: bool) { self.shared.hold_pings.store(hold, Ordering::SeqCst); }
+    /// Returns how many Ping frames are being held.
+    pub fn held_pings(&self) -> usize { self.shared.held_pings.lock().unwrap().len() }
+    /// Lets the held Ping at `index` (0 is the oldest) through: it is answered with a Pong
+    /// carrying its payload. The others stay held.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no Ping is held at `index`.
+    pub fn release_ping(&self, index: usize) {
+        let frame = self.shared.held_pings.lock().unwrap().remove(index);
+        self.shared.released.lock().unwrap().extend(frame);
+        if let Some(reader) = self.shared.reader.lock().unwrap().take() { reader.wake(); }
+    }
+    /// Sends a WebSocket Pong frame carrying `payload` to every connected controller, answering
+    /// no Ping: a receiver may send one at any time (RFC 6455 §5.5.3).
+    pub fn pong(&self, payload: &[u8]) { self.shared.post(|_| true, &[Out::Send(Message::Pong(payload.to_vec().into()))]); }
     /// Sends a WebSocket Ping frame to every connected controller.
     pub fn ping(&self) { self.shared.post(|_| true, &[Out::Send(Message::Ping(Default::default()))]); }
     /// Cuts every controller connection without a Close frame, like a receiver losing power.
@@ -511,7 +534,7 @@ fn on_message(shared: &Shared, me: &Outgoing, value: &Value) {
 }
 
 /// Counts decrypted bytes read from the controller. After the upgrade it hands on whole frames,
-/// discarding Ping frames while `ignore_pings` is set, and reads nothing once `stop_reading` was called.
+/// discarding Ping frames while `ignore_pings` is set, keeping them back while `hold_pings` is, and reads nothing once `stop_reading` was called.
 struct Counted<S> { inner: S, shared: Arc<Shared>, upgraded: bool, raw: Vec<u8>, ready: Vec<u8> }
 
 impl<S: AsyncRead + Unpin> Counted<S> {
@@ -529,6 +552,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
         if !this.upgraded { return this.read_counted(cx, buf) }
         // Never woken again: stopped for good.
         if !this.shared.reading.load(Ordering::SeqCst) { return Poll::Pending }
+        // Held Pings that were released come first; the waker lets `release_ping` wake this read.
+        this.ready.append(&mut this.shared.released.lock().unwrap());
+        *this.shared.reader.lock().unwrap() = Some(cx.waker().clone());
         while this.ready.is_empty() {
             let mut chunk = [0; 8192];
             let mut raw = ReadBuf::new(&mut chunk);
@@ -538,6 +564,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
             while let Some(len) = frame_len(&this.raw) {
                 let frame: Vec<u8> = this.raw.drain(..len).collect();
                 if frame[0] & 0x0f == 0x9 && this.shared.ignore_pings.load(Ordering::SeqCst) { this.shared.ignored_pings.fetch_add(1, Ordering::SeqCst); }
+                else if frame[0] & 0x0f == 0x9 && this.shared.hold_pings.load(Ordering::SeqCst) { this.shared.held_pings.lock().unwrap().push(frame); }
                 else { this.ready.extend(frame); }
             }
         }

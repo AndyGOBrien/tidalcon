@@ -302,26 +302,31 @@ impl Session { pub async fn play_tracks(&self, account: &Account, tracks: &[Trac
   afterwards, was "paused". Tests: `a_stale_cached_paused_does_not_confirm_a_pause`,
   `a_pause_contradicted_before_its_result_is_not_confirmed`.
 - `pause` goes out behind a **pong barrier**, so a paused report the receiver sent just before
-  the call cannot confirm it either. The session task writes a Ping carrying a per-connection
-  number (8 bytes, big-endian, from 1), and registers and writes the pause only when it reads a
-  Pong carrying that number or a later one (a receiver may answer only its latest ping, RFC 6455
-  §5.5.3). Rules:
+  the call cannot confirm it either. The session task writes a Ping carrying 8 fresh random
+  bytes, and registers and writes the pause only when it reads a Pong carrying those bytes, or
+  those of a pause held after it (a receiver may answer only its latest ping, RFC 6455 §5.5.3).
+  A Pong carrying a held payload is taken to be an echo. Rules:
   - one deadline, `command_timeout` from the moment the task picks the pause up, covers the
     wait for the Pong, the write and the result;
-  - no matching Pong by the deadline: `Unconfirmed`, and the pause was never written;
-  - the connection closes while the pause waits: `Err(Closed)`, never written;
-  - a keepalive ping sent while a pause waits carries the same number, so it cannot displace
+  - no matching Pong by the deadline, the connection still open: `Unconfirmed`, and the pause
+    was never written; a pause is never written at or after its deadline;
+  - the connection closes while the pause waits: `Err(Closed)`, never written (`Unconfirmed`
+    if its deadline had already passed);
+  - a keepalive ping sent while a pause waits carries the latest held payload, so it cannot displace
     the barrier's Pong; the barrier ping does not start the keepalive clock;
   - other commands are not held behind a waiting pause and may overtake it;
-  - a Pong carrying a number that was never sent releases nothing.
+  - any other Pong, unsolicited or the echo of an expired pause's ping, releases nothing.
   Measured on the WiiM, 2026-11-28 (protocol reference §25): the payload came back exact in 10
   of 10 pings. Tests: `a_pause_is_not_written_until_its_ping_is_answered`,
   `a_paused_report_sent_before_the_barrier_pong_does_not_confirm`,
-  `pauses_issued_together_all_settle`,
+  `a_pong_for_the_latest_ping_releases_every_earlier_pause`,
+  `a_pong_that_echoes_no_waiting_pause_releases_nothing`,
   `a_pause_held_at_the_barrier_when_the_connection_closes_is_an_error`,
-  `a_command_issued_during_the_barrier_overtakes_the_pause`.
+  `a_command_issued_during_the_barrier_overtakes_the_pause`. Not tested: the recheck that
+  keeps a pause from being written late after an earlier write in the same batch stalled.
 - Simulator: `SimReceiver::before_pong` sends one staged report just ahead of the Pong to the
-  next Ping it reads.
+  next Ping it reads; `hold_pings`, `held_pings` and `release_ping` choose which Ping is
+  answered and when; `pong` sends an unsolicited Pong.
 - Not offered, because unmeasured: queue edits (only method and status of the official edits
   were captured), and any behaviour for a track that cannot be played.
 - Simulator: `loadCloudQueue` starts at the load's `position`. Entry changes are driven by the

@@ -2104,12 +2104,13 @@ the app. This controller read, in order:
 | 192, 294 | `notifyQueueItemsChanged`, reason `REFRESH_REQUESTED`, twice |
 | 2190 | PLAYING at 0, then the usual progress reports |
 
-That is the sequence of any load onto a loaded receiver (§24), plus the two
-`notifyQueueItemsChanged`. There was **no** session end, no error, no closed connection, and
+That is the sequence §24 recorded for this controller's own loads onto a loaded receiver, plus
+the two `notifyQueueItemsChanged`; §11.4 records the same shape for a Windows takeover. There was **no** session end, no error, no closed connection, and
 no message addressed to the displaced controller: it stays attached and goes on receiving the
-other controller's reports for the 45 s watched. It can tell only by the queue id. The app did
+other controller's reports for the 45 s watched. No dedicated takeover message was seen; the
+queue id (and the item) are what changed. The app did
 not change the volume, which stayed 0. Afterwards the app's pause was read as PAUSED on a fresh
 attach.
 
-**[U]** A takeover by the Windows app, or by an app that was not already attached when it
-loaded. Whether the app, on joining, would have resumed a paused foreign queue.
+**[U]** In this series: a takeover by an app that was not already attached when it loaded (§11.4
+has one by the Windows app, seen from the Android side). Whether the app, on joining, would have resumed a paused foreign queue.

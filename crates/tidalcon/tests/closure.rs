@@ -116,3 +116,20 @@ async fn a_blocked_write_does_not_outlast_the_ping_timeout() {
     assert!(elapsed < Duration::from_millis(1800), "{elapsed:?}");
     while let Some(outcome) = bounded(flood.join_next()).await { assert!(matches!(outcome.unwrap(), Ok(Outcome::Unconfirmed) | Err(Error::Closed))); }
 }
+
+/// A keepalive ping sent while a pause waits at the barrier carries the pause's payload, so a
+/// receiver that answers only its latest ping (RFC 6455 §5.5.3) still releases the pause.
+#[tokio::test]
+async fn a_keepalive_pong_releases_a_pause_waiting_at_the_barrier() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let session = attach(&sim).await;
+    sim.hold_pings(true);
+    let answer_the_latest = async {
+        until(|| sim.held_pings() >= 2).await; // the barrier ping, then at least one keepalive
+        sim.hold_pings(false);
+        sim.release_ping(sim.held_pings() - 1);
+    };
+    let (outcome, ()) = bounded(async { tokio::join!(session.pause(), answer_the_latest) }).await;
+    assert_eq!(outcome.unwrap(), Outcome::Confirmed);
+    assert_eq!(session.state().borrow().connection, Connection::Attached);
+}

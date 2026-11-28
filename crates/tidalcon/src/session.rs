@@ -7,7 +7,9 @@ use crate::state::{CloseReason, Connection, State, apply};
 use crate::transport::{self, Ws};
 use crate::{Account, Error, Pin, Track, cloud};
 use futures_util::{SinkExt, StreamExt};
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
+use std::hash::BuildHasher;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -226,13 +228,18 @@ impl Target {
 /// No targets: a result 0 is `Acknowledged` at once. `barrier`: written only behind a pong (see `Held`).
 enum Request { Detach, Command { id: u64, command: Command, targets: Vec<Target>, barrier: bool, reply: oneshot::Sender<Outcome> } }
 
-/// A command waiting at the barrier. The task has written a Ping carrying `seq` (8 bytes, big-endian,
-/// counted per connection from 1) and registers and writes the command only when it reads a Pong
-/// carrying that number or a later one: everything the receiver sent before that Pong has then been
-/// read, so none of it can count for the command. `deadline` is the command's one deadline.
-struct Held { seq: u64, id: u64, command: Command, targets: Vec<Target>, deadline: Instant, reply: oneshot::Sender<Outcome> }
+/// A command waiting at the barrier. The task has written a Ping carrying `payload` (8 bytes, random
+/// per ping) and registers and writes the command only when it reads a Pong carrying that payload, or
+/// the payload of a command held after it: everything the receiver sent before that Pong has then
+/// been read, so none of it can count for the command. This takes a Pong carrying a held payload to
+/// be an echo; a receiver cannot produce one by chance or from an earlier ping, because each payload
+/// is fresh. `deadline` is the command's one deadline.
+struct Held { payload: [u8; 8], id: u64, command: Command, targets: Vec<Target>, deadline: Instant, reply: oneshot::Sender<Outcome> }
 
-/// Settles `Unconfirmed`, unwritten, every held command overdue at `now`. Deadlines rise with `seq`.
+/// Eight unpredictable bytes: the standard library's per-process random hash keys, a new pair per call.
+fn fresh() -> [u8; 8] { RandomState::new().hash_one(0u8).to_be_bytes() }
+
+/// Settles `Unconfirmed`, unwritten, every held command overdue at `now`. Deadlines rise in queue order.
 fn expire(held: &mut VecDeque<Held>, now: Instant) { let overdue = held.partition_point(|h| now >= h.deadline); for h in held.drain(..overdue) { let _ = h.reply.send(Outcome::Unconfirmed); } }
 
 /// `unmet`: the targets not yet seen; one leaves once seen, so a later contrary state cannot undo it.
@@ -422,7 +429,7 @@ impl Session {
         let (tx, rx) = watch::channel(state);
         let (requests, inbox) = mpsc::channel(16);
         // Built before the spawn: a task dropped before its first poll still publishes `Closed`.
-        let end = Ending { state: tx, pending: Tracker::default() };
+        let end = Ending { state: tx, pending: Tracker::default(), held: VecDeque::new() };
         let queue_url = options.queue_url.clone();
         let task = tokio::spawn(run(ws, end, inbox, options));
         Ok(Session { joined, session_id, queue_url, state: rx, requests, task })
@@ -486,9 +493,10 @@ impl Session {
     /// A paused state from before the call never confirms, whether the mirror already held it
     /// or it was still on its way. To make sure of the second, the pause is not sent at once:
     ///
-    /// 1. a WebSocket Ping carrying a number of its own is written;
-    /// 2. the session waits for a Pong carrying that number (or a later pause's). Everything
-    ///    the receiver sent before that Pong has then been read, and is not counted;
+    /// 1. a WebSocket Ping carrying eight fresh random bytes is written;
+    /// 2. the session waits for a Pong carrying those bytes (or a later pause's). Everything
+    ///    the receiver sent before that Pong has then been read, and is not counted. A Pong
+    ///    carrying anything else releases nothing;
     /// 3. only then is the pause registered and written.
     ///
     /// All three steps share the one [`Options::command_timeout`]. On the one receiver measured
@@ -497,9 +505,11 @@ impl Session {
     /// then the result.
     ///
     /// A receiver that does not echo Ping payloads can never be paused through this method:
-    /// the outcome is [`Outcome::Unconfirmed`] at the timeout **and the pause was not sent**.
-    /// (That is the one case where `Unconfirmed` means "certainly had no effect".) None is
-    /// known, but only one receiver was measured.
+    /// if the connection stays open, the outcome is [`Outcome::Unconfirmed`] at the timeout
+    /// **and the pause was not sent**. (With [`Options::ping_timeout`] shorter than
+    /// [`Options::command_timeout`] the session may close as a ping timeout first, giving
+    /// [`Error::Closed`]; the pause was not sent then either.) None is known, but only one
+    /// receiver was measured, and two Pings written back to back were not.
     ///
     /// While a pause waits for its Pong, other commands are not held back: one issued just
     /// after it can reach the receiver first.
@@ -830,14 +840,18 @@ async fn write(ws: &mut Ws, message: Message, deadline: Instant, keepalive: Opti
 /// The task's terminal duties, run exactly once: from `end` on a normal exit, or from `Drop` when the
 /// task is aborted (by `detach`) or otherwise dropped. Lives as long as the task, so the watch sender
 /// drops when the task ends.
-struct Ending { state: watch::Sender<State>, pending: Tracker }
+struct Ending { state: watch::Sender<State>, pending: Tracker, held: VecDeque<Held> }
 
 impl Ending {
     /// Publishes `Closed(reason)` unless already closed, settles overdue commands by the rules
-    /// and every other pending command `Unconfirmed` (it may have reached the receiver).
+    /// and every other pending command `Unconfirmed` (it may have reached the receiver). A pause
+    /// still at the barrier was never written: overdue it is `Unconfirmed`, else its reply is
+    /// dropped and the caller returns `Err(Closed)`.
     fn end(&mut self, reason: CloseReason) {
         self.state.send_if_modified(|s| !matches!(s.connection, Connection::Closed(_)) && { s.connection = Connection::Closed(reason); true });
         self.pending.close(Instant::now());
+        expire(&mut self.held, Instant::now());
+        self.held.clear();
     }
 }
 
@@ -858,9 +872,8 @@ async fn run(mut ws: Ws, mut end: Ending, mut requests: mpsc::Receiver<Request>,
     let mut ping = tokio::time::interval_at(Instant::now() + options.ping_interval, options.ping_interval);
     // When the oldest ping still waiting for a pong was sent.
     let mut unanswered: Option<Instant> = None;
-    // Pauses waiting for their pong, oldest first, and the number the latest barrier ping carried.
-    let (mut held, mut seq) = (VecDeque::<Held>::new(), 0u64);
-    let pending = &mut end.pending;
+    // `held`: the pauses waiting for their pong, oldest first.
+    let (pending, held) = (&mut end.pending, &mut end.held);
     let (reason, finish) = 'run: loop {
         let deadline = pending.next_deadline().into_iter().chain(held.front().map(|h| h.deadline)).min();
         let keepalive = unanswered.map(|t| t + options.ping_timeout);
@@ -878,12 +891,13 @@ async fn run(mut ws: Ws, mut end: Ending, mut requests: mpsc::Receiver<Request>,
                 Some(Err(_)) | None => break (CloseReason::Transport, Finish::Drop),
                 Some(Ok(Message::Pong(payload))) => {
                     unanswered = None;
-                    // A barrier pong: it answers the ping numbered `upto`, so also every earlier one
-                    // (a receiver may answer only the latest ping, RFC 6455 §5.5.3). Never a number not sent.
-                    let upto = <[u8; 8]>::try_from(&payload[..]).map_or(0, u64::from_be_bytes).min(seq);
-                    expire(&mut held, Instant::now());
-                    let answered = held.partition_point(|h| h.seq <= upto);
-                    for h in held.drain(..answered) {
+                    // A pong carrying a held pause's payload answers that pause's ping, so also every
+                    // earlier one (a receiver may answer only its latest ping, RFC 6455 §5.5.3). Any
+                    // other pong releases nothing.
+                    let answered = held.iter().position(|h| h.payload[..] == payload[..]).map_or(0, |i| i + 1);
+                    for h in held.drain(..answered).collect::<Vec<_>>() {
+                        // An earlier write in this batch may have outlasted this one's deadline: never written late.
+                        if Instant::now() >= h.deadline { let _ = h.reply.send(Outcome::Unconfirmed); continue }
                         pending.insert(h.id, h.targets, h.deadline, h.reply);
                         if let Some(reason) = write(&mut ws, Message::text(h.command.to_json()), h.deadline, None).await { break 'run (reason, Finish::Drop) }
                     }
@@ -896,9 +910,9 @@ async fn run(mut ws: Ws, mut end: Ending, mut requests: mpsc::Receiver<Request>,
                     let deadline = Instant::now() + options.command_timeout;
                     let message = if barrier {
                         // Not registered and not written yet: only the barrier ping goes out now.
-                        seq += 1;
-                        held.push_back(Held { seq, id, command, targets, deadline, reply });
-                        Message::Ping(Bytes::copy_from_slice(&seq.to_be_bytes()))
+                        let payload = fresh();
+                        held.push_back(Held { payload, id, command, targets, deadline, reply });
+                        Message::Ping(Bytes::copy_from_slice(&payload))
                     } else {
                         // Registered before the write; a failed write leaves it to settle Unconfirmed below.
                         pending.insert(id, targets, deadline, reply);
@@ -908,22 +922,20 @@ async fn run(mut ws: Ws, mut end: Ending, mut requests: mpsc::Receiver<Request>,
                 }
                 Some(Request::Detach) | None => break (CloseReason::Detached, Finish::Handshake),
             },
-            _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => { pending.settle(Instant::now()); expire(&mut held, Instant::now()); }
+            _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => { pending.settle(Instant::now()); expire(held, Instant::now()); }
             _ = tokio::time::sleep_until(keepalive.unwrap_or_else(Instant::now)), if keepalive.is_some() => break (CloseReason::PingTimeout, Finish::Drop),
             _ = ping.tick() => {
                 // No later than `ping_timeout` from now: the keepalive deadline is the ping's own.
                 let keepalive = *unanswered.get_or_insert_with(Instant::now) + options.ping_timeout;
-                // While a pause waits at the barrier the keepalive carries the barrier's number: a receiver
-                // that answers only its latest ping still releases the pause.
-                let payload = if held.is_empty() { Bytes::from_static(&[0; 4]) } else { Bytes::copy_from_slice(&seq.to_be_bytes()) };
+                // While a pause waits at the barrier the keepalive carries the latest barrier payload: a
+                // receiver that answers only its latest ping still releases the pause.
+                let payload = held.back().map_or(Bytes::from_static(&[0; 4]), |h| Bytes::copy_from_slice(&h.payload));
                 if let Some(reason) = write(&mut ws, Message::Ping(payload), keepalive, Some(keepalive)).await { break (reason, Finish::Drop) }
             }
         }
     };
     end.end(reason);
-    // Queued commands, and pauses still at the barrier, were never sent: dropping their reply makes
-    // the caller return `Err(Closed)`.
-    drop(held);
+    // Queued commands were never sent: dropping their reply makes the caller return `Err(Closed)`.
     requests.close();
     while requests.try_recv().is_ok() {}
     match finish {
