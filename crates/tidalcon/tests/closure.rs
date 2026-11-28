@@ -125,7 +125,7 @@ async fn a_keepalive_pong_releases_a_pause_waiting_at_the_barrier() {
     let session = attach(&sim).await;
     sim.hold_pings(true);
     let answer_the_latest = async {
-        until(|| sim.held_pings() >= 2).await; // the barrier ping, then at least one keepalive
+        until(|| sim.held_pings() >= 3).await; // one barrier ping among them, so the last is a keepalive sent after it
         sim.hold_pings(false);
         sim.release_ping(sim.held_pings() - 1);
     };

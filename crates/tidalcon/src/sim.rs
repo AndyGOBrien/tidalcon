@@ -472,6 +472,8 @@ async fn handle(acceptor: TlsAcceptor, tcp: TcpStream, shared: &Arc<Shared>) {
                         shared.playback.lock().unwrap().record(&message);
                         if ws.send(Message::text(message.to_string())).await.is_err() { break }
                     }
+                    // The Pong goes out now: a later Pong of the test's own must not replace it.
+                    if ws.flush().await.is_err() { break }
                 }
                 Some(Ok(_)) => {}
                 Some(Err(_)) | None => break,
@@ -553,8 +555,8 @@ impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
         // Never woken again: stopped for good.
         if !this.shared.reading.load(Ordering::SeqCst) { return Poll::Pending }
         // Held Pings that were released come first; the waker lets `release_ping` wake this read.
-        this.ready.append(&mut this.shared.released.lock().unwrap());
         *this.shared.reader.lock().unwrap() = Some(cx.waker().clone());
+        this.ready.append(&mut this.shared.released.lock().unwrap());
         while this.ready.is_empty() {
             let mut chunk = [0; 8192];
             let mut raw = ReadBuf::new(&mut chunk);

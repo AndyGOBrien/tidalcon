@@ -309,7 +309,8 @@ impl Session { pub async fn play_tracks(&self, account: &Account, tracks: &[Trac
   - one deadline, `command_timeout` from the moment the task picks the pause up, covers the
     wait for the Pong, the write and the result;
   - no matching Pong by the deadline, the connection still open: `Unconfirmed`, and the pause
-    was never written; a pause is never written at or after its deadline;
+    was never written; the write of a pause is never begun at or after its deadline (one
+    already begun may finish late, as for any command: `Unconfirmed`, effect unknown);
   - the connection closes while the pause waits: `Err(Closed)`, never written (`Unconfirmed`
     if its deadline had already passed);
   - a keepalive ping sent while a pause waits carries the latest held payload, so it cannot displace

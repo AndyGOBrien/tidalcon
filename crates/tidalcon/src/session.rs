@@ -232,8 +232,8 @@ enum Request { Detach, Command { id: u64, command: Command, targets: Vec<Target>
 /// per ping) and registers and writes the command only when it reads a Pong carrying that payload, or
 /// the payload of a command held after it: everything the receiver sent before that Pong has then
 /// been read, so none of it can count for the command. This takes a Pong carrying a held payload to
-/// be an echo; a receiver cannot produce one by chance or from an earlier ping, because each payload
-/// is fresh. `deadline` is the command's one deadline.
+/// be an echo: each payload is fresh, so one from an earlier ping cannot match, and a chance match is
+/// about 1 in 2^64. `deadline` is the command's one deadline.
 struct Held { payload: [u8; 8], id: u64, command: Command, targets: Vec<Target>, deadline: Instant, reply: oneshot::Sender<Outcome> }
 
 /// Eight unpredictable bytes: the standard library's per-process random hash keys, a new pair per call.
@@ -848,9 +848,11 @@ impl Ending {
     /// still at the barrier was never written: overdue it is `Unconfirmed`, else its reply is
     /// dropped and the caller returns `Err(Closed)`.
     fn end(&mut self, reason: CloseReason) {
+        // One reading of the clock, taken before anything is settled, decides what was overdue.
+        let now = Instant::now();
         self.state.send_if_modified(|s| !matches!(s.connection, Connection::Closed(_)) && { s.connection = Connection::Closed(reason); true });
-        self.pending.close(Instant::now());
-        expire(&mut self.held, Instant::now());
+        self.pending.close(now);
+        expire(&mut self.held, now);
         self.held.clear();
     }
 }
@@ -895,8 +897,10 @@ async fn run(mut ws: Ws, mut end: Ending, mut requests: mpsc::Receiver<Request>,
                     // earlier one (a receiver may answer only its latest ping, RFC 6455 §5.5.3). Any
                     // other pong releases nothing.
                     let answered = held.iter().position(|h| h.payload[..] == payload[..]).map_or(0, |i| i + 1);
-                    for h in held.drain(..answered).collect::<Vec<_>>() {
-                        // An earlier write in this batch may have outlasted this one's deadline: never written late.
+                    // One at a time: a pause not yet reached stays held, so a close during an earlier write settles it as held.
+                    for _ in 0..answered {
+                        let Some(h) = held.pop_front() else { break };
+                        // An earlier write in this batch may have outlasted this one's deadline: its write is never begun late.
                         if Instant::now() >= h.deadline { let _ = h.reply.send(Outcome::Unconfirmed); continue }
                         pending.insert(h.id, h.targets, h.deadline, h.reply);
                         if let Some(reason) = write(&mut ws, Message::text(h.command.to_json()), h.deadline, None).await { break 'run (reason, Finish::Drop) }
