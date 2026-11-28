@@ -108,6 +108,18 @@ async fn result_without_state_is_acknowledged_at_the_timeout() {
     assert!(started.elapsed() >= TIMEOUT, "waited for the target until the timeout");
 }
 
+/// The receiver measured sends no device report after these commands: result 0 settles them at once.
+#[tokio::test]
+async fn volume_and_mute_settle_at_the_result() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let s = attach(&sim, Duration::from_secs(5)).await;
+    let second = Duration::from_secs(1);
+    sim.fault(Fault::NoState);
+    assert_eq!(tokio::time::timeout(second, s.set_volume(0.3)).await.expect("volume settled within 1 s").unwrap(), Outcome::Acknowledged);
+    sim.fault(Fault::NoState);
+    assert_eq!(tokio::time::timeout(second, s.set_mute(true)).await.expect("mute settled within 1 s").unwrap(), Outcome::Acknowledged);
+}
+
 /// The consumer contract of `pause`: a paused state already in the mirror is not evidence. Only a
 /// paused report received after the command was issued confirms it.
 #[tokio::test]
