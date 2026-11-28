@@ -89,7 +89,10 @@ Rules the implementation must keep (from the conformance checklist, protocol §1
 - `Confirmed` = result code 0 and a fresh state notification matching the intent
   (for play/pause: the player state; for volume/mute: the device status), in either
   order, within 15 s. Result 0 with no matching state by the deadline =
-  `Acknowledged`. No result by the deadline = `Unconfirmed`. Nonzero =
+  `Acknowledged`. Exception: volume/mute settle at the result — `Confirmed` only if the
+  device status was reported first, else `Acknowledged` at once. The one receiver measured
+  (WiiM, 2026-11-28, 8 of 8, paused and playing) sends no device report after these commands,
+  so `Acknowledged` is expected there; `state.device` shows only what the receiver reported. No result by the deadline = `Unconfirmed`. Nonzero =
   `Rejected(code)`. seek/next/previous have no single target state:
   result 0 = `Acknowledged`. Nothing is ever retried or replayed.
 - `notifySessionEnded` or socket loss sets `connection = Closed(reason)`; pending

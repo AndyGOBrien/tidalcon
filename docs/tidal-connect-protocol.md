@@ -776,7 +776,8 @@ while the app also changed level0/.14. No audible-mute conclusion. One malformed
 cleanup using `volume` instead of `level` returned0 without intended effect.
 Recommendation: distinguish ACK from fresh state and external effect. Range endpoints
 and uniform vendor mapping remain **[U]**. D features,
-Stage3 volume analysis.
+Stage3 volume analysis. A WiiM sends no device report after a controller's
+`setVolume`/`setMute` (§25).
 
 ### 9.4 Queue navigation and modes
 
@@ -2111,6 +2112,12 @@ other controller's reports for the 45 s watched. No dedicated takeover message w
 queue id (and the item) are what changed. The app did
 not change the volume, which stayed 0. Afterwards the app's pause was read as PAUSED on a fresh
 attach.
+
+**[O] No device report after `setVolume`/`setMute`.** Eight commands from this controller,
+`setVolume` and `setMute`, with the receiver paused and playing: each got `notifyRequestResult`
+code 0 7–47 ms after the write, and none was followed by `notifyDeviceStatusChanged` within 15 s.
+The change did apply: a later attach's snapshot showed it. The receiver does report a change made
+on the device itself. A controller cannot confirm these commands from state on this receiver.
 
 **[U]** In this series: a takeover by an app that was not already attached when it loaded (§11.4
 has one by the Windows app, seen from the Android side). Whether the app, on joining, would have resumed a paused foreign queue.

@@ -153,10 +153,11 @@ pub enum Fault {
     /// [`Outcome::Rejected`](crate::Outcome::Rejected); `0` behaves like [`Fault::NoState`].
     ResultCode(i64),
     /// Sends only result 0, and changes no state. The command settles as
-    /// [`Outcome::Acknowledged`](crate::Outcome::Acknowledged) at its timeout.
+    /// [`Outcome::Acknowledged`](crate::Outcome::Acknowledged) at its timeout (`set_volume` and
+    /// `set_mute` at the result).
     NoState,
     /// Sends result 0 before the state reports instead of among or after them. Still
-    /// `Confirmed`: order does not matter.
+    /// `Confirmed`, except for `set_volume` and `set_mute`, which settle `Acknowledged` at the result.
     ResultBeforeState,
     /// Sends the text `{not json` to the requester, then the normal reply. A controller must
     /// ignore it.

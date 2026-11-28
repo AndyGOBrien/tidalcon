@@ -91,9 +91,9 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// | --- | --- |
 /// | [`play`](Session::play) | player is playing |
 /// | [`pause`](Session::pause) | player is paused, by its latest report sent after the call began, when the result arrives or after |
-/// | [`set_volume`](Session::set_volume) | volume within 0.005 of the requested level |
-/// | [`set_mute`](Session::set_mute) | mute flag as requested |
-/// | [`play_track`](Session::play_track) | the requested track is current **and** the player is playing |
+/// | [`set_volume`](Session::set_volume) | volume within 0.005 of the requested level, reported **before** the result |
+/// | [`set_mute`](Session::set_mute) | mute flag as requested, reported **before** the result |
+/// | [`play_track`](Session::play_track) | the track's entry is current and **then** the player is playing |
 /// | [`play_tracks`](Session::play_tracks) | the start entry is current and **then** the player is playing |
 /// | [`seek`](Session::seek), [`next`](Session::next), [`previous`](Session::previous) | none: never better than `Acknowledged` |
 ///
@@ -477,6 +477,10 @@ impl Session {
     /// [`Outcome::Confirmed`] once the receiver reports that it is playing. To start something
     /// when nothing is loaded, use [`play_track`](Session::play_track).
     ///
+    /// An idle receiver answers result 0 and reports nothing, so the call waits the full
+    /// [`Options::command_timeout`] and returns [`Outcome::Acknowledged`]. Check [`State::player`]
+    /// first.
+    ///
     /// # Errors
     ///
     /// [`Error::Closed`] if the session has already ended.
@@ -487,6 +491,10 @@ impl Session {
     /// the latest player report it sent after this call began, up to that result or later within
     /// the timeout, showed paused. Unlike the other commands, a paused report that a later report
     /// contradicts before the result arrives does not count.
+    ///
+    /// Pausing a receiver that is already paused gets result 0 and usually no player report,
+    /// so the call waits the full [`Options::command_timeout`] and returns
+    /// [`Outcome::Acknowledged`]. Check [`State::player`] first.
     ///
     /// # The barrier
     ///
@@ -567,8 +575,16 @@ impl Session {
     /// Sets the receiver's volume to `level`, on a scale from `0.0` (lowest) to `1.0` (highest).
     ///
     /// This asks for the device's own volume, not a per-controller one. [`Outcome::Confirmed`]
-    /// once the receiver reports a level within 0.005 of the request. How a level maps to
+    /// if the receiver reports a level within 0.005 of the request. How a level maps to
     /// loudness is up to the device.
+    ///
+    /// The call settles when the result arrives: result 0 is [`Outcome::Confirmed`] only if the
+    /// receiver's device report came first, and [`Outcome::Acknowledged`] at once otherwise; it
+    /// never waits for a report after the result. The one receiver measured (a WiiM, 2026-11-28,
+    /// 8 commands of 8, paused and playing) sent no device report within 15 s of these commands,
+    /// so `Acknowledged` is the expected outcome there, though the change applied. [`State::device`]
+    /// shows the last status the receiver *reported*; a command does not update it. To show the
+    /// level you set, remember it until the next report or attach.
     ///
     /// # Errors
     ///
@@ -591,9 +607,13 @@ impl Session {
     }
     /// Asks the receiver to mute (`true`) or unmute (`false`).
     ///
-    /// [`Outcome::Confirmed`] once the receiver reports the requested mute flag. That the
+    /// [`Outcome::Confirmed`] if the receiver reports the requested mute flag. That the
     /// output actually goes silent, and that the volume level is kept, has not been verified on
     /// a real device.
+    ///
+    /// The call settles when the result arrives: result 0 is [`Outcome::Confirmed`] only if the
+    /// receiver's device report came first, and [`Outcome::Acknowledged`] at once otherwise. See
+    /// [`set_volume`](Session::set_volume) for what was measured, and for [`State::device`].
     ///
     /// # Errors
     ///

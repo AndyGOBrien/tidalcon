@@ -334,8 +334,8 @@ can briefly still belong to the previous track.
 | `pause()` | pauses | `Confirmed` |
 | `seek(position)` | jumps within the current track | `Acknowledged` |
 | `next()` / `previous()` | moves in the queue | `Acknowledged` |
-| `set_volume(level)` | sets device volume, `0.0` to `1.0` | `Confirmed` |
-| `set_mute(mute)` | sets the device's mute flag | `Confirmed` |
+| `set_volume(level)` | sets device volume, `0.0` to `1.0` | `Confirmed`; `Acknowledged` on the receiver measured |
+| `set_mute(mute)` | sets the device's mute flag | `Confirmed`; `Acknowledged` on the receiver measured |
 | `play_track(account, track)` | starts a new track ([section 9](#9-starting-a-track)) | `Confirmed` |
 | `play_tracks(account, tracks, start)` | starts a list of tracks; returns a `LoadReceipt` ([section 9](#9-starting-a-track)) | `Confirmed` |
 
@@ -373,6 +373,17 @@ Three rules follow from this design:
 2. **Do not blindly repeat an `Unconfirmed` command.** Repeating `next()` could skip two
    tracks. Look at the state, then decide.
 3. **The state is the truth.** Even a `Rejected` command was seen to change things on occasion.
+
+**Volume and mute settle at the result.** `set_volume` and `set_mute` return as soon as the result
+arrives: `Confirmed` if the device report came first, otherwise `Acknowledged` at once. The one
+receiver measured (a WiiM, 2026-11-28, 8 commands of 8, paused and playing) sent no device report
+after these commands, though the change applied, so expect `Acknowledged` there. `state().device`
+shows the last level the receiver *reported*; a command does not update it. To display the level
+you set, remember it until the next report or attach.
+
+**Pausing when already paused, or playing when idle.** Either gets result 0 and usually no player
+report, so the call waits the full command timeout and returns `Acknowledged`. Check
+`state().player` first.
    Show the user what the mirror says, not what you asked for.
 
 `Err(Error::Closed)` is different from all four outcomes: it means the session ended before
@@ -689,10 +700,10 @@ player reports yourself with `sim.broadcast(...)`.
 | `Fault` | The simulator | A command such as `play()` returns |
 | --- | --- | --- |
 | `NoResult` | reports the state, sends no result | `Unconfirmed`, at the command timeout |
-| `NoState` | sends result 0, reports no state | `Acknowledged`, at the command timeout |
+| `NoState` | sends result 0, reports no state | `Acknowledged`, at the command timeout (volume/mute: at once) |
 | `ResultCode(code)` | sends only that result code | `Rejected(code)` for a nonzero code |
 | `LateResult(delay)` | reports the state, sends result 0 after `delay` | `Confirmed` if in time, else `Unconfirmed` |
-| `ResultBeforeState` | sends result 0 first, then the state | `Confirmed` |
+| `ResultBeforeState` | sends result 0 first, then the state | `Confirmed` (volume/mute: `Acknowledged`) |
 | `MalformedJson` | sends broken JSON, then the normal reply | `Confirmed` |
 | `UnknownCommand` | sends an unknown message, then the normal reply | `Confirmed` |
 | `HeldResult` | sends nothing until `sim.release()`, then result 0 only | `Acknowledged` once released and timed out; `Unconfirmed` if not released in time |
