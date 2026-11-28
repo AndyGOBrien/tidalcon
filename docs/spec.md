@@ -298,7 +298,11 @@ impl Session { pub async fn play_tracks(&self, account: &Account, tracks: &[Trac
   or later within the timeout, the latest player report read since the command is paused. A
   paused state already mirrored never confirms, and neither does a paused report that a later
   report contradicts before the result (it used to). Frames arrive in the receiver's order, so
-  this says the receiver's own latest word, when it answered the pause, was "paused". Tests:
+  this says the latest player report the receiver had sent, when the result arrives or
+  afterwards, was "paused". Residual gap, documented on the method: a paused report sent just
+  before the call and read after it counts, so `paused (earlier) → result 0` with no playing
+  report between confirms. A pong barrier before the pause would close it; it was not added
+  because it needs the receiver to echo a ping payload, which was never measured. Tests:
   `a_stale_cached_paused_does_not_confirm_a_pause`,
   `a_pause_contradicted_before_its_result_is_not_confirmed`.
 - Not offered, because unmeasured: queue edits (only method and status of the official edits

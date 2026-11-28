@@ -201,16 +201,17 @@ impl fmt::Debug for LoadReceipt {
 ///   cannot confirm a pause.
 /// * `Started`: the entry reported current in the queue loaded, and after that a playing state.
 ///   `current` follows the media and queue reports, so a playing report that belongs to an earlier
-///   entry, or to a queue another controller loaded meanwhile, does not count.
-enum Target { Playing, Paused { held: bool }, Level(f64), Mute(bool), Media(String), Started { queue: String, entry: String, current: bool } }
+///   entry, or to a queue another controller loaded meanwhile, does not count. Once another queue
+///   is reported (`foreign`), the entry cannot become current until the loaded queue is reported again.
+enum Target { Playing, Paused { held: bool }, Level(f64), Mute(bool), Media(String), Started { queue: String, entry: String, foreign: bool, current: bool } }
 
 impl Target {
     fn met(&mut self, msg: &Incoming, answered: bool) -> bool {
         match (self, msg) {
             (Target::Paused { held }, Incoming::PlayerStatus(p)) => { *held = p.state == PlayerState::Paused; *held && answered }
             (Target::Paused { held }, _) => *held && answered,
-            (Target::Started { queue, current, .. }, Incoming::Queue(q)) => { *current &= q.queue_id == *queue; false }
-            (Target::Started { entry, current, .. }, Incoming::Media(m)) => { *current = m.item_id == *entry; false }
+            (Target::Started { queue, foreign, current, .. }, Incoming::Queue(q)) => { *foreign = q.queue_id != *queue; *current &= !*foreign; false }
+            (Target::Started { entry, foreign, current, .. }, Incoming::Media(m)) => { *current = !*foreign && m.item_id == *entry; false }
             (Target::Started { current, .. }, Incoming::PlayerStatus(p)) => *current && p.state == PlayerState::Playing,
             (Target::Playing, Incoming::PlayerStatus(p)) => p.state == PlayerState::Playing,
             (Target::Level(level), Incoming::Device(d)) => (d.level - *level).abs() <= 0.005,
@@ -473,9 +474,16 @@ impl Session {
     /// that a later report contradicts before the result arrives does not count.
     ///
     /// Reports and the result reach this controller in the order the receiver sent them, so
-    /// `Confirmed` says: when the receiver answered this pause, or afterwards, its own most
-    /// recent word was "paused". (On the one receiver measured, that report arrived 10 to 15 ms
-    /// after the command, just ahead of the result.)
+    /// `Confirmed` says: when the receiver answered this pause, or afterwards, the most recent
+    /// player report it had sent was "paused". (On the one receiver measured, that report
+    /// arrived 10 to 15 ms after the command, just ahead of the result.)
+    ///
+    /// One gap remains. "Read after the command was issued" is not "sent after it": a paused
+    /// report the receiver sent just before this call, still on its way, counts. If the receiver
+    /// then resumed and answered this pause with result 0 before reporting that it was playing,
+    /// the outcome would be `Confirmed` while it plays. That order was never observed, and every
+    /// measured pause reported paused ahead of its result, but nothing rules it out. Where a
+    /// wrong answer is costly, also require the [`State`] to still show paused a moment later.
     ///
     /// It does not say this command caused it: another controller's pause in the same window
     /// reads the same. Nor does it say the receiver stays paused: check [`State`] for what
@@ -648,12 +656,12 @@ impl Session {
     ///
     /// # What you get back
     ///
-    /// * **A receipt, whatever the receiver answered.** Once the load has been handed to the
-    ///   connection, the queue id and every entry id come back with the outcome: confirmed,
+    /// * **A receipt, whatever the receiver answered.** Once the session's task has begun
+    ///   writing the load, the queue id and every entry id come back with the outcome: confirmed,
     ///   acknowledged, refused ([`Outcome::Rejected`]) or unanswered ([`Outcome::Unconfirmed`],
-    ///   which is also what a connection lost while the load was pending gives). An unanswered
-    ///   load may still have started: read the [`State`] before loading again.
-    /// * **An error, and no ids**, if nothing was sent to the receiver: see Errors. With
+    ///   which is also what a failed write, or a connection lost while the load was pending,
+    ///   gives). An unanswered load may still have started: read the [`State`] before loading again.
+    /// * **An error, and no ids**, if the write of the load was never begun: see Errors. With
     ///   [`Error::Cloud`] or [`Error::Closed`] a queue may already exist at the queue service.
     ///   It is never loaded and this crate cannot delete it.
     /// * **Nothing, if you drop the future.** The queue may have been created, and a load already
@@ -680,7 +688,7 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// With any of these, nothing was sent to the receiver:
+    /// With any of these, the load was never written to the receiver:
     ///
     /// * [`Error::InvalidArgument`] if `tracks` is empty or longer than
     ///   [`MAX_TRACKS`](crate::MAX_TRACKS), if any track id or the access token is empty, if
@@ -706,7 +714,7 @@ impl Session {
     /// // Later: which track of the album is the receiver on?
     /// let state = session.state().borrow().clone();
     /// if let Some(index) = state.media.and_then(|m| receipt.index_of(&m.item_id)) {
-    ///     println!("playing {}", album[index].title);
+    ///     println!("current: {}", album[index].title);
     /// }
     /// # Ok(()) }
     /// ```
@@ -718,7 +726,7 @@ impl Session {
         let (queue_id, entry_ids) = cloud::create_queue(&self.queue_url, account, tracks).await?;
         let (access_token, queue_url, track_box, queue, item_id) = (account.access_token.clone(), self.queue_url.clone(), Box::new(track.clone()), queue_id.clone(), entry_ids[start.index].clone());
         let outcome = self.command(|request_id| Command::LoadCloudQueue { access_token, queue_url, queue_id: queue, item_id, track: track_box, position_ms, request_id },
-            vec![Target::Started { queue: queue_id.clone(), entry: entry_ids[start.index].clone(), current: false }]).await?;
+            vec![Target::Started { queue: queue_id.clone(), entry: entry_ids[start.index].clone(), foreign: false, current: false }]).await?;
         Ok(LoadReceipt { queue_id, entry_ids, outcome })
     }
 
@@ -969,7 +977,7 @@ mod tests {
         let ms = Duration::from_millis;
         let media = |item: &str| Incoming::Media(crate::Media { item_id: item.into(), media_id: "42".into(), title: None, artists: vec![], album: None, duration_ms: None, image_url: None });
         let queue = |id: &str| Incoming::Queue(crate::QueueRef { queue_id: id.into(), repeat_mode: "OFF".into(), shuffled: false });
-        let started = || Some(Target::Started { queue: "q".into(), entry: "e-1".into(), current: false });
+        let started = || Some(Target::Started { queue: "q".into(), entry: "e-1".into(), foreign: false, current: false });
         // The measured order: queue, entry, paused, buffering, result, entry again, playing.
         let (mut t, mut rx) = one(started(), t0);
         for (i, m) in [queue("q"), media("e-1"), player(PlayerState::Paused), player(PlayerState::Buffering), result(1, 0), media("e-1")].iter().enumerate() { t.incoming(m, t0 + ms(i as u64)); }
@@ -979,8 +987,15 @@ mod tests {
         // Another controller's queue arrives between the entry and the playing report.
         let (mut t, mut rx) = one(started(), t0);
         for (i, m) in [queue("q"), media("e-1"), result(1, 0), queue("theirs"), player(PlayerState::Playing)].iter().enumerate() { t.incoming(m, t0 + ms(i as u64)); }
-        t.settle(t0 + D);
-        assert_eq!(rx.try_recv(), Ok(Outcome::Acknowledged), "the playing report belongs to the other queue");
+        // A late repeat of the start entry's report does not make it current in their queue.
+        t.incoming(&media("e-1"), t0 + ms(5));
+        t.incoming(&player(PlayerState::Playing), t0 + ms(6));
+        assert!(rx.try_recv().is_err(), "the playing reports belong to the other queue");
+        // Only the loaded queue reported again, then the entry, then playing.
+        for (i, m) in [queue("q"), player(PlayerState::Playing), media("e-1")].iter().enumerate() { t.incoming(m, t0 + ms(7 + i as u64)); }
+        assert!(rx.try_recv().is_err(), "the entry was not reported again before that playing report");
+        t.incoming(&player(PlayerState::Playing), t0 + ms(10));
+        assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed));
     }
 
     /// `play_track`: result 0 plus the requested media id and PLAYING, in any order, each latched.

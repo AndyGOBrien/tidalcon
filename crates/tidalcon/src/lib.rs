@@ -174,8 +174,8 @@
 //!   track. The other commands are tested against the simulator only. Other receivers are
 //!   untested.
 //! * [`Session::play_tracks`] starts a list of at most [`MAX_TRACKS`] tracks, measured with
-//!   lists of three and five. A loaded queue cannot be edited: the edit requests were never
-//!   captured whole, so none is offered. What a track that cannot be played does to a list is
+//!   lists of three and five. This crate offers no way to edit a loaded queue: the official
+//!   apps' edit requests were never captured whole. What a track that cannot be played does to a list is
 //!   unknown. Shuffle, repeat and a choice of audio quality are not implemented. Whether
 //!   playback survives the access token expiring is unknown.
 //! * No automatic reconnect, and no way to end the receiver's session for everyone.
@@ -189,7 +189,7 @@
 //! `Debug` and `Display` output of this crate's types leaves out user ids, session ids and
 //! access tokens. One dependency does not: `tungstenite` logs complete WebSocket frames at
 //! `TRACE` level (and close frames at `DEBUG`) through the `log` crate, and those frames carry
-//! the user id and, for `play_track`, the access token.
+//! the user id and, for `play_track` and `play_tracks`, the access token.
 //!
 //! <div class="warning">
 //!

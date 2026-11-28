@@ -253,14 +253,15 @@ mod tests {
     #[tokio::test]
     async fn a_listing_that_is_not_the_list_sent_is_an_error() {
         let good = [item("e-1", json!("7")), item("e-2", json!("8")), item("e-3", json!("7"))];
+        let listed = |items: Value| json!({"items": items, "total": 3});
         let listings = [
-            json!({"items": good[..2]}),                                                        // short
-            json!({"items": [good[0], good[1], good[2], item("e-4", json!("7"))]}),             // long
-            json!({"items": [good[1], good[0], good[2]]}),                                      // reordered
-            json!({"items": [good[0], good[1], item("e-1", json!("7"))]}),                      // an id twice
-            json!({"items": [good[0], good[1], item("", json!("7"))]}),                         // an empty id
-            json!({"items": [good[0], good[1], {"media_id": "7"}]}),                            // no id
-            json!({"items": [good[0], good[1], item("e-3", json!(null))]}),                     // no track
+            listed(json!(good[..2])),                                                           // short
+            json!({"items": [good[0], good[1], good[2], item("e-4", json!("7"))], "total": 4}), // long
+            listed(json!([good[1], good[0], good[2]])),                                         // reordered
+            listed(json!([good[0], good[1], item("e-1", json!("7"))])),                         // an id twice
+            listed(json!([good[0], good[1], item("", json!("7"))])),                            // an empty id
+            listed(json!([good[0], good[1], {"media_id": "7"}])),                               // no id
+            listed(json!([good[0], good[1], item("e-3", json!(null))])),                        // no track
             json!({"items": good, "total": 4}),                                                 // more exist than were listed
             json!({"items": good}),                                                             // no count to check against
             json!({"items": good, "total": 3, "offset": 1}),                                    // not the first page

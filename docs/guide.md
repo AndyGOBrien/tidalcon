@@ -349,7 +349,7 @@ describing what arrived before the command timeout (15 seconds by default):
 | Outcome | What arrived | What it means for you |
 | --- | --- | --- |
 | `Confirmed` | result 0 **and** the state the command aims for | Done. |
-| `Acknowledged` | result 0 only | Accepted. The effect is not visible yet, or the command has no single state to aim for. |
+| `Acknowledged` | result 0, without the reports that would confirm it | Accepted. The effect is not visible yet, or the command has no single state to aim for. |
 | `Unconfirmed` | no result, or the connection closed | Unknown. It may have happened. |
 | `Rejected(code)` | a nonzero result code | Refused. `1002` means "not possible in the current state". |
 
@@ -496,7 +496,8 @@ async fn start_album(session: &Session, account: &Account, album: &[Track]) -> R
   the order you gave them; the receiver reports the entry it is playing in `Media::item_id`. A
   track listed twice has two entries, so map by entry, not by track id.
 - **A refused or unanswered load still returns the receipt**, with that outcome: the queue
-  exists at the queue service either way. An `Err` means nothing was sent to the receiver.
+  exists at the queue service either way. An `Err` means the load was never written to the
+  receiver.
 - **`Confirmed` means** result 0, the start entry reported as current in this queue, and after
   that a playing report.
 - **Dropping the future returns nothing**, but the queue may exist and a load already sent may
@@ -504,8 +505,9 @@ async fn start_album(session: &Session, account: &Account, album: &[Track]) -> R
 - **At a track boundary the player counters lag.** The receiver reports the new entry first,
   then for about two seconds `buffering` and `playing` reports that still carry the previous
   track's position and duration. Take the entry from `media`, and treat `player`'s position as
-  of uncertain ownership for those two seconds. A changed duration shows the counters have
-  caught up, but two neighbouring tracks of equal length give no such sign.
+  of uncertain ownership for those two seconds. A changed duration is a hint that the counters
+  have caught up, not proof: one measured boundary showed the new duration and then the old
+  counters again, and two neighbouring tracks of equal length give no sign at all.
 - **At the end of the list** the receiver reported `paused` near the end of the last track,
   the last entry still current, and nothing more in the 30 seconds watched. `next` on the last
   entry was accepted and changed nothing.

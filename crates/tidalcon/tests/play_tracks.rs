@@ -113,6 +113,7 @@ async fn playing_counts_only_after_the_start_entry_is_current() {
         (vec![media("e-1", "111"), media("e-9", "999"), player("PLAYING")], Outcome::Acknowledged),             // another entry took over
         (vec![media("e-3", "111"), player("PLAYING")], Outcome::Acknowledged),                                  // the same track, the other entry
         (vec![media("e-1", "111"), queue("theirs"), player("PLAYING")], Outcome::Acknowledged),                 // another controller's queue
+        (vec![media("e-1", "111"), queue("theirs"), media("e-1", "111"), player("PLAYING")], Outcome::Acknowledged), // and a late repeat of the entry
         (vec![media("e-1", "111"), player("BUFFERING"), player("PLAYING")], Outcome::Confirmed),
     ] {
         let (_q, sim, s) = setup(200).await;
@@ -177,9 +178,12 @@ async fn a_session_that_ends_during_queue_creation_loads_nothing() {
     let options = Options { command_timeout: TIMEOUT, queue_url: format!("{}/v1/queues", q.uri()), ..Options::default() };
     let s = Session::attach_with(sim.addr(), sim.pin(), USER, options).await.unwrap();
     let (account, one) = (account(), [track("111", 38)]);
-    let end = async { tokio::time::sleep(Duration::from_millis(50)).await; sim.end_session(); };
-    let (r, ()) = bounded(async { tokio::join!(s.play_tracks(&account, &one, Start::default()), end) }).await;
+    // `join!` polls the call first, so it is past its closed check and waiting on the POST
+    // (300 ms) when the session is ended; the close is observed long before the POST answers.
+    let end = async { sim.end_session(); wait_for(&s, |st| st.connection != tidalcon::Connection::Attached).await; q.received_requests().await.unwrap().len() };
+    let (r, listed_at_close) = bounded(async { tokio::join!(s.play_tracks(&account, &one, Start::default()), end) }).await;
     assert!(matches!(r, Err(Error::Closed)), "{r:?}");
+    assert!(listed_at_close < 2, "the session closed before the listing was fetched");
     assert_eq!(q.received_requests().await.unwrap().len(), 2, "the queue was created and listed");
     assert!(commands(&sim).is_empty(), "and never loaded");
 }
@@ -187,7 +191,11 @@ async fn a_session_that_ends_during_queue_creation_loads_nothing() {
 /// The connection is lost after the load was sent: the receipt comes back, unconfirmed, ids intact.
 #[tokio::test]
 async fn a_connection_lost_while_the_load_is_pending_returns_an_unconfirmed_receipt() {
-    let (_q, sim, s) = setup(200).await;
+    // A command timeout beyond the 5 s bound: only the lost connection can settle the load.
+    let q = queue_service(200).await;
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let options = Options { command_timeout: WAIT * 4, queue_url: format!("{}/v1/queues", q.uri()), ..Options::default() };
+    let s = Session::attach_with(sim.addr(), sim.pin(), USER, options).await.unwrap();
     sim.fault(Fault::HeldResult);
     let drop = async {
         bounded(async { while commands(&sim).is_empty() { tokio::time::sleep(Duration::from_millis(5)).await } }).await;
@@ -196,5 +204,5 @@ async fn a_connection_lost_while_the_load_is_pending_returns_an_unconfirmed_rece
     let (account, tracks) = (account(), tracks());
     let (receipt, ()) = bounded(async { tokio::join!(s.play_tracks(&account, &tracks, Start::default()), drop) }).await;
     let receipt = receipt.unwrap();
-    assert_eq!((receipt.outcome, receipt.queue_id.as_str(), receipt.entry_ids.len(), receipt.index_of("e-3")), (Outcome::Unconfirmed, "q-1", 3, Some(2)));
+    assert_eq!((receipt.outcome, receipt.queue_id.as_str(), receipt.entry_ids), (Outcome::Unconfirmed, "q-1", vec!["e-1".to_owned(), "e-2".to_owned(), "e-3".to_owned()]));
 }
