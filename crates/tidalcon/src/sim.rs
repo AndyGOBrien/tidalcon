@@ -237,6 +237,8 @@ struct Shared {
     outgoing: Mutex<Vec<Outgoing>>,
     /// Results withheld by `Fault::HeldResult`, with the requester's channel.
     held: Mutex<Vec<(Outgoing, Value)>>,
+    /// Set by `before_pong`.
+    before_pong: Mutex<Option<Value>>,
 }
 type Outgoing = mpsc::UnboundedSender<Out>;
 
@@ -287,7 +289,7 @@ impl SimReceiver {
         let addr = listener.local_addr().expect("bound address");
         let playback = Mutex::new(Playback { snapshot: config.snapshot.clone(), items: 1 });
         let shared = Arc::new(Shared { config, upgrade: AtomicBool::new(true), admit: AtomicBool::new(true), reading: AtomicBool::new(true), ignore_pings: AtomicBool::new(false), ignored_pings: AtomicUsize::new(0), fault: Mutex::default(), playback, received: Mutex::default(), upgrades: AtomicUsize::new(0), app_bytes: AtomicUsize::new(0),
-            finished: AtomicUsize::new(0), closes: AtomicUsize::new(0), outgoing: Mutex::default(), held: Mutex::default() });
+            finished: AtomicUsize::new(0), closes: AtomicUsize::new(0), outgoing: Mutex::default(), held: Mutex::default(), before_pong: Mutex::default() });
         let task = tokio::spawn(serve(listener, TlsAcceptor::from(Arc::new(tls)), shared.clone())).abort_handle();
         SimReceiver { addr, pin, shared, task }
     }
@@ -377,6 +379,14 @@ impl SimReceiver {
     /// Returns how many pings have been left unanswered because of
     /// [`ignore_pings`](SimReceiver::ignore_pings).
     pub fn ignored_pings(&self) -> usize { self.shared.ignored_pings.load(Ordering::SeqCst) }
+    /// Stages `message` (raw protocol JSON): the controller whose Ping the simulator reads next
+    /// is sent it just ahead of the Pong, once. Like [`broadcast`](SimReceiver::broadcast), a
+    /// state report also replaces its kind in the snapshot.
+    ///
+    /// This is the report a receiver sent before it read the Ping: a controller that uses a
+    /// Ping as a barrier (as [`Session::pause`](crate::Session::pause) does) reads it before the
+    /// Pong.
+    pub fn before_pong(&self, message: Value) { *self.shared.before_pong.lock().unwrap() = Some(message); }
     /// Sends a WebSocket Ping frame to every connected controller.
     pub fn ping(&self) { self.shared.post(|_| true, &[Out::Send(Message::Ping(Default::default()))]); }
     /// Cuts every controller connection without a Close frame, like a receiver losing power.
@@ -432,6 +442,14 @@ async fn handle(acceptor: TlsAcceptor, tcp: TcpStream, shared: &Arc<Shared>) {
                     on_message(shared, &me, &value);
                 }
                 Some(Ok(Message::Close(_))) => { shared.closes.fetch_add(1, Ordering::SeqCst); }
+                // tungstenite queued the Pong and writes it after the next message sent.
+                Some(Ok(Message::Ping(_))) => {
+                    let staged = shared.before_pong.lock().unwrap().take();
+                    if let Some(message) = staged {
+                        shared.playback.lock().unwrap().record(&message);
+                        if ws.send(Message::text(message.to_string())).await.is_err() { break }
+                    }
+                }
                 Some(Ok(_)) => {}
                 Some(Err(_)) | None => break,
             },

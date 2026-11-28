@@ -249,3 +249,58 @@ async fn close_settles_pending_and_refuses_later_commands() {
     assert!(matches!(bounded(s.play()).await, Err(Error::Closed)));
     assert_eq!(commands(&sim).len(), 1);
 }
+
+fn paused_report() -> Value { json!({"command": "notifyPlayerStatusChanged", "duration": 200000, "playerState": "PAUSED", "progress": 1000}) }
+
+/// The barrier: `pause` first sends a Ping of its own and writes the pause only once the Pong
+/// carrying that Ping's payload is read. With no Pong the pause is never written.
+#[tokio::test]
+async fn a_pause_is_not_written_until_its_ping_is_answered() {
+    let (sim, s) = setup().await;
+    sim.ignore_pings(true);
+    let started = Instant::now();
+    assert_eq!(bounded(s.pause()).await.unwrap(), Outcome::Unconfirmed);
+    assert!(started.elapsed() >= TIMEOUT, "the barrier waits out the command's one deadline");
+    assert_eq!(sim.ignored_pings(), 1, "one barrier ping");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(commands(&sim), Vec::<Value>::new(), "the pause was never written");
+    // The session is still usable: the next pause goes through.
+    sim.ignore_pings(false);
+    assert_eq!(bounded(s.pause()).await.unwrap(), Outcome::Confirmed);
+    assert_eq!(commands(&sim).len(), 1);
+}
+
+/// The gap the barrier closes: a paused report the receiver sent before it read this call's
+/// Ping is read before the pause is registered, so it cannot confirm it. Then: result 0 and no
+/// player report → not `Confirmed`.
+#[tokio::test]
+async fn a_paused_report_sent_before_the_barrier_pong_does_not_confirm() {
+    let (sim, s) = setup().await;
+    assert_eq!(bounded(s.play()).await.unwrap(), Outcome::Confirmed);
+    sim.before_pong(paused_report());
+    sim.fault(Fault::NoState);
+    assert_eq!(bounded(s.pause()).await.unwrap(), Outcome::Acknowledged, "the stale paused report does not count");
+    assert!(!playing(&s.state().borrow()), "the stale report was delivered ahead of the Pong, and mirrored");
+    assert_eq!(commands(&sim).last().unwrap()["command"], "pause");
+}
+
+/// A receiver may answer only the latest of several Pings (RFC 6455 §5.5.3): a Pong releases every
+/// pause whose Ping went out before the one it answers.
+#[tokio::test]
+async fn pauses_issued_together_all_settle() {
+    let (sim, s) = setup().await;
+    let (a, b, c) = bounded(async { tokio::join!(s.pause(), s.pause(), s.pause()) }).await;
+    assert_eq!([a.unwrap(), b.unwrap(), c.unwrap()], [Outcome::Confirmed; 3]);
+    assert_eq!(commands(&sim).len(), 3);
+}
+
+/// A pause waiting at the barrier when the connection closes was never written: `Err(Closed)`.
+#[tokio::test]
+async fn a_pause_held_at_the_barrier_when_the_connection_closes_is_an_error() {
+    let (sim, s) = setup().await;
+    sim.ignore_pings(true);
+    let closer = async { tokio::time::sleep(Duration::from_millis(50)).await; sim.drop_connections(); };
+    let (outcome, ()) = bounded(async { tokio::join!(s.pause(), closer) }).await;
+    assert!(matches!(outcome, Err(Error::Closed)), "{outcome:?}");
+    assert_eq!(commands(&sim), Vec::<Value>::new());
+}
