@@ -205,7 +205,7 @@ impl fmt::Debug for LoadReceipt {
 ///   `current` follows the media and queue reports, so a playing report that belongs to an earlier
 ///   entry, or to a queue another controller loaded meanwhile, does not count. Once another queue
 ///   is reported (`foreign`), the entry cannot become current until the loaded queue is reported again.
-enum Target { Playing, Paused { held: bool }, Level(f64), Mute(bool), Media(String), Started { queue: String, entry: String, foreign: bool, current: bool } }
+enum Target { Playing, Paused { held: bool }, Level(f64), Mute(bool), Started { queue: String, entry: String, foreign: bool, current: bool } }
 
 impl Target {
     fn met(&mut self, msg: &Incoming, answered: bool) -> bool {
@@ -218,7 +218,6 @@ impl Target {
             (Target::Playing, Incoming::PlayerStatus(p)) => p.state == PlayerState::Playing,
             (Target::Level(level), Incoming::Device(d)) => (d.level - *level).abs() <= 0.005,
             (Target::Mute(mute), Incoming::Device(d)) => d.mute == *mute,
-            (Target::Media(id), Incoming::Media(m)) => m.media_id == *id,
             _ => false,
         }
     }
@@ -613,10 +612,10 @@ impl Session {
     /// token expires has not been measured. The request always asks for TIDAL's highest audio
     /// quality; there is no option to choose another.
     ///
-    /// [`Outcome::Confirmed`] means that, before the timeout, the receiver returned result 0
-    /// and, at some point after the command was issued, reported this track as current and
-    /// reported a playing state, in any order. Each is remembered once seen, so the state can
-    /// already have moved on (to paused, say) when `Confirmed` is returned. Other controllers
+    /// [`Outcome::Confirmed`] means that, before the timeout, the receiver returned result 0,
+    /// reported this track's queue entry as current in the new queue and, after that, reported a
+    /// playing state. A playing report for whatever played before does not count. Once seen, the
+    /// state can already have moved on (to paused, say) when `Confirmed` is returned. Other controllers
     /// attached to the receiver, including the official apps, see the new track too.
     ///
     /// Each HTTP request to the queue service is bounded by 15 seconds, on top of
@@ -664,8 +663,8 @@ impl Session {
         if self.closed() { return Err(Error::Closed); }
         let (queue_id, mut item_ids) = cloud::create_queue(&self.queue_url, account, std::slice::from_ref(track)).await?;
         let (access_token, queue_url, track_box, item_id) = (account.access_token.clone(), self.queue_url.clone(), Box::new(track.clone()), item_ids.remove(0));
-        self.command(|request_id| Command::LoadCloudQueue { access_token, queue_url, queue_id, item_id, track: track_box, position_ms: 0, request_id },
-            vec![Target::Media(track.id.clone()), Target::Playing], false).await
+        let started = Target::Started { queue: queue_id.clone(), entry: item_id.clone(), foreign: false, current: false };
+        self.command(|request_id| Command::LoadCloudQueue { access_token, queue_url, queue_id, item_id, track: track_box, position_ms: 0, request_id }, vec![started], false).await
     }
 
     /// Starts playing a list of tracks, replacing whatever the receiver was playing. The
@@ -1061,31 +1060,6 @@ mod tests {
         assert!(rx.try_recv().is_err(), "the entry was not reported again before that playing report");
         t.incoming(&player(PlayerState::Playing), t0 + ms(10));
         assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed));
-    }
-
-    /// `play_track`: result 0 plus the requested media id and PLAYING, in any order, each latched.
-    #[test]
-    fn two_targets_need_both() {
-        let t0 = Instant::now();
-        let ms = Duration::from_millis;
-        let media = |id: &str| Incoming::Media(crate::Media { item_id: "i".into(), media_id: id.into(), title: None, artists: vec![], album: None, duration_ms: None, image_url: None });
-        let both = || vec![Target::Media("42".into()), Target::Playing];
-        let (reply, mut rx) = oneshot::channel();
-        let mut t = Tracker::default();
-        t.insert(1, both(), t0 + D, reply);
-        t.incoming(&player(PlayerState::Playing), t0 + ms(1));
-        t.incoming(&player(PlayerState::Paused), t0 + ms(2));
-        t.incoming(&result(1, 0), t0 + ms(3));
-        t.incoming(&media("7"), t0 + ms(4));
-        assert!(rx.try_recv().is_err(), "another media id");
-        t.incoming(&media("42"), t0 + ms(5));
-        assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed), "media last, PLAYING latched");
-        let (reply, mut rx) = oneshot::channel();
-        t.insert(2, both(), t0 + D, reply);
-        t.incoming(&media("42"), t0 + ms(1));
-        t.incoming(&result(2, 0), t0 + ms(2));
-        t.settle(t0 + D);
-        assert_eq!(rx.try_recv(), Ok(Outcome::Acknowledged), "media without PLAYING");
     }
 
     /// A write can stall past a deadline (the loop does not poll deadlines meanwhile): closing

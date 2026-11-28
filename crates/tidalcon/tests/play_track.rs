@@ -114,14 +114,14 @@ async fn faults_settle_by_the_rules() {
     assert_eq!(commands(&sim).iter().filter(|m| m["command"] == "loadCloudQueue").count(), 3, "each sent once");
 }
 
-/// Result 0 and PLAYING, but the receiver reports another track: not Confirmed.
+/// Result 0 and PLAYING, but the receiver reports another entry: not Confirmed.
 #[tokio::test]
-async fn a_different_media_id_is_only_acknowledged() {
+async fn a_different_entry_is_only_acknowledged() {
     let (_q, sim, s) = setup(200).await;
     sim.fault(Fault::NoState);
     let broadcast = async {
         bounded(async { while commands(&sim).is_empty() { tokio::time::sleep(Duration::from_millis(5)).await } }).await;
-        sim.broadcast(json!({"command": "notifyMediaChanged", "mediaInfo": {"itemId": "item-9", "mediaId": "999"}}));
+        sim.broadcast(json!({"command": "notifyMediaChanged", "mediaInfo": {"itemId": "item-8", "mediaId": "999"}}));
         sim.broadcast(json!({"command": "notifyPlayerStatusChanged", "duration": 1000, "playerState": "PLAYING", "progress": 0}));
     };
     let (account, track) = (account(), track());

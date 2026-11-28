@@ -213,9 +213,10 @@ impl Session { pub async fn play_track(&self, account: &Account, track: &Track) 
 // Options gains queue_url (default https://connectqueue.tidal.com/v1/queues); Error gains Cloud { status: Option<u16> }
 ```
 
-- `Confirmed` = result code 0 and, after the send, the mirror shows media for the requested
-  track id **and** player state PLAYING, in any order, within the command timeout. Result 0
-  without both = `Acknowledged`; no result = `Unconfirmed`; nonzero = `Rejected(code)`.
+- `Confirmed` = result code 0 and, after the send, the receiver reports the new queue entry
+  as current in the new queue **and, after that,** player state PLAYING, within the command
+  timeout (the rule `play_tracks` uses). A PLAYING report for what played before does not
+  count. Result 0 without both = `Acknowledged`; no result = `Unconfirmed`; nonzero = `Rejected(code)`.
 - A queue-service failure returns `Error::Cloud` before anything is sent to the receiver.
   The error carries only the HTTP status: never a body, URL, or token. Nothing is retried.
 - The access token never appears in `Debug`/`Display` output, errors, or logs.

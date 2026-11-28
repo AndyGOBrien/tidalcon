@@ -447,7 +447,8 @@ What happens:
    access token.
 2. It tells the receiver to load the queue. The receiver fetches the audio itself.
 3. `Confirmed` means that, within the timeout, the receiver returned result 0 **and** reported
-   the requested track as current **and** reported a playing state, in any order.
+   the new track as current in the new queue **and, after that,** reported a playing state. A
+   playing report for whatever played before does not count.
 
 Things to know:
 
