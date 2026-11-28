@@ -131,6 +131,29 @@ async fn a_different_media_id_is_only_acknowledged() {
     assert_eq!(state.media.unwrap().media_id, "999", "the contrary state was mirrored in time");
 }
 
+/// The receiver is already playing another item. A PLAYING report for that item after the load,
+/// then the new track reported current, which never starts: not Confirmed.
+#[tokio::test]
+async fn playing_before_the_new_track_is_current_does_not_count() {
+    let q = queue_service(200).await;
+    let mut config = SimConfig::default();
+    *config.snapshot.last_mut().unwrap() = json!({"command": "notifyPlayerStatusChanged", "duration": 200000, "playerState": "PLAYING", "progress": 1000});
+    let sim = SimReceiver::start(config).await;
+    let s = attach(&sim, &q).await;
+    sim.fault(Fault::NoState);
+    let broadcast = async {
+        bounded(async { while commands(&sim).is_empty() { tokio::time::sleep(Duration::from_millis(5)).await } }).await;
+        sim.broadcast(json!({"command": "notifyPlayerStatusChanged", "duration": 200000, "playerState": "PLAYING", "progress": 2000}));
+        sim.broadcast(json!({"command": "notifyQueueChanged", "queueInfo": {"maxAfterSize": 10, "maxBeforeSize": 10, "queueId": "q-1", "repeatMode": "OFF", "shuffled": false}}));
+        sim.broadcast(json!({"command": "notifyMediaChanged", "mediaInfo": {"itemId": "item-9", "mediaId": "424242"}}));
+    };
+    let (account, track) = (account(), track());
+    let (outcome, ()) = bounded(async { tokio::join!(s.play_track(&account, &track), broadcast) }).await;
+    assert_eq!(outcome.unwrap(), Outcome::Acknowledged);
+    let state = s.state().borrow().clone();
+    assert_eq!(state.media.unwrap().item_id, "item-9", "the new track was mirrored in time");
+}
+
 #[tokio::test]
 async fn closed_session_makes_no_request() {
     let (q, sim, s) = setup(200).await;
