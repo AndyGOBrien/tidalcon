@@ -251,7 +251,8 @@ impl Pending {
             Some(code) if code != 0 => Some(Outcome::Rejected(code)),
             Some(_) if !self.targeted => Some(Outcome::Acknowledged),
             Some(_) if self.unmet.is_empty() => Some(Outcome::Confirmed),
-            Some(_) if now >= self.deadline => Some(Outcome::Acknowledged),
+            // A device target is not waited for past the result: the receiver measured never reports it.
+            Some(_) if now >= self.deadline || self.unmet.iter().any(|t| matches!(t, Target::Level(_) | Target::Mute(_))) => Some(Outcome::Acknowledged),
             None if now >= self.deadline => Some(Outcome::Unconfirmed),
             _ => None,
         }
@@ -977,9 +978,12 @@ mod tests {
         t.incoming(&result(1, 0), t0 + ms(3));
         assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed), "latched");
         let (mut t, mut rx) = one(Some(Target::Level(0.3)), t0);
+        t.incoming(&Incoming::Device(DeviceStatus { level: 0.3, mute: false }), t0 + ms(1));
+        t.incoming(&result(1, 0), t0 + ms(2));
+        assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed), "device report first");
+        let (mut t, mut rx) = one(Some(Target::Level(0.3)), t0);
         t.incoming(&result(1, 0), t0 + ms(1));
-        t.incoming(&Incoming::Device(DeviceStatus { level: 0.3, mute: false }), t0 + ms(2));
-        assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed), "result first");
+        assert_eq!(rx.try_recv(), Ok(Outcome::Acknowledged), "a device target settles at the result");
         let (mut t, mut rx) = one(None, t0);
         t.incoming(&result(2, 0), t0 + ms(1));
         assert!(rx.try_recv().is_err(), "another id");
@@ -988,7 +992,7 @@ mod tests {
         let (mut t, mut rx) = one(Some(Target::Mute(true)), t0);
         t.incoming(&result(1, 1002), t0 + ms(1));
         assert_eq!(rx.try_recv(), Ok(Outcome::Rejected(1002)));
-        let (mut t, mut rx) = one(Some(Target::Mute(true)), t0);
+        let (mut t, mut rx) = one(Some(Target::Playing), t0);
         t.incoming(&result(1, 0), t0 + ms(1));
         assert_eq!(t.next_deadline(), Some(t0 + D));
         t.settle(t0 + D - ms(1));

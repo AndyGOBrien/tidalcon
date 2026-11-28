@@ -87,7 +87,7 @@ async fn result_before_state_is_still_confirmed() {
     sim.fault(Fault::ResultBeforeState);
     assert_eq!(bounded(s.play()).await.unwrap(), Outcome::Confirmed);
     sim.fault(Fault::ResultBeforeState);
-    assert_eq!(bounded(s.set_volume(0.8)).await.unwrap(), Outcome::Confirmed);
+    assert_eq!(bounded(s.set_volume(0.8)).await.unwrap(), Outcome::Acknowledged, "a device target settles at the result");
 }
 
 #[tokio::test]
