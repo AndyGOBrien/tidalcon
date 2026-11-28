@@ -2117,7 +2117,23 @@ attach.
 `setVolume` and `setMute`, with the receiver paused and playing: each got `notifyRequestResult`
 code 0 7–47 ms after the write, and none was followed by `notifyDeviceStatusChanged` within 15 s.
 The change did apply: a later attach's snapshot showed it. The receiver does report a change made
-on the device itself. A controller cannot confirm these commands from state on this receiver.
+on the device itself. These eight were sent by an instrumented scratch build of the revision before
+the volume/mute settle change, not by the library as released. In these trials, no state report
+confirmed any of the eight commands.
+
+**[O] A live pass of this library** (the build that settles volume and mute at the result,
+driven through a command-line client, one fresh connection per command, volume 0):
+
+| Command | Receiver before | Outcome |
+| --- | --- | --- |
+| `set_volume` ×1, `set_mute` ×2 | — | `Acknowledged`, returned without waiting (each run's total equal to the client's fixed ~5.4 s per-command overhead) |
+| `play` | paused | `Confirmed` |
+| `play_track` | playing another item | `Confirmed`; status 4 s later showed the new track playing |
+| `pause`, behind the pong barrier | playing | `Confirmed` |
+| `pause` | already paused | `Acknowledged`, after the full 15 s `command_timeout` |
+
+Still exercised against the simulator only: `play_tracks` as released, any nonzero result code
+reaching this crate, and two barrier pings written back to back.
 
 **[U]** In this series: a takeover by an app that was not already attached when it loaded (§11.4
 has one by the Windows app, seen from the Android side). Whether the app, on joining, would have resumed a paused foreign queue.

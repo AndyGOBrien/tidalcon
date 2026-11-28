@@ -94,7 +94,7 @@
 //!
 //! | Outcome | The receiver sent | Treat it as |
 //! | --- | --- | --- |
-//! | [`Confirmed`](Outcome::Confirmed) | result 0 and the state the command aims for | done |
+//! | [`Confirmed`](Outcome::Confirmed) | result 0 and the state the command aims for (for `set_volume` and `set_mute`, a matching device report read after the command was registered and before its own result) | done |
 //! | [`Acknowledged`](Outcome::Acknowledged) | result 0 only | accepted; watch the state |
 //! | [`Unconfirmed`](Outcome::Unconfirmed) | no result (or the connection closed) | unknown; it may still have happened |
 //! | [`Rejected(code)`](Outcome::Rejected) | a nonzero result code | refused; check the state anyway |
@@ -170,9 +170,10 @@
 //! guessing.
 //!
 //! * Verified against one receiver model (a WiiM streamer), alongside the official Android and
-//!   Windows apps, and only for discovery, enrollment, attaching, state, pause and starting a
-//!   track. The other commands are tested against the simulator only. Other receivers are
-//!   untested.
+//!   Windows apps, for discovery, enrollment, attaching, state, pause and starting a track; one
+//!   live pass (2026-11-28) also ran `play`, `set_volume` and `set_mute`. `seek`, `next`,
+//!   `previous` and `play_tracks` as released are tested against the simulator only. Other
+//!   receivers are untested.
 //! * [`Session::play_tracks`] starts a list of at most [`MAX_TRACKS`] tracks, measured with
 //!   lists of three and five. This crate offers no way to edit a loaded queue: the official
 //!   apps' edit requests were never captured whole. What a track that cannot be played does to a list is

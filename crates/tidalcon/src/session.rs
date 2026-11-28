@@ -91,8 +91,8 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// | --- | --- |
 /// | [`play`](Session::play) | player is playing |
 /// | [`pause`](Session::pause) | player is paused, by its latest report sent after the call began, when the result arrives or after |
-/// | [`set_volume`](Session::set_volume) | volume within 0.005 of the requested level, reported **before** the result |
-/// | [`set_mute`](Session::set_mute) | mute flag as requested, reported **before** the result |
+/// | [`set_volume`](Session::set_volume) | volume within 0.005 of the requested level, read after the command was registered and **before** its own result |
+/// | [`set_mute`](Session::set_mute) | mute flag as requested, read after the command was registered and **before** its own result |
 /// | [`play_track`](Session::play_track) | the track's entry is current and **then** the player is playing |
 /// | [`play_tracks`](Session::play_tracks) | the start entry is current and **then** the player is playing |
 /// | [`seek`](Session::seek), [`next`](Session::next), [`previous`](Session::previous) | none: never better than `Acknowledged` |
@@ -202,8 +202,9 @@ impl fmt::Debug for LoadReceipt {
 ///   receiver sent them, so a paused report from before the command that a later one contradicts
 ///   cannot confirm a pause.
 /// * `Started`: the entry reported current in the queue loaded, and after that a playing state.
-///   `current` follows the media and queue reports, so a playing report that belongs to an earlier
-///   entry, or to a queue another controller loaded meanwhile, does not count. Once another queue
+///   `current` follows the media and queue reports, so a playing report read before the entry,
+///   or after a queue another controller loaded meanwhile, does not count. This is a guarantee
+///   about report order only: a playing report carries no item id. Once another queue
 ///   is reported (`foreign`), the entry cannot become current until the loaded queue is reported again.
 enum Target { Playing, Paused { held: bool }, Level(f64), Mute(bool), Started { queue: String, entry: String, foreign: bool, current: bool } }
 
@@ -477,7 +478,8 @@ impl Session {
     /// [`Outcome::Confirmed`] once the receiver reports that it is playing. To start something
     /// when nothing is loaded, use [`play_track`](Session::play_track).
     ///
-    /// An idle receiver answers result 0 and reports nothing, so the call waits the full
+    /// When the receiver answers result 0 and sends no player report, as an idle receiver did in
+    /// both trials recorded (protocol reference §9.1), the call waits the full
     /// [`Options::command_timeout`] and returns [`Outcome::Acknowledged`]. Check [`State::player`]
     /// first.
     ///
@@ -492,9 +494,9 @@ impl Session {
     /// the timeout, showed paused. Unlike the other commands, a paused report that a later report
     /// contradicts before the result arrives does not count.
     ///
-    /// Pausing a receiver that is already paused gets result 0 and usually no player report,
-    /// so the call waits the full [`Options::command_timeout`] and returns
-    /// [`Outcome::Acknowledged`]. Check [`State::player`] first.
+    /// When the receiver answers result 0 and sends no player report, as an already paused WiiM
+    /// did in the one trial (2026-11-28), the call waits the full [`Options::command_timeout`]
+    /// and returns [`Outcome::Acknowledged`]. Check [`State::player`] first.
     ///
     /// # The barrier
     ///
@@ -578,11 +580,11 @@ impl Session {
     /// if the receiver reports a level within 0.005 of the request. How a level maps to
     /// loudness is up to the device.
     ///
-    /// The call settles when the result arrives: result 0 is [`Outcome::Confirmed`] only if the
-    /// receiver's device report came first, and [`Outcome::Acknowledged`] at once otherwise; it
-    /// never waits for a report after the result. The one receiver measured (a WiiM, 2026-11-28,
-    /// 8 commands of 8, paused and playing) sent no device report within 15 s of these commands,
-    /// so `Acknowledged` is the expected outcome there, though the change applied. [`State::device`]
+    /// The call settles when its result arrives: [`Outcome::Confirmed`] is result 0 and a matching device report read after the command was registered and before its own result;
+    /// result 0 without one is [`Outcome::Acknowledged`] at once. It never waits for a report
+    /// after the result. In trials on one receiver (a WiiM, 2026-11-28: 8 commands, paused and
+    /// playing) no device report arrived within 15 s of these commands, though the change applied,
+    /// so expect `Acknowledged` there. [`State::device`]
     /// shows the last status the receiver *reported*; a command does not update it. To show the
     /// level you set, remember it until the next report or attach.
     ///
@@ -611,8 +613,8 @@ impl Session {
     /// output actually goes silent, and that the volume level is kept, has not been verified on
     /// a real device.
     ///
-    /// The call settles when the result arrives: result 0 is [`Outcome::Confirmed`] only if the
-    /// receiver's device report came first, and [`Outcome::Acknowledged`] at once otherwise. See
+    /// The call settles when its result arrives: [`Outcome::Confirmed`] is result 0 and a matching device report read after the command was registered and before its own result;
+    /// result 0 without one is [`Outcome::Acknowledged`] at once. See
     /// [`set_volume`](Session::set_volume) for what was measured, and for [`State::device`].
     ///
     /// # Errors
@@ -635,7 +637,8 @@ impl Session {
     ///
     /// [`Outcome::Confirmed`] means that, before the timeout, the receiver returned result 0,
     /// reported this track's queue entry as current in the new queue and, after that, reported a
-    /// playing state. A playing report for whatever played before does not count. Once seen, the
+    /// playing state. A playing report read before the matching entry does not count; that is a
+    /// guarantee about the order of reports, since a playing report names no item. Once seen, the
     /// state can already have moved on (to paused, say) when `Confirmed` is returned. Other controllers
     /// attached to the receiver, including the official apps, see the new track too.
     ///
