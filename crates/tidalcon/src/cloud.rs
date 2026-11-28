@@ -71,12 +71,13 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 
 const fn cloud(status: Option<u16>) -> Error { Error::Cloud { status } }
 
-/// Step 1's request body. `source_type` must be a value the official Android app knows, or that app
-/// cannot display the queue when it joins (measured 2026-11-11: it rejects `TRACK`; `tidalConnect` works).
-fn queue_body(track: &Track) -> Value {
-    json!({"items": [{"media_id": track.id, "type": "track",
-        "properties": {"active": "false", "original_order": "0", "source_id": track.id, "source_type": "tidalConnect"}}],
-        "properties": {"position": 0}, "repeat_mode": "off", "shuffled": false})
+/// Step 1's request body: one item per track, in order. `source_type` must be a value the official
+/// Android app knows, or that app cannot display the queue when it joins (measured 2026-11-11: it
+/// rejects `TRACK`; `tidalConnect` works).
+fn queue_body(tracks: &[Track]) -> Value {
+    let items: Vec<Value> = tracks.iter().enumerate().map(|(i, t)| json!({"media_id": t.id, "type": "track",
+        "properties": {"active": "false", "original_order": i.to_string(), "source_id": t.id, "source_type": "tidalConnect"}})).collect();
+    json!({"items": items, "properties": {"position": 0}, "repeat_mode": "off", "shuffled": false})
 }
 
 /// rustls with the crate's provider (never the process default) and the platform's roots;
@@ -94,18 +95,33 @@ async fn fetch(request: reqwest::RequestBuilder, account: &Account) -> Result<Va
     response.json().await.map_err(|_| cloud(None))
 }
 
-/// Creates a one-track cloud queue (steps 1 and 2); returns `(queue id, item id)`.
-pub(crate) async fn create_queue(queue_url: &str, account: &Account, track: &Track) -> Result<(String, String), Error> {
+/// The most tracks one queue is created with: one page of the item listing (see
+/// [`Session::play_tracks`](crate::Session::play_tracks)).
+pub const MAX_TRACKS: usize = 100;
+
+/// Creates a cloud queue of `tracks` (steps 1 and 2); returns the queue id and one item id per
+/// track, in the order of `tracks`. A listing that is not exactly the tracks sent, in order, each
+/// under its own item id, with a `total` that agrees, is an error: the caller is never handed a
+/// partial or reordered queue. Items are matched to tracks by the listing's order (the order sent,
+/// in every measured reply); two entries of the same track cannot be told apart any other way.
+pub(crate) async fn create_queue(queue_url: &str, account: &Account, tracks: &[Track]) -> Result<(String, Vec<String>), Error> {
     let client = client()?;
     let query = [("countryCode", account.country_code.as_str()), ("locale", "en_US"), ("deviceType", "DESKTOP")];
     let mut url = Url::parse_with_params(queue_url, query).map_err(|_| cloud(None))?;
-    let created = fetch(client.post(url.clone()).json(&queue_body(track)), account).await?;
-    let queue_id = created.get("id").and_then(Value::as_str).ok_or(cloud(None))?;
+    let created = fetch(client.post(url.clone()).json(&queue_body(tracks)), account).await?;
+    let queue_id = created.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()).ok_or(cloud(None))?;
     url.path_segments_mut().ok().ok_or(cloud(None))?.pop_if_empty().push(queue_id).push("items");
     url.query_pairs_mut().append_pair("offset", "0").append_pair("limit", "100");
     let items = fetch(client.get(url), account).await?;
-    let item_id = items.get("items").and_then(|i| i.get(0)?.get("id")?.as_str()).ok_or(cloud(None))?;
-    Ok((queue_id.to_owned(), item_id.to_owned()))
+    let listed = items.get("items").and_then(Value::as_array).ok_or(cloud(None))?;
+    // `media_id` is accepted as a string or as a number.
+    let same = |item: &Value, track: &Track| item.get("media_id").is_some_and(|m| m.as_str() == Some(&track.id) || m.as_u64().is_some_and(|n| n.to_string() == track.id));
+    let ids: Vec<String> = listed.iter().filter_map(|i| i.get("id")?.as_str().filter(|id| !id.is_empty()).map(str::to_owned)).collect();
+    let distinct = ids.iter().collect::<std::collections::HashSet<_>>().len() == ids.len();
+    // One page must be the whole queue: the service's own count has to agree, and the page must start at 0.
+    let whole = items.get("total").and_then(Value::as_u64) == Some(tracks.len() as u64) && items.get("offset").is_none_or(|o| o.as_u64() == Some(0));
+    if ids.len() != tracks.len() || listed.len() != tracks.len() || !distinct || !whole || !listed.iter().zip(tracks).all(|(i, t)| same(i, t)) { return Err(cloud(None)); }
+    Ok((queue_id.to_owned(), ids))
 }
 
 #[cfg(test)]
@@ -125,7 +141,7 @@ mod tests {
 
     #[test]
     fn queue_body_is_the_observed_shape() {
-        assert_eq!(queue_body(&track()), json!({"items": [{"media_id": "42", "type": "track",
+        assert_eq!(queue_body(&[track()]), json!({"items": [{"media_id": "42", "type": "track",
             "properties": {"active": "false", "original_order": "0", "source_id": "42", "source_type": "tidalConnect"}}],
             "properties": {"position": 0}, "repeat_mode": "off", "shuffled": false}));
     }
@@ -135,7 +151,7 @@ mod tests {
         let s = MockServer::start().await;
         let common = |m: wiremock::MockBuilder| m.and(query_param("countryCode", "NL")).and(query_param("locale", "en_US")).and(query_param("deviceType", "DESKTOP"))
             .and(header("authorization", format!("Bearer {}", account().access_token))).and(header("accept", "application/json"));
-        common(Mock::given(method("POST")).and(path("/v1/queues"))).and(header("content-type", "application/json")).and(body_json(queue_body(&track())))
+        common(Mock::given(method("POST")).and(path("/v1/queues"))).and(header("content-type", "application/json")).and(body_json(queue_body(&[track()])))
             .respond_with(created).expect(1).mount(&s).await;
         common(Mock::given(method("GET")).and(path("/v1/queues/q-1/items"))).and(query_param("offset", "0")).and(query_param("limit", "100"))
             .respond_with(items).mount(&s).await;
@@ -145,16 +161,16 @@ mod tests {
     fn ok(v: Value) -> ResponseTemplate { ResponseTemplate::new(200).set_body_json(v) }
     fn items() -> ResponseTemplate { ok(json!({"items": [{"id": "item-9", "media_id": "42", "type": "track", "properties": {}}], "offset": 0, "limit": 100, "total": 1})) }
 
-    async fn run(s: &MockServer) -> Result<(String, String), Error> { create_queue(&format!("{}/v1/queues", s.uri()), &account(), &track()).await }
+    async fn run(s: &MockServer) -> Result<(String, Vec<String>), Error> { create_queue(&format!("{}/v1/queues", s.uri()), &account(), &[track()]).await }
 
     #[tokio::test]
     async fn creates_queue_and_returns_both_ids() {
         let s = server(ok(json!({"id": "q-1"})), items()).await;
-        assert_eq!(run(&s).await.unwrap(), ("q-1".to_owned(), "item-9".to_owned()));
+        assert_eq!(run(&s).await.unwrap(), ("q-1".to_owned(), vec!["item-9".to_owned()]));
         assert_eq!(s.received_requests().await.unwrap().len(), 2);
     }
 
-    fn assert_cloud(r: Result<(String, String), Error>, status: Option<u16>) {
+    fn assert_cloud(r: Result<(String, Vec<String>), Error>, status: Option<u16>) {
         let e = r.unwrap_err();
         assert!(matches!(e, Error::Cloud { status: s } if s == status), "{e:?}");
         let token = account().access_token;
@@ -175,7 +191,7 @@ mod tests {
     async fn bad_payloads_have_no_status() {
         let malformed = ResponseTemplate::new(200).set_body_string("{not json");
         for (created, items) in [(malformed.clone(), items()), (ok(json!({"id": 5})), items()), (ok(json!({})), items()),
-            (ok(json!({"id": "q-1"})), malformed), (ok(json!({"id": "q-1"})), ok(json!({"items": []}))), (ok(json!({"id": "q-1"})), ok(json!({"items": [{}]})))] {
+            (ok(json!({"id": ""})), items()), (ok(json!({"id": "q-1"})), malformed), (ok(json!({"id": "q-1"})), ok(json!({"items": []}))), (ok(json!({"id": "q-1"})), ok(json!({"items": [{}]})))] {
             let s = server(created, items).await;
             assert_cloud(run(&s).await, None);
         }
@@ -186,8 +202,8 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1/queues", l.local_addr().unwrap());
         drop(l);
-        assert_cloud(create_queue(&url, &account(), &track()).await, None);
-        assert_cloud(create_queue("not a url", &account(), &track()).await, None);
+        assert_cloud(create_queue(&url, &account(), &[track()]).await, None);
+        assert_cloud(create_queue("not a url", &account(), &[track()]).await, None);
     }
 
     #[tokio::test]
@@ -196,7 +212,7 @@ mod tests {
         Mock::given(method("POST")).respond_with(ok(json!({"id": "q-1"}))).mount(&s).await;
         Mock::given(method("GET")).respond_with(items()).mount(&s).await;
         let bad = Account { access_token: "bad\ntoken".into(), country_code: "NL".into() };
-        assert!(matches!(create_queue(&format!("{}/v1/queues", s.uri()), &bad, &track()).await, Err(Error::Cloud { status: None })));
+        assert!(matches!(create_queue(&format!("{}/v1/queues", s.uri()), &bad, &[track()]).await, Err(Error::Cloud { status: None })));
         assert!(s.received_requests().await.unwrap().is_empty());
     }
 
@@ -208,9 +224,53 @@ mod tests {
         let url = format!("http://{}/v1/queues", l.local_addr().unwrap());
         let accept = l.try_clone().unwrap();
         let first = std::thread::spawn(move || { let (mut c, _) = accept.accept().unwrap(); let _ = c.read(&mut [0; 4096]); });
-        assert_cloud(create_queue(&url, &account(), &track()).await, None);
+        assert_cloud(create_queue(&url, &account(), &[track()]).await, None);
         first.join().unwrap();
         l.set_nonblocking(true).unwrap();
         assert_eq!(l.accept().map(|_| ()).unwrap_err().kind(), std::io::ErrorKind::WouldBlock, "a second connection arrived");
+    }
+
+    fn three() -> Vec<Track> { ["7", "8", "7"].map(|id| Track { id: id.into(), ..track() }).to_vec() }
+    fn item(id: &str, media: Value) -> Value { json!({"id": id, "media_id": media, "type": "track", "properties": {}}) }
+
+    /// A list, one track twice: one item per track with `original_order` counting up, and the
+    /// entry ids back in the order sent.
+    #[tokio::test]
+    async fn a_list_is_sent_in_order_and_every_entry_id_returned() {
+        let body = queue_body(&three());
+        let order: Vec<_> = body["items"].as_array().unwrap().iter().map(|i| (i["media_id"].clone(), i["properties"]["original_order"].clone(), i["properties"]["source_id"].clone())).collect();
+        assert_eq!(order, [(json!("7"), json!("0"), json!("7")), (json!("8"), json!("1"), json!("8")), (json!("7"), json!("2"), json!("7"))]);
+        let s = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/v1/queues")).and(body_json(body)).respond_with(ok(json!({"id": "q-1"}))).expect(1).mount(&s).await;
+        // The second `media_id` is a number: accepted as the same track.
+        Mock::given(method("GET")).and(path("/v1/queues/q-1/items")).and(query_param("offset", "0")).and(query_param("limit", "100"))
+            .respond_with(ok(json!({"items": [item("e-1", json!("7")), item("e-2", json!(8)), item("e-3", json!("7"))], "offset": 0, "limit": 100, "total": 3}))).mount(&s).await;
+        let got = create_queue(&format!("{}/v1/queues", s.uri()), &account(), &three()).await.unwrap();
+        assert_eq!(got, ("q-1".to_owned(), vec!["e-1".to_owned(), "e-2".to_owned(), "e-3".to_owned()]));
+    }
+
+    /// Anything but exactly the tracks sent, in order, each under its own id, is refused.
+    #[tokio::test]
+    async fn a_listing_that_is_not_the_list_sent_is_an_error() {
+        let good = [item("e-1", json!("7")), item("e-2", json!("8")), item("e-3", json!("7"))];
+        let listed = |items: Value| json!({"items": items, "total": 3});
+        let listings = [
+            listed(json!(good[..2])),                                                           // short
+            json!({"items": [good[0], good[1], good[2], item("e-4", json!("7"))], "total": 4}), // long
+            listed(json!([good[1], good[0], good[2]])),                                         // reordered
+            listed(json!([good[0], good[1], item("e-1", json!("7"))])),                         // an id twice
+            listed(json!([good[0], good[1], item("", json!("7"))])),                            // an empty id
+            listed(json!([good[0], good[1], {"media_id": "7"}])),                               // no id
+            listed(json!([good[0], good[1], item("e-3", json!(null))])),                        // no track
+            json!({"items": good, "total": 4}),                                                 // more exist than were listed
+            json!({"items": good}),                                                             // no count to check against
+            json!({"items": good, "total": 3, "offset": 1}),                                    // not the first page
+        ];
+        for listing in listings {
+            let s = MockServer::start().await;
+            Mock::given(method("POST")).respond_with(ok(json!({"id": "q-1"}))).mount(&s).await;
+            Mock::given(method("GET")).respond_with(ok(listing.clone())).mount(&s).await;
+            assert_cloud(create_queue(&format!("{}/v1/queues", s.uri()), &account(), &three()).await, None);
+        }
     }
 }

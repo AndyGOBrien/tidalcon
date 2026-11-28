@@ -216,7 +216,8 @@ impl Playback {
                 reported["repeatMode"] = "OFF".into();
                 let queue = json!({"command": "notifyQueueChanged", "queueInfo": reported});
                 player["duration"] = info["metadata"]["duration"].as_u64().unwrap_or(0).into();
-                player["progress"] = 0.into();
+                // The receiver starts where the load says (measured 2026-11-28).
+                player["progress"] = command.get("position").and_then(Value::as_u64).unwrap_or(0).into();
                 player["playerState"] = "BUFFERING".into();
                 let buffering = player.clone();
                 player["playerState"] = "PLAYING".into();

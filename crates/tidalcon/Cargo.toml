@@ -62,3 +62,8 @@ required-features = ["sim"]
 name = "play_track"
 path = "tests/play_track.rs"
 required-features = ["sim"]
+
+[[test]]
+name = "play_tracks"
+path = "tests/play_tracks.rs"
+required-features = ["sim"]

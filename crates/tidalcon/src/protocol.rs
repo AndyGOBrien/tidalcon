@@ -82,6 +82,8 @@ pub enum Command {
         /// The track that item refers to, with the metadata the receiver shows until it has
         /// fetched its own.
         track: Box<Track>,
+        /// Where in that track playback starts, in milliseconds.
+        position_ms: u64,
         /// Echoed in the result.
         request_id: u64,
     },
@@ -113,7 +115,7 @@ impl Command {
             Command::Seek { position_ms, request_id } => json!({"command": "seek", "position": position_ms, "requestId": request_id}),
             Command::SetVolume { level, request_id } => json!({"command": "setVolume", "level": level, "requestId": request_id}),
             Command::SetMute { mute, request_id } => json!({"command": "setMute", "mute": mute, "requestId": request_id}),
-            Command::LoadCloudQueue { ref access_token, ref queue_url, ref queue_id, ref item_id, ref track, request_id } => {
+            Command::LoadCloudQueue { ref access_token, ref queue_url, ref queue_id, ref item_id, ref track, position_ms, request_id } => {
                 let bearer = format!("Bearer {access_token}");
                 json!({"autoplay": true, "command": "loadCloudQueue",
                     "contentServerInfo": {"authInfo": {"headerAuth": bearer, "oauthServerInfo": {
@@ -123,7 +125,7 @@ impl Command {
                         "queryParameters": {"audioquality": "HI_RES_LOSSLESS"}, "serverUrl": "https://api.tidal.com/v1"},
                     "currentMediaInfo": {"itemId": item_id, "mediaId": track.id, "mediaType": 0, "metadata": {"albumTitle": track.album,
                         "artists": track.artists, "duration": u64::try_from(track.duration.as_millis()).unwrap_or(u64::MAX), "title": track.title}},
-                    "position": 0,
+                    "position": position_ms,
                     "queueInfo": {"maxAfterSize": 10, "maxBeforeSize": 10, "queueId": queue_id, "repeatMode": "off", "shuffled": false},
                     "queueServerInfo": {"authInfo": {"headerAuth": bearer}, "serverUrl": queue_url},
                     "requestId": request_id})
@@ -421,7 +423,7 @@ mod tests {
     fn load() -> Command {
         let track = crate::Track { id: "42".into(), title: "Title".into(), artists: vec!["A".into(), "B".into()], album: "Album".into(), duration: std::time::Duration::from_millis(366000) };
         Command::LoadCloudQueue { access_token: format!("fake-token-{}", 4711), queue_url: "https://q.example/v1/queues".into(),
-            queue_id: "q-1".into(), item_id: "item-9".into(), track: Box::new(track), request_id: 3 }
+            queue_id: "q-1".into(), item_id: "item-9".into(), track: Box::new(track), position_ms: 0, request_id: 3 }
     }
 
     #[test]

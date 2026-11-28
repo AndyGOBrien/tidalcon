@@ -88,15 +88,18 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// | Command | Target state |
 /// | --- | --- |
 /// | [`play`](Session::play) | player is playing |
-/// | [`pause`](Session::pause) | player is paused |
+/// | [`pause`](Session::pause) | player is paused, by its latest report, when the result arrives or after |
 /// | [`set_volume`](Session::set_volume) | volume within 0.005 of the requested level |
 /// | [`set_mute`](Session::set_mute) | mute flag as requested |
 /// | [`play_track`](Session::play_track) | the requested track is current **and** the player is playing |
+/// | [`play_tracks`](Session::play_tracks) | the start entry is current and **then** the player is playing |
 /// | [`seek`](Session::seek), [`next`](Session::next), [`previous`](Session::previous) | none: never better than `Acknowledged` |
 ///
 /// Only state reported after the command was issued counts; what the mirror already showed
 /// does not. The report is not tied to the command, though: if another controller causes the
-/// target state in the same window, that counts too.
+/// target state in the same window, that counts too. A target state is remembered once seen,
+/// even if the state moves on before the result arrives; [`pause`](Session::pause) and
+/// [`play_tracks`](Session::play_tracks) are stricter, as their own documentation says.
 ///
 /// # Examples
 ///
@@ -130,14 +133,87 @@ pub enum Outcome {
     Rejected(i64),
 }
 
+/// Where [`Session::play_tracks`] starts. Two different things, and neither is an entry id:
+/// `index` counts into the list of tracks given, and `position` is time within that track.
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Duration;
+///
+/// // The third track, a minute and a half in.
+/// let start = tidalcon::Start { index: 2, position: Duration::from_secs(90) };
+/// assert_eq!(tidalcon::Start::default(), tidalcon::Start { index: 0, position: Duration::ZERO });
+/// # let _ = start;
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Start {
+    /// Which of the tracks to start at, counted from 0.
+    pub index: usize,
+    /// How far into that track to start. Sent as whole milliseconds. A position beyond the
+    /// track's length has not been measured.
+    pub position: Duration,
+}
+
+/// What [`Session::play_tracks`] created, and how the receiver answered.
+///
+/// The ids are private to the account: `Debug` output shows only how many entries there are.
+///
+/// # Examples
+///
+/// ```
+/// use tidalcon::{LoadReceipt, Outcome};
+///
+/// let receipt = LoadReceipt { queue_id: "q".into(), entry_ids: vec!["a".into(), "b".into()], outcome: Outcome::Confirmed };
+/// assert_eq!(receipt.index_of("b"), Some(1));
+/// assert_eq!(receipt.index_of("someone else's"), None);
+/// assert!(!format!("{receipt:?}").contains("\"a\""));
+/// ```
+#[derive(Clone, PartialEq, Eq)]
+pub struct LoadReceipt {
+    /// The queue at TIDAL's queue service. The receiver reports it in
+    /// [`QueueRef::queue_id`](crate::QueueRef::queue_id) while it plays this queue.
+    pub queue_id: String,
+    /// One entry id per track given, in the same order.
+    pub entry_ids: Vec<String>,
+    /// How far the receiver confirmed the load.
+    pub outcome: Outcome,
+}
+
+impl LoadReceipt {
+    /// The position, in the list of tracks given, of the entry the receiver reports in
+    /// [`Media::item_id`](crate::Media::item_id). `None` for an entry of another queue.
+    pub fn index_of(&self, entry_id: &str) -> Option<usize> { self.entry_ids.iter().position(|e| e == entry_id) }
+}
+
+impl fmt::Debug for LoadReceipt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoadReceipt").field("entries", &self.entry_ids.len()).field("outcome", &self.outcome).finish_non_exhaustive()
+    }
+}
+
 /// A state a command aims for, checked against notifications received after it was registered.
-enum Target { Playing, Paused, Level(f64), Mute(bool), Media(String) }
+/// Most targets latch: once seen they stay met, whatever is reported next. Two do not:
+///
+/// * `Paused` is met only while the latest player report since the command is paused **and** the
+///   command's result has arrived (`answered`). Reports reach the session in the order the
+///   receiver sent them, so a paused report from before the command that a later one contradicts
+///   cannot confirm a pause.
+/// * `Started`: the entry reported current in the queue loaded, and after that a playing state.
+///   `current` follows the media and queue reports, so a playing report that belongs to an earlier
+///   entry, or to a queue another controller loaded meanwhile, does not count. Once another queue
+///   is reported (`foreign`), the entry cannot become current until the loaded queue is reported again.
+enum Target { Playing, Paused { held: bool }, Level(f64), Mute(bool), Media(String), Started { queue: String, entry: String, foreign: bool, current: bool } }
 
 impl Target {
-    fn met(&self, msg: &Incoming) -> bool {
+    fn met(&mut self, msg: &Incoming, answered: bool) -> bool {
         match (self, msg) {
+            (Target::Paused { held }, Incoming::PlayerStatus(p)) => { *held = p.state == PlayerState::Paused; *held && answered }
+            (Target::Paused { held }, _) => *held && answered,
+            (Target::Started { queue, foreign, current, .. }, Incoming::Queue(q)) => { *foreign = q.queue_id != *queue; *current &= !*foreign; false }
+            (Target::Started { entry, foreign, current, .. }, Incoming::Media(m)) => { *current = !*foreign && m.item_id == *entry; false }
+            (Target::Started { current, .. }, Incoming::PlayerStatus(p)) => *current && p.state == PlayerState::Playing,
             (Target::Playing, Incoming::PlayerStatus(p)) => p.state == PlayerState::Playing,
-            (Target::Paused, Incoming::PlayerStatus(p)) => p.state == PlayerState::Paused,
             (Target::Level(level), Incoming::Device(d)) => (d.level - *level).abs() <= 0.005,
             (Target::Mute(mute), Incoming::Device(d)) => d.mute == *mute,
             (Target::Media(id), Incoming::Media(m)) => m.media_id == *id,
@@ -187,7 +263,7 @@ impl Tracker {
     fn incoming(&mut self, msg: &Incoming, now: Instant) {
         self.settle(now);
         if let Incoming::RequestResult { request_id, result_code } = *msg && let Some(p) = self.0.get_mut(&request_id) { p.result = Some(result_code); }
-        for p in self.0.values_mut() { p.unmet.retain(|t| !t.met(msg)); }
+        for p in self.0.values_mut() { let answered = p.result.is_some(); p.unmet.retain_mut(|t| !t.met(msg, answered)); }
         self.settle(now);
     }
 
@@ -391,12 +467,33 @@ impl Session {
     pub async fn play(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Play { request_id }, vec![Target::Playing]).await }
     /// Pauses playback.
     ///
-    /// [`Outcome::Confirmed`] once the receiver reports that it is paused.
+    /// [`Outcome::Confirmed`] means the receiver returned result 0 for this command, and that
+    /// the receiver's latest player report, at that moment or later within the timeout, showed
+    /// paused. That report must itself have been read after the command was issued: a paused
+    /// state the mirror already held never confirms. Unlike the other commands, a paused report
+    /// that a later report contradicts before the result arrives does not count.
+    ///
+    /// Reports and the result reach this controller in the order the receiver sent them, so
+    /// `Confirmed` says: when the receiver answered this pause, or afterwards, the most recent
+    /// player report it had sent was "paused". (On the one receiver measured, that report
+    /// arrived 10 to 15 ms after the command, just ahead of the result.)
+    ///
+    /// One gap remains. "Read after the command was issued" is not "sent after it": a paused
+    /// report the receiver sent just before this call, still on its way, counts. If the receiver
+    /// then resumed and answered this pause with result 0 before reporting that it was playing,
+    /// the outcome would be `Confirmed` while it plays. That order was never observed, and every
+    /// measured pause reported paused ahead of its result, but nothing rules it out. Where a
+    /// wrong answer is costly, also require the [`State`] to still show paused a moment later.
+    ///
+    /// It does not say this command caused it: another controller's pause in the same window
+    /// reads the same. Nor does it say the receiver stays paused: check [`State`] for what
+    /// came after. Pausing during the first two seconds of a load, while the receiver passes
+    /// through a short paused report by itself, has not been measured.
     ///
     /// # Errors
     ///
     /// [`Error::Closed`] if the session has already ended.
-    pub async fn pause(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Pause { request_id }, vec![Target::Paused]).await }
+    pub async fn pause(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Pause { request_id }, vec![Target::Paused { held: false }]).await }
     /// Skips to the next item in the receiver's queue.
     ///
     /// The best outcome is [`Outcome::Acknowledged`]; watch [`State::media`] for the new track.
@@ -533,10 +630,104 @@ impl Session {
     pub async fn play_track(&self, account: &Account, track: &Track) -> Result<Outcome, Error> {
         if track.id.is_empty() || account.access_token.is_empty() { return Err(Error::InvalidArgument); }
         if self.closed() { return Err(Error::Closed); }
-        let (queue_id, item_id) = cloud::create_queue(&self.queue_url, account, track).await?;
-        let (access_token, queue_url, track_box) = (account.access_token.clone(), self.queue_url.clone(), Box::new(track.clone()));
-        self.command(|request_id| Command::LoadCloudQueue { access_token, queue_url, queue_id, item_id, track: track_box, request_id },
+        let (queue_id, mut item_ids) = cloud::create_queue(&self.queue_url, account, std::slice::from_ref(track)).await?;
+        let (access_token, queue_url, track_box, item_id) = (account.access_token.clone(), self.queue_url.clone(), Box::new(track.clone()), item_ids.remove(0));
+        self.command(|request_id| Command::LoadCloudQueue { access_token, queue_url, queue_id, item_id, track: track_box, position_ms: 0, request_id },
             vec![Target::Media(track.id.clone()), Target::Playing]).await
+    }
+
+    /// Starts playing a list of tracks, replacing whatever the receiver was playing. The
+    /// receiver holds the list and plays through it by itself.
+    ///
+    /// Like [`play_track`](Session::play_track) in what it sends and to whom (read its notes on
+    /// the access token, audio quality and time bounds), with a queue of every track in
+    /// `tracks`, in order. `start` chooses the track playback starts at and the position within
+    /// it; [`Start::default()`] is the first track from its beginning. Repeat and shuffle are
+    /// sent off.
+    ///
+    /// The [`LoadReceipt`] names the queue and its entries. The receiver reports the entry it
+    /// is playing in [`Media::item_id`](crate::Media::item_id);
+    /// [`LoadReceipt::index_of`] maps that back to a position in `tracks`. A track listed twice
+    /// has two entries.
+    ///
+    /// [`LoadReceipt::outcome`] is [`Outcome::Confirmed`] when, before the timeout, the
+    /// receiver returned result 0, reported the start entry as current in this queue and, after
+    /// that, reported a playing state.
+    ///
+    /// # What you get back
+    ///
+    /// * **A receipt, whatever the receiver answered.** Once the session's task has begun
+    ///   writing the load, the queue id and every entry id come back with the outcome: confirmed,
+    ///   acknowledged, refused ([`Outcome::Rejected`]) or unanswered ([`Outcome::Unconfirmed`],
+    ///   which is also what a failed write, or a connection lost while the load was pending,
+    ///   gives). An unanswered load may still have started: read the [`State`] before loading again.
+    /// * **An error, and no ids**, if the write of the load was never begun: see Errors. With
+    ///   [`Error::Cloud`] or [`Error::Closed`] a queue may already exist at the queue service.
+    ///   It is never loaded and this crate cannot delete it.
+    /// * **Nothing, if you drop the future.** The queue may have been created, and a load already
+    ///   handed to the connection may still play. Nothing is ever retried for you.
+    ///
+    /// # What was measured
+    ///
+    /// On one WiiM receiver, 2026-11-28, with queues of three and five tracks created by the
+    /// requests this function sends (protocol reference, §24): the receiver advances from entry
+    /// to entry with or without a controller attached; it reports each entry as it starts;
+    /// `next` and `previous` move between entries; a start index and a start position are
+    /// honoured; after the last entry it reported paused, and nothing more in the 30 seconds
+    /// watched. This function itself, as released, has run against the simulator only.
+    ///
+    /// # Limits
+    ///
+    /// * At most [`MAX_TRACKS`](crate::MAX_TRACKS) tracks; a longer list is refused whole,
+    ///   never shortened. Lists longer than five tracks are accepted but were never measured.
+    /// * This crate offers no way to edit a queue once loaded. (The official apps do edit
+    ///   theirs; those requests were not captured whole.) To change the list, load a new one.
+    /// * What a track that cannot be played does to the list is unknown.
+    /// * The entry ids are mapped to `tracks` by the order of the queue service's listing,
+    ///   which was the order sent in every measured reply.
+    ///
+    /// # Errors
+    ///
+    /// With any of these, the load was never written to the receiver:
+    ///
+    /// * [`Error::InvalidArgument`] if `tracks` is empty or longer than
+    ///   [`MAX_TRACKS`](crate::MAX_TRACKS), if any track id or the access token is empty, if
+    ///   `start.index` is not an index into `tracks`, or if `start.position` does not fit in 64
+    ///   bits of milliseconds. No request is made.
+    /// * [`Error::Closed`] if the session has ended. If it had ended before the call, no
+    ///   request is made; if it ends while the queue is being created, the queue exists at the
+    ///   queue service and was never loaded.
+    /// * [`Error::Cloud`] as for [`play_track`](Session::play_track); also, without a status, if
+    ///   the queue service does not list exactly the tracks sent, in order, each under its own
+    ///   entry id, with a matching total. The queue may then exist; it was not loaded.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use tidalcon::{Account, Error, Outcome, Start, Track};
+    ///
+    /// # async fn run(session: tidalcon::Session, account: Account, album: Vec<Track>) -> Result<(), Error> {
+    /// let receipt = session.play_tracks(&account, &album, Start::default()).await?;
+    /// if receipt.outcome != Outcome::Confirmed {
+    ///     println!("not confirmed: {:?}", receipt.outcome);
+    /// }
+    /// // Later: which track of the album is the receiver on?
+    /// let state = session.state().borrow().clone();
+    /// if let Some(index) = state.media.and_then(|m| receipt.index_of(&m.item_id)) {
+    ///     println!("current: {}", album[index].title);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub async fn play_tracks(&self, account: &Account, tracks: &[Track], start: Start) -> Result<LoadReceipt, Error> {
+        let position_ms = u64::try_from(start.position.as_millis()).map_err(|_| Error::InvalidArgument)?;
+        let track = tracks.get(start.index).ok_or(Error::InvalidArgument)?;
+        if tracks.len() > cloud::MAX_TRACKS || tracks.iter().any(|t| t.id.is_empty()) || account.access_token.is_empty() { return Err(Error::InvalidArgument); }
+        if self.closed() { return Err(Error::Closed); }
+        let (queue_id, entry_ids) = cloud::create_queue(&self.queue_url, account, tracks).await?;
+        let (access_token, queue_url, track_box, queue, item_id) = (account.access_token.clone(), self.queue_url.clone(), Box::new(track.clone()), queue_id.clone(), entry_ids[start.index].clone());
+        let outcome = self.command(|request_id| Command::LoadCloudQueue { access_token, queue_url, queue_id: queue, item_id, track: track_box, position_ms, request_id },
+            vec![Target::Started { queue: queue_id.clone(), entry: entry_ids[start.index].clone(), foreign: false, current: false }]).await?;
+        Ok(LoadReceipt { queue_id, entry_ids, outcome })
     }
 
     fn closed(&self) -> bool { matches!(self.state.borrow().connection, Connection::Closed(_)) }
@@ -715,10 +906,10 @@ mod tests {
     fn settles_by_the_rules() {
         let t0 = Instant::now();
         let ms = Duration::from_millis;
-        let (mut t, mut rx) = one(Some(Target::Paused), t0);
-        t.incoming(&player(PlayerState::Paused), t0 + ms(1));
+        let (mut t, mut rx) = one(Some(Target::Playing), t0);
+        t.incoming(&player(PlayerState::Playing), t0 + ms(1));
         assert!(rx.try_recv().is_err(), "a state alone does not settle");
-        t.incoming(&player(PlayerState::Playing), t0 + ms(2));
+        t.incoming(&player(PlayerState::Paused), t0 + ms(2));
         t.incoming(&result(1, 0), t0 + ms(3));
         assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed), "latched");
         let (mut t, mut rx) = one(Some(Target::Level(0.3)), t0);
@@ -747,6 +938,64 @@ mod tests {
         let (mut t, mut rx) = one(Some(Target::Playing), t0);
         t.close(t0 + ms(1));
         assert_eq!(rx.try_recv(), Ok(Outcome::Unconfirmed));
+    }
+
+    /// `pause` does not latch: the latest player report must be paused once the result is in.
+    #[test]
+    fn a_pause_needs_paused_to_be_the_latest_report_at_or_after_the_result() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let paused = || Some(Target::Paused { held: false });
+        // A paused report from before the command, read after it, then contradicted: not confirmed.
+        let (mut t, mut rx) = one(paused(), t0);
+        t.incoming(&player(PlayerState::Paused), t0 + ms(1));
+        t.incoming(&player(PlayerState::Playing), t0 + ms(2));
+        t.incoming(&result(1, 0), t0 + ms(3));
+        assert!(rx.try_recv().is_err(), "playing was the latest word when the result came");
+        t.settle(t0 + D);
+        assert_eq!(rx.try_recv(), Ok(Outcome::Acknowledged));
+        // The measured order: paused, then the result.
+        let (mut t, mut rx) = one(paused(), t0);
+        t.incoming(&player(PlayerState::Paused), t0 + ms(1));
+        assert!(rx.try_recv().is_err(), "a state alone does not settle");
+        t.incoming(&result(1, 0), t0 + ms(2));
+        assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed));
+        // The result first, the report after; and a report that is not a player report in between.
+        let (mut t, mut rx) = one(paused(), t0);
+        t.incoming(&result(1, 0), t0 + ms(1));
+        t.incoming(&Incoming::Device(DeviceStatus { level: 0.3, mute: false }), t0 + ms(2));
+        assert!(rx.try_recv().is_err());
+        t.incoming(&player(PlayerState::Paused), t0 + ms(3));
+        assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed));
+    }
+
+    /// `play_tracks`: the entry current in the queue loaded, then PLAYING. A playing report for
+    /// an earlier entry, another entry, or another controller's queue does not count.
+    #[test]
+    fn a_start_needs_the_entry_then_playing_in_the_same_queue() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let media = |item: &str| Incoming::Media(crate::Media { item_id: item.into(), media_id: "42".into(), title: None, artists: vec![], album: None, duration_ms: None, image_url: None });
+        let queue = |id: &str| Incoming::Queue(crate::QueueRef { queue_id: id.into(), repeat_mode: "OFF".into(), shuffled: false });
+        let started = || Some(Target::Started { queue: "q".into(), entry: "e-1".into(), foreign: false, current: false });
+        // The measured order: queue, entry, paused, buffering, result, entry again, playing.
+        let (mut t, mut rx) = one(started(), t0);
+        for (i, m) in [queue("q"), media("e-1"), player(PlayerState::Paused), player(PlayerState::Buffering), result(1, 0), media("e-1")].iter().enumerate() { t.incoming(m, t0 + ms(i as u64)); }
+        assert!(rx.try_recv().is_err(), "not playing yet");
+        t.incoming(&player(PlayerState::Playing), t0 + ms(9));
+        assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed));
+        // Another controller's queue arrives between the entry and the playing report.
+        let (mut t, mut rx) = one(started(), t0);
+        for (i, m) in [queue("q"), media("e-1"), result(1, 0), queue("theirs"), player(PlayerState::Playing)].iter().enumerate() { t.incoming(m, t0 + ms(i as u64)); }
+        // A late repeat of the start entry's report does not make it current in their queue.
+        t.incoming(&media("e-1"), t0 + ms(5));
+        t.incoming(&player(PlayerState::Playing), t0 + ms(6));
+        assert!(rx.try_recv().is_err(), "the playing reports belong to the other queue");
+        // Only the loaded queue reported again, then the entry, then playing.
+        for (i, m) in [queue("q"), player(PlayerState::Playing), media("e-1")].iter().enumerate() { t.incoming(m, t0 + ms(7 + i as u64)); }
+        assert!(rx.try_recv().is_err(), "the entry was not reported again before that playing report");
+        t.incoming(&player(PlayerState::Playing), t0 + ms(10));
+        assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed));
     }
 
     /// `play_track`: result 0 plus the requested media id and PLAYING, in any order, each latched.
@@ -779,9 +1028,9 @@ mod tests {
     #[test]
     fn close_settles_overdue_entries_by_the_rules() {
         let t0 = Instant::now();
-        let (mut t, mut overdue) = one(Some(Target::Paused), t0);
+        let (mut t, mut overdue) = one(Some(Target::Paused { held: false }), t0);
         let (reply, mut fresh) = oneshot::channel();
-        t.insert(2, vec![Target::Paused], t0 + 2 * D, reply);
+        t.insert(2, vec![Target::Paused { held: false }], t0 + 2 * D, reply);
         t.incoming(&result(1, 0), t0 + Duration::from_millis(1));
         t.incoming(&result(2, 0), t0 + Duration::from_millis(1));
         t.close(t0 + D + Duration::from_secs(3));
@@ -793,7 +1042,7 @@ mod tests {
     fn a_result_after_the_deadline_does_not_count() {
         let t0 = Instant::now();
         let late = t0 + D + Duration::from_millis(1);
-        for (target, code) in [(Some(Target::Paused), 0), (None, 0), (Some(Target::Paused), 1002)] {
+        for (target, code) in [(Some(Target::Paused { held: false }), 0), (None, 0), (Some(Target::Paused { held: false }), 1002)] {
             let (mut t, mut rx) = one(target, t0);
             t.incoming(&player(PlayerState::Paused), t0 + Duration::from_millis(1));
             t.incoming(&result(1, code), late);
@@ -804,7 +1053,7 @@ mod tests {
     #[test]
     fn a_state_after_the_deadline_does_not_count() {
         let t0 = Instant::now();
-        let (mut t, mut rx) = one(Some(Target::Paused), t0);
+        let (mut t, mut rx) = one(Some(Target::Paused { held: false }), t0);
         t.incoming(&result(1, 0), t0 + Duration::from_millis(1));
         t.incoming(&player(PlayerState::Paused), t0 + D + Duration::from_millis(1));
         assert_eq!(rx.try_recv(), Ok(Outcome::Acknowledged));

@@ -49,6 +49,8 @@ The working reference implementation is probe/controller.py.
 16. [Implementation guide](#16-implementation-guide)
 17. [Open questions and next experiments](#17-open-questions-and-next-experiments)
 18. [Appendices](#18-appendices)
+23. [Run H close-out observations](#23-run-h-close-out-observations-2026-10-05)
+24. [Controller-created multi-track queues](#24-controller-created-multi-track-queues-2026-11-28)
 
 ## 1. Conventions
 
@@ -1989,3 +1991,71 @@ Run I user clarification: reported Denon use overlaps run H. Its42/unmuted sampl
 may reflect user listening, stored input/power-on level, or official-load behavior;
 exact times/volume/input are pending. Causation remains **[U]**. No further Denon
 playback until answers and a safe procedure are agreed. Run I.
+
+## 24. Controller-created multi-track queues (2026-11-28)
+
+Scope: one WiiM receiver (the model of §5.2; firmware not read on the day), queues created by
+this project's own controller with a third-party access token, ten runs at volume 0, no listener,
+every result the receiver's own report. Captured before any coalescing, through an allowlist of
+named fields. Queue and entry ids are private; `Q`, `E1`… stand for them. An earlier measurement
+of an official-app queue does not carry over to these, and these do not carry over to other
+receivers or firmware.
+
+**[O] The queue service accepts a list.** POST `/queues` with the body of §13.1 and three, then
+five, items (each as the single item this project already sent, `original_order` `"0"`, `"1"`, …)
+returned an id. GET `/queues/{id}/items` returned the items in the order sent with `total` equal
+to the count. With `limit=2` the five came back as pages of 2, 2 and 1 at `offset` 0, 2 and 4.
+A track sent twice got two distinct item ids. The probe compared `media_id` after normalizing
+it, so whether the service returns it as a string or a number was not recorded; nor were the
+items' other fields.
+
+**[O] The receiver plays through the list by itself.** After one `loadCloudQueue` naming `E1`,
+it played `E1`, `E2`, `E3` with no further command. At each boundary (six observed):
+
+| t (ms) | Message |
+| ---: | --- |
+| 0 | `notifyMediaChanged` (next item id and track; `customData` present, contents not recorded) |
+| 0 | BUFFERING, progress and duration still the **previous** item's |
+| 1060–1280 | PLAYING, same stale progress and duration |
+| +650–760 | PLAYING progress=557, duration of the new item |
+
+One boundary of the six had 3 ms of BUFFERING instead of about 1.1 s. There is no IDLE between
+items on a natural advance. This agrees with §10.1 (an app-created queue).
+
+**[O] End of the list.** One PAUSED about 150–420 ms short of the last item's duration, the last
+item still current. Nothing further for 30 s: no IDLE, no session end. The same for a one-item
+queue earlier that day.
+
+**[O] `next` and `previous`** each returned result 0, then IDLE (0, 0), `notifyMediaChanged` for
+the neighbouring item (first without `customData`, then with), BUFFERING, and PLAYING from
+0 about 2.2 s after the command. `next` on the last item returned result 0 and changed nothing.
+`previous` was only sent about 5 s into an item, and never on the first item.
+
+**[O] Start item and start position.** A load whose `currentMediaInfo` named `E2` played `E2`
+from 0; `E1` was never reported. A load with `position` 15000 reported PAUSED, BUFFERING and
+PLAYING all at 15000, then advanced. `seek` to 15000 sent 1.5 s after a confirmed load returned
+result 0, then BUFFERING and PLAYING at 15000 within 0.6 s.
+
+**[O] No controller needed.** Detached 5 s into `E1`; on reattaching 46 s later the snapshot
+showed the same queue, `E2`, PLAYING at 11 s.
+
+**[O] Duplicates.** In the five-item queue with one track twice, the receiver reported the first
+occurrence's item id for the first and the second's for the second.
+
+**[O] Modes.** Every `notifyQueueChanged` after these loads read `repeatMode` `OFF`,
+`shuffled` false.
+
+**[O] Load onto a loaded receiver.** `notifyQueueChanged` and IDLE (0, 0) within 20 ms of the
+load, then the item, PAUSED, BUFFERING, the result code, and PLAYING about 2 s after the load.
+Loading a queue the receiver already holds works the same way.
+
+**[O] `pause`.** Five pauses of playing items: PAUSED (twice) 10–15 ms after the command, the
+result code with or just after them.
+
+**[O] A new session.** One attach returned `joined: false` followed only by device status: no
+player, queue or media report in 3 s. The next attach returned `joined: true` and IDLE (0, 0).
+
+**[U]** Editing a loaded queue from this controller (§9.4 records only the method and status of
+the official edits, not their path or body, so none was sent). A track that cannot be played.
+Lists longer than five. `previous` on the first item or late in an item. Deleting a queue: no
+request is documented, so the two queues this run created remain on the account.

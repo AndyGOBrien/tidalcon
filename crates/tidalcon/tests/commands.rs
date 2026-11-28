@@ -106,6 +106,17 @@ async fn result_without_state_is_acknowledged_at_the_timeout() {
     assert!(started.elapsed() >= TIMEOUT, "waited for the target until the timeout");
 }
 
+/// The consumer contract of `pause`: a paused state already in the mirror is not evidence. Only a
+/// paused report received after the command was issued confirms it.
+#[tokio::test]
+async fn a_stale_cached_paused_does_not_confirm_a_pause() {
+    let (sim, s) = setup().await;
+    assert_eq!(s.state().borrow().player.as_ref().map(|p| p.state.clone()), Some(PlayerState::Paused), "the mirror already shows paused");
+    sim.fault(Fault::NoState);
+    assert_eq!(bounded(s.pause()).await.unwrap(), Outcome::Acknowledged, "result 0 and a cached paused: not confirmed");
+    assert_eq!(bounded(s.pause()).await.unwrap(), Outcome::Confirmed, "a fresh paused report confirms");
+}
+
 #[tokio::test]
 async fn no_result_is_unconfirmed_and_not_retried() {
     let (sim, s) = setup().await;
@@ -148,21 +159,41 @@ async fn target_seen_before_the_result_is_latched() {
     let a = attach(&sim, Duration::from_secs(3)).await;
     let b = attach(&sim, TIMEOUT).await;
     sim.fault(Fault::HeldResult);
+    let mut play = std::pin::pin!(a.play());
+    let others = async {
+        // A's play is registered and on the wire; the sim answers it with nothing yet.
+        bounded(async { while commands(&sim).is_empty() { tokio::time::sleep(Duration::from_millis(5)).await } }).await;
+        // B supplies the PLAYING A is waiting for, then overwrites it.
+        assert_eq!(b.play().await.unwrap(), Outcome::Confirmed);
+        assert_eq!(b.pause().await.unwrap(), Outcome::Confirmed);
+        wait_for(&a, |s| !playing(s)).await;
+    };
+    bounded(async { tokio::select! { outcome = &mut play => panic!("A settled before its result: {outcome:?}"), () = others => {} } }).await;
+    sim.release();
+    assert_eq!(bounded(play).await.unwrap(), Outcome::Confirmed);
+    assert!(!playing(&a.state().borrow()), "Confirmed although the mirror has moved on");
+    assert_eq!(commands(&sim).iter().map(|m| m["command"].as_str().unwrap()).collect::<Vec<_>>(), ["play", "play", "pause"]);
+}
+
+/// `pause` is the exception: a paused report that a later report contradicts before the result
+/// arrives does not confirm it.
+#[tokio::test]
+async fn a_pause_contradicted_before_its_result_is_not_confirmed() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let a = attach(&sim, Duration::from_millis(1500)).await;
+    let b = attach(&sim, TIMEOUT).await;
+    sim.fault(Fault::HeldResult);
     let mut pause = std::pin::pin!(a.pause());
     let others = async {
-        // A's pause is registered and on the wire; the sim answers it with nothing yet.
         bounded(async { while commands(&sim).is_empty() { tokio::time::sleep(Duration::from_millis(5)).await } }).await;
-        // B supplies the PAUSED A is waiting for, then overwrites it.
+        // B supplies a PAUSED after A's command, then starts playback again.
         assert_eq!(b.pause().await.unwrap(), Outcome::Confirmed);
         assert_eq!(b.play().await.unwrap(), Outcome::Confirmed);
         wait_for(&a, playing).await;
     };
     bounded(async { tokio::select! { outcome = &mut pause => panic!("A settled before its result: {outcome:?}"), () = others => {} } }).await;
-    assert!(playing(&a.state().borrow()));
     sim.release();
-    assert_eq!(bounded(pause).await.unwrap(), Outcome::Confirmed);
-    assert!(playing(&a.state().borrow()), "Confirmed although the mirror has moved on");
-    assert_eq!(commands(&sim).iter().map(|m| m["command"].as_str().unwrap()).collect::<Vec<_>>(), ["pause", "pause", "play"]);
+    assert_eq!(bounded(pause).await.unwrap(), Outcome::Acknowledged, "result 0, but the receiver's latest word is playing");
 }
 
 #[tokio::test]
