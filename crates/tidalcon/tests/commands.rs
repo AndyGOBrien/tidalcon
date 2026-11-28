@@ -82,7 +82,7 @@ async fn the_watch_reflects_the_new_state() {
 }
 
 #[tokio::test]
-async fn result_before_state_is_still_confirmed() {
+async fn result_before_state_confirms_play_and_acknowledges_volume() {
     let (sim, s) = setup().await;
     sim.fault(Fault::ResultBeforeState);
     assert_eq!(bounded(s.play()).await.unwrap(), Outcome::Confirmed);

@@ -114,25 +114,28 @@ async fn faults_settle_by_the_rules() {
     assert_eq!(commands(&sim).iter().filter(|m| m["command"] == "loadCloudQueue").count(), 3, "each sent once");
 }
 
-/// Result 0 and PLAYING, but the receiver reports another entry: not Confirmed.
+/// The requested track and PLAYING, then result 0, but under another entry: not Confirmed.
+/// The result is held until both reports are sent, so they are read before it, in time.
 #[tokio::test]
 async fn a_different_entry_is_only_acknowledged() {
     let (_q, sim, s) = setup(200).await;
-    sim.fault(Fault::NoState);
+    sim.fault(Fault::HeldResult);
     let broadcast = async {
         bounded(async { while commands(&sim).is_empty() { tokio::time::sleep(Duration::from_millis(5)).await } }).await;
-        sim.broadcast(json!({"command": "notifyMediaChanged", "mediaInfo": {"itemId": "item-8", "mediaId": "999"}}));
+        sim.broadcast(json!({"command": "notifyMediaChanged", "mediaInfo": {"itemId": "item-8", "mediaId": "424242"}}));
         sim.broadcast(json!({"command": "notifyPlayerStatusChanged", "duration": 1000, "playerState": "PLAYING", "progress": 0}));
+        sim.release();
     };
     let (account, track) = (account(), track());
     let (outcome, ()) = bounded(async { tokio::join!(s.play_track(&account, &track), broadcast) }).await;
     assert_eq!(outcome.unwrap(), Outcome::Acknowledged);
     let state = s.state().borrow().clone();
-    assert_eq!(state.media.unwrap().media_id, "999", "the contrary state was mirrored in time");
+    assert_eq!(state.media.unwrap().item_id, "item-8", "the other entry was mirrored in time");
 }
 
 /// The receiver is already playing another item. A PLAYING report for that item after the load,
-/// then the new track reported current, which never starts: not Confirmed.
+/// then the new track reported current, which never starts, then result 0: not Confirmed. The
+/// result is held until the three reports are sent, so they are read before it, in time.
 #[tokio::test]
 async fn playing_before_the_new_track_is_current_does_not_count() {
     let q = queue_service(200).await;
@@ -140,12 +143,13 @@ async fn playing_before_the_new_track_is_current_does_not_count() {
     *config.snapshot.last_mut().unwrap() = json!({"command": "notifyPlayerStatusChanged", "duration": 200000, "playerState": "PLAYING", "progress": 1000});
     let sim = SimReceiver::start(config).await;
     let s = attach(&sim, &q).await;
-    sim.fault(Fault::NoState);
+    sim.fault(Fault::HeldResult);
     let broadcast = async {
         bounded(async { while commands(&sim).is_empty() { tokio::time::sleep(Duration::from_millis(5)).await } }).await;
         sim.broadcast(json!({"command": "notifyPlayerStatusChanged", "duration": 200000, "playerState": "PLAYING", "progress": 2000}));
         sim.broadcast(json!({"command": "notifyQueueChanged", "queueInfo": {"maxAfterSize": 10, "maxBeforeSize": 10, "queueId": "q-1", "repeatMode": "OFF", "shuffled": false}}));
         sim.broadcast(json!({"command": "notifyMediaChanged", "mediaInfo": {"itemId": "item-9", "mediaId": "424242"}}));
+        sim.release();
     };
     let (account, track) = (account(), track());
     let (outcome, ()) = bounded(async { tokio::join!(s.play_track(&account, &track), broadcast) }).await;
