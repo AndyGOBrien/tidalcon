@@ -337,6 +337,7 @@ can briefly still belong to the previous track.
 | `set_volume(level)` | sets device volume, `0.0` to `1.0` | `Confirmed` |
 | `set_mute(mute)` | sets the device's mute flag | `Confirmed` |
 | `play_track(account, track)` | starts a new track ([section 9](#9-starting-a-track)) | `Confirmed` |
+| `play_tracks(account, tracks, start)` | starts a list of tracks; returns a `LoadReceipt` ([section 9](#9-starting-a-track)) | `Confirmed` |
 
 ### Outcomes
 
@@ -465,8 +466,49 @@ Things to know:
 - Each request to the queue service is bounded by 15 seconds, is never retried, and does not
   follow redirects.
 
-Starting an album or playlist, adding to the queue, shuffle, repeat and choosing the audio
-quality are not implemented.
+### Starting a list of tracks
+
+`play_tracks` does the same for a list, an album say. The receiver holds the queue and plays
+through it by itself, whether or not a controller stays attached.
+
+```rust,no_run
+use tidalcon::{Account, Error, Outcome, Session, Start, Track};
+
+async fn start_album(session: &Session, account: &Account, album: &[Track]) -> Result<(), Error> {
+    // `Start::default()` is the first track from its beginning. `index` counts into `album`;
+    // `position` is time within that track.
+    let receipt = session.play_tracks(account, album, Start::default()).await?;
+    if receipt.outcome != Outcome::Confirmed {
+        println!("not confirmed: {:?}", receipt.outcome);
+    }
+    // Later: which track is the receiver on?
+    let state = session.state().borrow().clone();
+    match state.media.and_then(|m| receipt.index_of(&m.item_id)) {
+        Some(index) => println!("playing {}", album[index].title),
+        None => println!("the receiver is playing something this list did not start"),
+    }
+    Ok(())
+}
+```
+
+- **The receipt maps entries to your list.** `LoadReceipt::entry_ids` has one id per track, in
+  the order you gave them; the receiver reports the entry it is playing in `Media::item_id`. A
+  track listed twice has two entries, so map by entry, not by track id.
+- **A refused or unanswered load still returns the receipt**, with that outcome: the queue
+  exists at the queue service either way. An `Err` means nothing was sent to the receiver.
+- **`Confirmed` means** result 0, the start entry reported as current, and after that a playing
+  report.
+- **At a track boundary the player counters lag.** The receiver reports the new entry first,
+  then for about two seconds `buffering` and `playing` reports that still carry the previous
+  track's position and duration. Take the entry from `media`; do not pair it with `player`
+  until the reported duration has changed.
+- **At the end of the list** the receiver reports `paused` near the end of the last track, and
+  nothing more. `next` on the last entry is accepted and changes nothing.
+- **At most `MAX_TRACKS` (100) tracks.** A longer list is refused whole, never shortened.
+- **Not offered, because never measured:** editing a loaded queue, and any promise about a
+  track that cannot be played. To change the list, load a new one.
+
+Adding to the queue, shuffle, repeat and choosing the audio quality are not implemented.
 
 ## 10. Leaving, and losing the connection
 
@@ -745,8 +787,14 @@ It implements only what was measured.
   independently by the device's own status interface;
 - running alongside the official Android and Windows apps ([section 11](#11-sharing-a-receiver-with-the-official-apps)).
 
-**Tested only against the simulator:** `play`, `seek`, `next`, `previous`, `set_volume`,
-`set_mute`, every failure path, and the aws-lc-rs crypto provider. The messages these commands
+**Measured live with an instrumented build** (the same receiver, 2026-11-28, volume 0; protocol
+reference, section 24): queues of three and five tracks created with the requests `play_tracks`
+sends, a start index, a start position, `next`, `previous`, `seek`, `pause`, and the receiver
+advancing with no controller attached. The released `play_tracks` function itself has only run
+against the simulator.
+
+**Tested only against the simulator:** `play`, `set_mute`, `play_tracks` as released, every
+failure path, and the aws-lc-rs crypto provider. The messages these commands
 send follow captures of the official apps controlling the same receiver model
 (`fixtures/observed/`). What is untested is this library sending them to a real device.
 
@@ -760,7 +808,7 @@ send follow captures of the official apps controlling the same receiver model
 
 **Not implemented:**
 
-- starting albums, playlists or multi-track queues; queue editing; shuffle and repeat;
+- queue editing; lists longer than 100 tracks; shuffle and repeat;
 - choosing the audio quality for `play_track`;
 - reporting the receiver's own error notifications;
 - automatic reconnect;

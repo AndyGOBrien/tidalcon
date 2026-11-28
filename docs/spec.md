@@ -245,8 +245,8 @@ One pass, one track, WiiM at volume 0, through `peri connect start`:
 - The receiver had been found and enrolled beforehand with this crate's `discover` and `enroll`
   (through `peri connect list` and `peri connect enroll`).
 
-Still unproven: token expiry and renewal during long playback, multi-track queues, and the
-Denon receiver.
+Still unproven: token expiry and renewal during long playback, and the Denon receiver.
+Multi-track queues were measured on 2026-11-28; see the addendum at the end.
 
 ### Official clients alongside (measured 2026-11-11, WiiM at volume 0)
 
@@ -265,3 +265,36 @@ Denon receiver.
   connection at the moment a pause from this crate took effect (outcome `Unconfirmed`, mirror
   closed with a transport reason, Windows fell back to local output). Not reproduced in two later
   pauses; cause unknown.
+
+## Addendum 2026-11-28: starting a list (`Session::play_tracks`), v0.2.0
+
+Measured first (protocol reference, section 24), then built to the measurements.
+
+```rust
+pub const MAX_TRACKS: usize = 100;
+pub struct Start { pub index: usize, pub position: Duration }      // Default: 0, zero
+pub struct LoadReceipt { pub queue_id: String, pub entry_ids: Vec<String>, pub outcome: Outcome }
+impl LoadReceipt { pub fn index_of(&self, entry_id: &str) -> Option<usize>; }
+impl Session { pub async fn play_tracks(&self, account: &Account, tracks: &[Track], start: Start) -> Result<LoadReceipt, Error>; }
+```
+
+- Steps 1 to 3 of the 2026-11-11 addendum, with one item per track (`original_order` counting
+  up from `"0"`), `currentMediaInfo` naming the start entry and `position` the start position.
+  `repeat_mode` off and `shuffled` false, as before.
+- Validation before any request: an empty list, more than `MAX_TRACKS`, an empty track id, an
+  empty token, a start index outside the list, a position that does not fit: `InvalidArgument`.
+- The listing must be exactly the tracks sent, in order, each under its own entry id, and
+  `total`, when present, must agree; otherwise `Cloud { status: None }` and nothing is loaded.
+  The list is never truncated. `MAX_TRACKS` is one listing page, the request already in use;
+  nothing longer than five tracks has been measured.
+- Outcome: `Confirmed` = result 0, the start entry reported current, then a playing report.
+  The receipt is returned for every outcome once the queue exists. `Err(Closed)` after the
+  queue was created means it was never loaded.
+- `play_track` is unchanged in what it sends and in its outcome rule.
+- `pause`: `Confirmed` requires a paused report received after the command was issued; a paused
+  state already mirrored never confirms (test `a_stale_cached_paused_does_not_confirm_a_pause`).
+- Not offered, because unmeasured: queue edits (only method and status of the official edits
+  were captured), and any behaviour for a track that cannot be played.
+- Simulator: `loadCloudQueue` starts at the load's `position`. Entry changes are driven by the
+  test with `SimReceiver::broadcast`; the queue service is a mock HTTP server, as before.
+

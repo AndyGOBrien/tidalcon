@@ -111,6 +111,10 @@
 //! service and tells the receiver to load it. It needs an [`Account`] (a TIDAL access token and
 //! country code) and a [`Track`]. It always asks for the highest audio quality.
 //!
+//! [`Session::play_tracks`] does the same for a list: the receiver holds the queue and plays
+//! through it by itself, attached or not. Its [`LoadReceipt`] tells you which entry of the
+//! list the receiver later reports as playing.
+//!
 //! <div class="warning">
 //!
 //! `play_track` gives the access token to the receiver, as the official apps do, and sends it
@@ -169,9 +173,11 @@
 //!   Windows apps, and only for discovery, enrollment, attaching, state, pause and starting a
 //!   track. The other commands are tested against the simulator only. Other receivers are
 //!   untested.
-//! * [`Session::play_track`] starts a single track. Albums, playlists, queue edits, shuffle,
-//!   repeat and a choice of audio quality are not implemented. Whether playback survives the
-//!   access token expiring is unknown.
+//! * [`Session::play_tracks`] starts a list of at most [`MAX_TRACKS`] tracks, measured with
+//!   lists of three and five. A loaded queue cannot be edited: the edit requests were never
+//!   captured whole, so none is offered. What a track that cannot be played does to a list is
+//!   unknown. Shuffle, repeat and a choice of audio quality are not implemented. Whether
+//!   playback survives the access token expiring is unknown.
 //! * No automatic reconnect, and no way to end the receiver's session for everyone.
 //! * There is no list of the other controllers attached; the protocol showed none.
 //! * Shuffle and repeat changes made by another controller are not reflected in
@@ -219,10 +225,10 @@ mod transport;
 #[doc = include_str!("../../../docs/guide.md")]
 struct MarkdownDocs;
 
-pub use cloud::{Account, Track};
+pub use cloud::{Account, MAX_TRACKS, Track};
 pub use discovery::{Receiver, Record, discover, select};
 pub use protocol::{DeviceStatus, Media, PlayerState, PlayerStatus, QueueRef};
-pub use session::{Options, Outcome, Session};
+pub use session::{LoadReceipt, Options, Outcome, Session, Start};
 pub use state::{CloseReason, Connection, State};
 pub use transport::enroll;
 

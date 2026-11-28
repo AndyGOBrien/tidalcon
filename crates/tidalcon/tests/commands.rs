@@ -106,6 +106,17 @@ async fn result_without_state_is_acknowledged_at_the_timeout() {
     assert!(started.elapsed() >= TIMEOUT, "waited for the target until the timeout");
 }
 
+/// The consumer contract of `pause`: a paused state already in the mirror is not evidence. Only a
+/// paused report received after the command was issued confirms it.
+#[tokio::test]
+async fn a_stale_cached_paused_does_not_confirm_a_pause() {
+    let (sim, s) = setup().await;
+    assert_eq!(s.state().borrow().player.as_ref().map(|p| p.state.clone()), Some(PlayerState::Paused), "the mirror already shows paused");
+    sim.fault(Fault::NoState);
+    assert_eq!(bounded(s.pause()).await.unwrap(), Outcome::Acknowledged, "result 0 and a cached paused: not confirmed");
+    assert_eq!(bounded(s.pause()).await.unwrap(), Outcome::Confirmed, "a fresh paused report confirms");
+}
+
 #[tokio::test]
 async fn no_result_is_unconfirmed_and_not_retried() {
     let (sim, s) = setup().await;

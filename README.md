@@ -43,7 +43,8 @@ async fn main() -> Result<(), tidalcon::Error> {
 - **Mirror** the receiver's state: player, current track, queue, volume
   (`Session::state`, a Tokio watch channel).
 - **Control** playback: `play`, `pause`, `seek`, `next`, `previous`, `set_volume`, `set_mute`.
-- **Start a track** by TIDAL track id (`play_track`).
+- **Start a track** by TIDAL track id (`play_track`), or **a list of tracks** the receiver then
+  plays through by itself (`play_tracks`), and learn which one it is on.
 - **Test without hardware**: a simulated receiver for your own test suite (feature `sim`).
 
 ## Documentation
@@ -62,7 +63,7 @@ The crate is not on crates.io. Depend on a release tag of the git repository, an
 
 ```toml
 [dependencies]
-tidalcon = { git = "https://github.com/AndyGOBrien/tidalcon", tag = "v0.1.0" }
+tidalcon = { git = "https://github.com/AndyGOBrien/tidalcon", tag = "v0.2.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -93,15 +94,18 @@ default provider.
 
 Verified live against one WiiM streamer, alongside the official Android and Windows apps:
 discovery, enrollment, attach and detach, state mirroring, pause, and starting a single track.
-Everything else, including `play`, `seek`, `next`, `previous`, `set_volume` and `set_mute`, is
-tested against the simulator only.
+On 2026-11-28 an instrumented build also measured queues of three and five tracks on that
+receiver, with `next`, `previous`, `seek` and a volume of 0 (protocol reference, section 24).
+`play_tracks` sends the requests that were measured, but the released function itself, `play`
+and `set_mute` are tested against the simulator only.
 
 Known limits:
 
 - **No automatic reconnect.** A lost connection ends the session with a reason; attach again.
-- **`play_track` starts one track.** No albums, playlists, queue editing, shuffle or repeat,
-  and no choice of audio quality (it always asks for the highest). Whether playback continues
-  after the access token expires is unknown.
+- **`play_tracks` starts a list of at most 100 tracks** (measured with three and five). A queue
+  cannot be edited once loaded; what an unplayable track does to a list is unknown. No shuffle
+  or repeat, and no choice of audio quality (it always asks for the highest). Whether playback
+  continues after the access token expires is unknown.
 - **Other receiver models are untested.**
 - **Nothing is ever retried.** A command that gets no answer is reported as `Unconfirmed`; it
   may still have taken effect.
