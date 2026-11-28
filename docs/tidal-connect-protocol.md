@@ -2059,3 +2059,57 @@ player, queue or media report in 3 s. The next attach returned `joined: true` an
 the official edits, not their path or body, so none was sent). A track that cannot be played.
 Lists longer than five. `previous` on the first item or late in an item. Deleting a queue: no
 request is documented, so the two queues this run created remain on the account.
+
+## 25. Ping payloads, a pause behind a pong, and a takeover by the official app (2026-11-28)
+
+Scope as §24: the same WiiM, this project's controller, volume 0 throughout, no listener, every
+result the receiver's own report, aliases for private ids. Six further runs.
+
+**[O] The pong echoes an 8-byte ping payload.** Ten pings, each with a distinct nonzero 8-byte
+payload, at least 1.5 s apart, on a session that was attached and paused: every pong carried
+exactly the payload sent, 8 bytes, 5–11 ms after the ping was written. The 4-byte keepalive
+pings in between were answered separately with 4-byte pongs (§6.3). Not measured: two pings
+written back to back (whether both are answered, RFC 6455 §5.5.3), payloads of other lengths,
+and any other receiver.
+
+**[O] A pause written behind a pong.** While an item played: ping written at t=0; its pong at
+9 ms; `pause` written at once; PAUSED twice at 57 ms (48 ms after the pause), the result code
+0 in the same read. No player report arrived between the pong and the pause's own reports.
+
+**[O] The official Android app joining.** With this controller's three-item queue playing, the
+receiver was selected in the Android app (version not read on the day). This controller was
+sent, once, `notifyDeviceStatusChanged`, `notifyQueueChanged` and `notifyMediaChanged`, all
+with the values they already had; playback went on. The app showed this controller's item and
+position. Nothing in the three messages says a controller joined, or which.
+
+**[O] Then the app's transport button.** About 30 s later the app's play/pause button was
+pressed while it showed a play symbol. At the boundary between the first and second item this
+controller read: BUFFERING, `notifyMediaChanged` for the second item, then PAUSED twice 0.6 s
+and 1.2 s later, and nothing more. This is the pattern of a `pause` (§24); the press and the
+boundary fell within the same second, so which came first is not known. No message names the
+controller that paused.
+
+**[O] The app starting other music (the takeover).** With the app still attached, this
+controller loaded its queue again and it played. Then a playlist's Play button was pressed in
+the app. This controller read, in order:
+
+| t (ms) | Message |
+| ---: | --- |
+| 0 | `notifyQueueChanged`, a queue id that is not this controller's, `repeatMode` `OFF`, `shuffled` false |
+| 0 | IDLE (0, 0) |
+| 55 | `notifyMediaChanged`, an item of that queue, another track; `customData` present |
+| 56 | PAUSED, then BUFFERING (0, the new item's duration) |
+| 107 | `notifyMediaChanged` again, same item |
+| 116 | `notifyDeviceStatusChanged`, level 0, unmuted (unchanged) |
+| 192, 294 | `notifyQueueItemsChanged`, reason `REFRESH_REQUESTED`, twice |
+| 2190 | PLAYING at 0, then the usual progress reports |
+
+That is the sequence of any load onto a loaded receiver (§24), plus the two
+`notifyQueueItemsChanged`. There was **no** session end, no error, no closed connection, and
+no message addressed to the displaced controller: it stays attached and goes on receiving the
+other controller's reports for the 45 s watched. It can tell only by the queue id. The app did
+not change the volume, which stayed 0. Afterwards the app's pause was read as PAUSED on a fresh
+attach.
+
+**[U]** A takeover by the Windows app, or by an app that was not already attached when it
+loaded. Whether the app, on joining, would have resumed a paused foreign queue.

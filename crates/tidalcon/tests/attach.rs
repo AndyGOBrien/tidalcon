@@ -371,9 +371,11 @@ async fn admission_snapshot_is_the_current_state() {
     let a = Session::attach(sim.addr(), sim.pin(), USER).await.unwrap();
     wait_for(&a, |s| parts(s) == [true; 4]).await;
     assert_eq!(tokio::time::timeout(WAIT, a.pause()).await.unwrap().unwrap(), tidalcon::Outcome::Confirmed);
+    assert_eq!(tokio::time::timeout(WAIT, a.set_mute(true)).await.unwrap().unwrap(), tidalcon::Outcome::Confirmed);
     tokio::time::timeout(WAIT, a.detach()).await.unwrap();
     let b = Session::attach(sim.addr(), sim.pin(), USER).await.unwrap();
     let state = wait_for(&b, |s| parts(s) == [true; 4]).await; // the player status comes last
+    assert!(state.device.unwrap().mute);
     assert_eq!(state.player.unwrap().state, PlayerState::Paused);
 }
 

@@ -221,16 +221,16 @@ async fn invalid_volume_sends_nothing() {
 #[tokio::test]
 async fn concurrent_commands_settle_independently() {
     let (sim, s) = setup().await;
-    sim.fault(Fault::NoResult); // the first command sent (pause) only
+    sim.fault(Fault::NoResult); // the first command sent (play) only
     let started = Instant::now();
-    let (pause, volume) = bounded(async { tokio::join!(s.pause(), async {
+    let (play, volume) = bounded(async { tokio::join!(s.play(), async {
         let outcome = s.set_volume(0.6).await;
         (outcome, started.elapsed())
     }) }).await;
-    assert_eq!(pause.unwrap(), Outcome::Unconfirmed);
+    assert_eq!(play.unwrap(), Outcome::Unconfirmed);
     assert_eq!(volume.0.unwrap(), Outcome::Confirmed);
-    assert!(volume.1 < TIMEOUT, "the volume command did not wait for the pause");
-    assert_eq!(commands(&sim).iter().map(|m| m["command"].as_str().unwrap()).collect::<Vec<_>>(), ["pause", "setVolume"]);
+    assert!(volume.1 < TIMEOUT, "the volume command did not wait for the play");
+    assert_eq!(commands(&sim).iter().map(|m| m["command"].as_str().unwrap()).collect::<Vec<_>>(), ["play", "setVolume"]);
 }
 
 #[tokio::test]
@@ -303,4 +303,14 @@ async fn a_pause_held_at_the_barrier_when_the_connection_closes_is_an_error() {
     let (outcome, ()) = bounded(async { tokio::join!(s.pause(), closer) }).await;
     assert!(matches!(outcome, Err(Error::Closed)), "{outcome:?}");
     assert_eq!(commands(&sim), Vec::<Value>::new());
+}
+
+/// A pause waits for its pong; a command issued just after it does not wait with it, and reaches
+/// the receiver first.
+#[tokio::test]
+async fn a_command_issued_during_the_barrier_overtakes_the_pause() {
+    let (sim, s) = setup().await;
+    let (pause, volume) = bounded(async { tokio::join!(s.pause(), s.set_volume(0.6)) }).await;
+    assert_eq!([pause.unwrap(), volume.unwrap()], [Outcome::Confirmed; 2]);
+    assert_eq!(commands(&sim).iter().map(|m| m["command"].as_str().unwrap()).collect::<Vec<_>>(), ["setVolume", "pause"]);
 }

@@ -299,12 +299,29 @@ impl Session { pub async fn play_tracks(&self, account: &Account, tracks: &[Trac
   paused state already mirrored never confirms, and neither does a paused report that a later
   report contradicts before the result (it used to). Frames arrive in the receiver's order, so
   this says the latest player report the receiver had sent, when the result arrives or
-  afterwards, was "paused". Residual gap, documented on the method: a paused report sent just
-  before the call and read after it counts, so `paused (earlier) → result 0` with no playing
-  report between confirms. A pong barrier before the pause would close it; it was not added
-  because it needs the receiver to echo a ping payload, which was never measured. Tests:
-  `a_stale_cached_paused_does_not_confirm_a_pause`,
+  afterwards, was "paused". Tests: `a_stale_cached_paused_does_not_confirm_a_pause`,
   `a_pause_contradicted_before_its_result_is_not_confirmed`.
+- `pause` goes out behind a **pong barrier**, so a paused report the receiver sent just before
+  the call cannot confirm it either. The session task writes a Ping carrying a per-connection
+  number (8 bytes, big-endian, from 1), and registers and writes the pause only when it reads a
+  Pong carrying that number or a later one (a receiver may answer only its latest ping, RFC 6455
+  §5.5.3). Rules:
+  - one deadline, `command_timeout` from the moment the task picks the pause up, covers the
+    wait for the Pong, the write and the result;
+  - no matching Pong by the deadline: `Unconfirmed`, and the pause was never written;
+  - the connection closes while the pause waits: `Err(Closed)`, never written;
+  - a keepalive ping sent while a pause waits carries the same number, so it cannot displace
+    the barrier's Pong; the barrier ping does not start the keepalive clock;
+  - other commands are not held behind a waiting pause and may overtake it;
+  - a Pong carrying a number that was never sent releases nothing.
+  Measured on the WiiM, 2026-11-28 (protocol reference §25): the payload came back exact in 10
+  of 10 pings. Tests: `a_pause_is_not_written_until_its_ping_is_answered`,
+  `a_paused_report_sent_before_the_barrier_pong_does_not_confirm`,
+  `pauses_issued_together_all_settle`,
+  `a_pause_held_at_the_barrier_when_the_connection_closes_is_an_error`,
+  `a_command_issued_during_the_barrier_overtakes_the_pause`.
+- Simulator: `SimReceiver::before_pong` sends one staged report just ahead of the Pong to the
+  next Ping it reads.
 - Not offered, because unmeasured: queue edits (only method and status of the official edits
   were captured), and any behaviour for a track that cannot be played.
 - Simulator: `loadCloudQueue` starts at the load's `position`. Entry changes are driven by the
