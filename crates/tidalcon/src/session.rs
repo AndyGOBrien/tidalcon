@@ -88,7 +88,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// | Command | Target state |
 /// | --- | --- |
 /// | [`play`](Session::play) | player is playing |
-/// | [`pause`](Session::pause) | player is paused |
+/// | [`pause`](Session::pause) | player is paused, by its latest report, when the result arrives or after |
 /// | [`set_volume`](Session::set_volume) | volume within 0.005 of the requested level |
 /// | [`set_mute`](Session::set_mute) | mute flag as requested |
 /// | [`play_track`](Session::play_track) | the requested track is current **and** the player is playing |
@@ -97,7 +97,9 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 ///
 /// Only state reported after the command was issued counts; what the mirror already showed
 /// does not. The report is not tied to the command, though: if another controller causes the
-/// target state in the same window, that counts too.
+/// target state in the same window, that counts too. A target state is remembered once seen,
+/// even if the state moves on before the result arrives; [`pause`](Session::pause) and
+/// [`play_tracks`](Session::play_tracks) are stricter, as their own documentation says.
 ///
 /// # Examples
 ///
@@ -191,17 +193,26 @@ impl fmt::Debug for LoadReceipt {
 }
 
 /// A state a command aims for, checked against notifications received after it was registered.
-/// `Started`: the entry reported current, and after that a playing state. `current` follows the
-/// media reports, so a playing report that belongs to an earlier entry does not count.
-enum Target { Playing, Paused, Level(f64), Mute(bool), Media(String), Started { entry: String, current: bool } }
+/// Most targets latch: once seen they stay met, whatever is reported next. Two do not:
+///
+/// * `Paused` is met only while the latest player report since the command is paused **and** the
+///   command's result has arrived (`answered`). Reports reach the session in the order the
+///   receiver sent them, so a paused report from before the command that a later one contradicts
+///   cannot confirm a pause.
+/// * `Started`: the entry reported current in the queue loaded, and after that a playing state.
+///   `current` follows the media and queue reports, so a playing report that belongs to an earlier
+///   entry, or to a queue another controller loaded meanwhile, does not count.
+enum Target { Playing, Paused { held: bool }, Level(f64), Mute(bool), Media(String), Started { queue: String, entry: String, current: bool } }
 
 impl Target {
-    fn met(&mut self, msg: &Incoming) -> bool {
+    fn met(&mut self, msg: &Incoming, answered: bool) -> bool {
         match (self, msg) {
-            (Target::Started { entry, current }, Incoming::Media(m)) => { *current = m.item_id == *entry; false }
+            (Target::Paused { held }, Incoming::PlayerStatus(p)) => { *held = p.state == PlayerState::Paused; *held && answered }
+            (Target::Paused { held }, _) => *held && answered,
+            (Target::Started { queue, current, .. }, Incoming::Queue(q)) => { *current &= q.queue_id == *queue; false }
+            (Target::Started { entry, current, .. }, Incoming::Media(m)) => { *current = m.item_id == *entry; false }
             (Target::Started { current, .. }, Incoming::PlayerStatus(p)) => *current && p.state == PlayerState::Playing,
             (Target::Playing, Incoming::PlayerStatus(p)) => p.state == PlayerState::Playing,
-            (Target::Paused, Incoming::PlayerStatus(p)) => p.state == PlayerState::Paused,
             (Target::Level(level), Incoming::Device(d)) => (d.level - *level).abs() <= 0.005,
             (Target::Mute(mute), Incoming::Device(d)) => d.mute == *mute,
             (Target::Media(id), Incoming::Media(m)) => m.media_id == *id,
@@ -251,7 +262,7 @@ impl Tracker {
     fn incoming(&mut self, msg: &Incoming, now: Instant) {
         self.settle(now);
         if let Incoming::RequestResult { request_id, result_code } = *msg && let Some(p) = self.0.get_mut(&request_id) { p.result = Some(result_code); }
-        for p in self.0.values_mut() { p.unmet.retain_mut(|t| !t.met(msg)); }
+        for p in self.0.values_mut() { let answered = p.result.is_some(); p.unmet.retain_mut(|t| !t.met(msg, answered)); }
         self.settle(now);
     }
 
@@ -455,21 +466,26 @@ impl Session {
     pub async fn play(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Play { request_id }, vec![Target::Playing]).await }
     /// Pauses playback.
     ///
-    /// [`Outcome::Confirmed`] means the receiver returned result 0 **and** a player report
-    /// showing paused was received after this command was issued. A paused state the mirror
-    /// already held when the command was issued never confirms it, so a caller may treat
-    /// `Confirmed` as fresh evidence that the receiver was paused after the call began. (On the
-    /// one receiver measured, that report arrived 10 to 15 ms after the command, ahead of the
-    /// result.)
+    /// [`Outcome::Confirmed`] means the receiver returned result 0 for this command, and that
+    /// the receiver's latest player report, at that moment or later within the timeout, showed
+    /// paused. That report must itself have been read after the command was issued: a paused
+    /// state the mirror already held never confirms. Unlike the other commands, a paused report
+    /// that a later report contradicts before the result arrives does not count.
     ///
-    /// The report is not tied to the command, though. One caused by another controller in the
-    /// same window counts, and so would the short paused report a receiver sends while a load
-    /// is starting up; pausing in the first two seconds of a load has not been measured.
+    /// Reports and the result reach this controller in the order the receiver sent them, so
+    /// `Confirmed` says: when the receiver answered this pause, or afterwards, its own most
+    /// recent word was "paused". (On the one receiver measured, that report arrived 10 to 15 ms
+    /// after the command, just ahead of the result.)
+    ///
+    /// It does not say this command caused it: another controller's pause in the same window
+    /// reads the same. Nor does it say the receiver stays paused: check [`State`] for what
+    /// came after. Pausing during the first two seconds of a load, while the receiver passes
+    /// through a short paused report by itself, has not been measured.
     ///
     /// # Errors
     ///
     /// [`Error::Closed`] if the session has already ended.
-    pub async fn pause(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Pause { request_id }, vec![Target::Paused]).await }
+    pub async fn pause(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Pause { request_id }, vec![Target::Paused { held: false }]).await }
     /// Skips to the next item in the receiver's queue.
     ///
     /// The best outcome is [`Outcome::Acknowledged`]; watch [`State::media`] for the new track.
@@ -627,22 +643,40 @@ impl Session {
     /// has two entries.
     ///
     /// [`LoadReceipt::outcome`] is [`Outcome::Confirmed`] when, before the timeout, the
-    /// receiver returned result 0, reported the start entry as current and, after that, reported
-    /// a playing state. A receiver that refuses the load, or does not answer, still leaves a
-    /// queue at the queue service: the receipt is returned with that outcome
-    /// ([`Outcome::Rejected`], [`Outcome::Unconfirmed`]), and what the receiver is doing is in
-    /// the [`State`]. Nothing is retried.
+    /// receiver returned result 0, reported the start entry as current in this queue and, after
+    /// that, reported a playing state.
     ///
-    /// What was measured (one WiiM receiver, 2026-11-28, queues of three and five tracks; see
-    /// the protocol reference, §24): the receiver advances from entry to entry without a
-    /// controller, attached or not; it reports each entry as it starts; `next` and `previous`
-    /// move between entries; a start index and a start position are honoured; after the last
-    /// entry it reports paused and nothing more.
+    /// # What you get back
     ///
-    /// Not measured, and not offered: editing a queue once loaded, a list longer than five
-    /// tracks, and what a track that cannot be played does to the list. At most
-    /// [`MAX_TRACKS`](crate::MAX_TRACKS) tracks are accepted; a longer list is refused whole,
-    /// never shortened.
+    /// * **A receipt, whatever the receiver answered.** Once the load has been handed to the
+    ///   connection, the queue id and every entry id come back with the outcome: confirmed,
+    ///   acknowledged, refused ([`Outcome::Rejected`]) or unanswered ([`Outcome::Unconfirmed`],
+    ///   which is also what a connection lost while the load was pending gives). An unanswered
+    ///   load may still have started: read the [`State`] before loading again.
+    /// * **An error, and no ids**, if nothing was sent to the receiver: see Errors. With
+    ///   [`Error::Cloud`] or [`Error::Closed`] a queue may already exist at the queue service.
+    ///   It is never loaded and this crate cannot delete it.
+    /// * **Nothing, if you drop the future.** The queue may have been created, and a load already
+    ///   handed to the connection may still play. Nothing is ever retried for you.
+    ///
+    /// # What was measured
+    ///
+    /// On one WiiM receiver, 2026-11-28, with queues of three and five tracks created by the
+    /// requests this function sends (protocol reference, §24): the receiver advances from entry
+    /// to entry with or without a controller attached; it reports each entry as it starts;
+    /// `next` and `previous` move between entries; a start index and a start position are
+    /// honoured; after the last entry it reported paused, and nothing more in the 30 seconds
+    /// watched. This function itself, as released, has run against the simulator only.
+    ///
+    /// # Limits
+    ///
+    /// * At most [`MAX_TRACKS`](crate::MAX_TRACKS) tracks; a longer list is refused whole,
+    ///   never shortened. Lists longer than five tracks are accepted but were never measured.
+    /// * This crate offers no way to edit a queue once loaded. (The official apps do edit
+    ///   theirs; those requests were not captured whole.) To change the list, load a new one.
+    /// * What a track that cannot be played does to the list is unknown.
+    /// * The entry ids are mapped to `tracks` by the order of the queue service's listing,
+    ///   which was the order sent in every measured reply.
     ///
     /// # Errors
     ///
@@ -657,7 +691,7 @@ impl Session {
     ///   queue service and was never loaded.
     /// * [`Error::Cloud`] as for [`play_track`](Session::play_track); also, without a status, if
     ///   the queue service does not list exactly the tracks sent, in order, each under its own
-    ///   entry id. The queue may then exist; it was not loaded.
+    ///   entry id, with a matching total. The queue may then exist; it was not loaded.
     ///
     /// # Examples
     ///
@@ -684,7 +718,7 @@ impl Session {
         let (queue_id, entry_ids) = cloud::create_queue(&self.queue_url, account, tracks).await?;
         let (access_token, queue_url, track_box, queue, item_id) = (account.access_token.clone(), self.queue_url.clone(), Box::new(track.clone()), queue_id.clone(), entry_ids[start.index].clone());
         let outcome = self.command(|request_id| Command::LoadCloudQueue { access_token, queue_url, queue_id: queue, item_id, track: track_box, position_ms, request_id },
-            vec![Target::Started { entry: entry_ids[start.index].clone(), current: false }]).await?;
+            vec![Target::Started { queue: queue_id.clone(), entry: entry_ids[start.index].clone(), current: false }]).await?;
         Ok(LoadReceipt { queue_id, entry_ids, outcome })
     }
 
@@ -864,10 +898,10 @@ mod tests {
     fn settles_by_the_rules() {
         let t0 = Instant::now();
         let ms = Duration::from_millis;
-        let (mut t, mut rx) = one(Some(Target::Paused), t0);
-        t.incoming(&player(PlayerState::Paused), t0 + ms(1));
+        let (mut t, mut rx) = one(Some(Target::Playing), t0);
+        t.incoming(&player(PlayerState::Playing), t0 + ms(1));
         assert!(rx.try_recv().is_err(), "a state alone does not settle");
-        t.incoming(&player(PlayerState::Playing), t0 + ms(2));
+        t.incoming(&player(PlayerState::Paused), t0 + ms(2));
         t.incoming(&result(1, 0), t0 + ms(3));
         assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed), "latched");
         let (mut t, mut rx) = one(Some(Target::Level(0.3)), t0);
@@ -896,6 +930,57 @@ mod tests {
         let (mut t, mut rx) = one(Some(Target::Playing), t0);
         t.close(t0 + ms(1));
         assert_eq!(rx.try_recv(), Ok(Outcome::Unconfirmed));
+    }
+
+    /// `pause` does not latch: the latest player report must be paused once the result is in.
+    #[test]
+    fn a_pause_needs_paused_to_be_the_latest_report_at_or_after_the_result() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let paused = || Some(Target::Paused { held: false });
+        // A paused report from before the command, read after it, then contradicted: not confirmed.
+        let (mut t, mut rx) = one(paused(), t0);
+        t.incoming(&player(PlayerState::Paused), t0 + ms(1));
+        t.incoming(&player(PlayerState::Playing), t0 + ms(2));
+        t.incoming(&result(1, 0), t0 + ms(3));
+        assert!(rx.try_recv().is_err(), "playing was the latest word when the result came");
+        t.settle(t0 + D);
+        assert_eq!(rx.try_recv(), Ok(Outcome::Acknowledged));
+        // The measured order: paused, then the result.
+        let (mut t, mut rx) = one(paused(), t0);
+        t.incoming(&player(PlayerState::Paused), t0 + ms(1));
+        assert!(rx.try_recv().is_err(), "a state alone does not settle");
+        t.incoming(&result(1, 0), t0 + ms(2));
+        assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed));
+        // The result first, the report after; and a report that is not a player report in between.
+        let (mut t, mut rx) = one(paused(), t0);
+        t.incoming(&result(1, 0), t0 + ms(1));
+        t.incoming(&Incoming::Device(DeviceStatus { level: 0.3, mute: false }), t0 + ms(2));
+        assert!(rx.try_recv().is_err());
+        t.incoming(&player(PlayerState::Paused), t0 + ms(3));
+        assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed));
+    }
+
+    /// `play_tracks`: the entry current in the queue loaded, then PLAYING. A playing report for
+    /// an earlier entry, another entry, or another controller's queue does not count.
+    #[test]
+    fn a_start_needs_the_entry_then_playing_in_the_same_queue() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let media = |item: &str| Incoming::Media(crate::Media { item_id: item.into(), media_id: "42".into(), title: None, artists: vec![], album: None, duration_ms: None, image_url: None });
+        let queue = |id: &str| Incoming::Queue(crate::QueueRef { queue_id: id.into(), repeat_mode: "OFF".into(), shuffled: false });
+        let started = || Some(Target::Started { queue: "q".into(), entry: "e-1".into(), current: false });
+        // The measured order: queue, entry, paused, buffering, result, entry again, playing.
+        let (mut t, mut rx) = one(started(), t0);
+        for (i, m) in [queue("q"), media("e-1"), player(PlayerState::Paused), player(PlayerState::Buffering), result(1, 0), media("e-1")].iter().enumerate() { t.incoming(m, t0 + ms(i as u64)); }
+        assert!(rx.try_recv().is_err(), "not playing yet");
+        t.incoming(&player(PlayerState::Playing), t0 + ms(9));
+        assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed));
+        // Another controller's queue arrives between the entry and the playing report.
+        let (mut t, mut rx) = one(started(), t0);
+        for (i, m) in [queue("q"), media("e-1"), result(1, 0), queue("theirs"), player(PlayerState::Playing)].iter().enumerate() { t.incoming(m, t0 + ms(i as u64)); }
+        t.settle(t0 + D);
+        assert_eq!(rx.try_recv(), Ok(Outcome::Acknowledged), "the playing report belongs to the other queue");
     }
 
     /// `play_track`: result 0 plus the requested media id and PLAYING, in any order, each latched.
@@ -928,9 +1013,9 @@ mod tests {
     #[test]
     fn close_settles_overdue_entries_by_the_rules() {
         let t0 = Instant::now();
-        let (mut t, mut overdue) = one(Some(Target::Paused), t0);
+        let (mut t, mut overdue) = one(Some(Target::Paused { held: false }), t0);
         let (reply, mut fresh) = oneshot::channel();
-        t.insert(2, vec![Target::Paused], t0 + 2 * D, reply);
+        t.insert(2, vec![Target::Paused { held: false }], t0 + 2 * D, reply);
         t.incoming(&result(1, 0), t0 + Duration::from_millis(1));
         t.incoming(&result(2, 0), t0 + Duration::from_millis(1));
         t.close(t0 + D + Duration::from_secs(3));
@@ -942,7 +1027,7 @@ mod tests {
     fn a_result_after_the_deadline_does_not_count() {
         let t0 = Instant::now();
         let late = t0 + D + Duration::from_millis(1);
-        for (target, code) in [(Some(Target::Paused), 0), (None, 0), (Some(Target::Paused), 1002)] {
+        for (target, code) in [(Some(Target::Paused { held: false }), 0), (None, 0), (Some(Target::Paused { held: false }), 1002)] {
             let (mut t, mut rx) = one(target, t0);
             t.incoming(&player(PlayerState::Paused), t0 + Duration::from_millis(1));
             t.incoming(&result(1, code), late);
@@ -953,7 +1038,7 @@ mod tests {
     #[test]
     fn a_state_after_the_deadline_does_not_count() {
         let t0 = Instant::now();
-        let (mut t, mut rx) = one(Some(Target::Paused), t0);
+        let (mut t, mut rx) = one(Some(Target::Paused { held: false }), t0);
         t.incoming(&result(1, 0), t0 + Duration::from_millis(1));
         t.incoming(&player(PlayerState::Paused), t0 + D + Duration::from_millis(1));
         assert_eq!(rx.try_recv(), Ok(Outcome::Acknowledged));

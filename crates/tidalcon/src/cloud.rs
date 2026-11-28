@@ -101,22 +101,25 @@ pub const MAX_TRACKS: usize = 100;
 
 /// Creates a cloud queue of `tracks` (steps 1 and 2); returns the queue id and one item id per
 /// track, in the order of `tracks`. A listing that is not exactly the tracks sent, in order, each
-/// under its own item id, is an error: the caller is never handed a partial or reordered queue.
+/// under its own item id, with a `total` that agrees, is an error: the caller is never handed a
+/// partial or reordered queue. Items are matched to tracks by the listing's order (the order sent,
+/// in every measured reply); two entries of the same track cannot be told apart any other way.
 pub(crate) async fn create_queue(queue_url: &str, account: &Account, tracks: &[Track]) -> Result<(String, Vec<String>), Error> {
     let client = client()?;
     let query = [("countryCode", account.country_code.as_str()), ("locale", "en_US"), ("deviceType", "DESKTOP")];
     let mut url = Url::parse_with_params(queue_url, query).map_err(|_| cloud(None))?;
     let created = fetch(client.post(url.clone()).json(&queue_body(tracks)), account).await?;
-    let queue_id = created.get("id").and_then(Value::as_str).ok_or(cloud(None))?;
+    let queue_id = created.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()).ok_or(cloud(None))?;
     url.path_segments_mut().ok().ok_or(cloud(None))?.pop_if_empty().push(queue_id).push("items");
     url.query_pairs_mut().append_pair("offset", "0").append_pair("limit", "100");
     let items = fetch(client.get(url), account).await?;
     let listed = items.get("items").and_then(Value::as_array).ok_or(cloud(None))?;
-    // `media_id` was a string in every measured reply; a number is accepted too.
+    // `media_id` is accepted as a string or as a number.
     let same = |item: &Value, track: &Track| item.get("media_id").is_some_and(|m| m.as_str() == Some(&track.id) || m.as_u64().is_some_and(|n| n.to_string() == track.id));
     let ids: Vec<String> = listed.iter().filter_map(|i| i.get("id")?.as_str().filter(|id| !id.is_empty()).map(str::to_owned)).collect();
     let distinct = ids.iter().collect::<std::collections::HashSet<_>>().len() == ids.len();
-    let whole = items.get("total").is_none_or(|t| t.as_u64() == Some(tracks.len() as u64));
+    // One page must be the whole queue: the service's own count has to agree, and the page must start at 0.
+    let whole = items.get("total").and_then(Value::as_u64) == Some(tracks.len() as u64) && items.get("offset").is_none_or(|o| o.as_u64() == Some(0));
     if ids.len() != tracks.len() || listed.len() != tracks.len() || !distinct || !whole || !listed.iter().zip(tracks).all(|(i, t)| same(i, t)) { return Err(cloud(None)); }
     Ok((queue_id.to_owned(), ids))
 }
@@ -188,7 +191,7 @@ mod tests {
     async fn bad_payloads_have_no_status() {
         let malformed = ResponseTemplate::new(200).set_body_string("{not json");
         for (created, items) in [(malformed.clone(), items()), (ok(json!({"id": 5})), items()), (ok(json!({})), items()),
-            (ok(json!({"id": "q-1"})), malformed), (ok(json!({"id": "q-1"})), ok(json!({"items": []}))), (ok(json!({"id": "q-1"})), ok(json!({"items": [{}]})))] {
+            (ok(json!({"id": ""})), items()), (ok(json!({"id": "q-1"})), malformed), (ok(json!({"id": "q-1"})), ok(json!({"items": []}))), (ok(json!({"id": "q-1"})), ok(json!({"items": [{}]})))] {
             let s = server(created, items).await;
             assert_cloud(run(&s).await, None);
         }
@@ -259,6 +262,8 @@ mod tests {
             json!({"items": [good[0], good[1], {"media_id": "7"}]}),                            // no id
             json!({"items": [good[0], good[1], item("e-3", json!(null))]}),                     // no track
             json!({"items": good, "total": 4}),                                                 // more exist than were listed
+            json!({"items": good}),                                                             // no count to check against
+            json!({"items": good, "total": 3, "offset": 1}),                                    // not the first page
         ];
         for listing in listings {
             let s = MockServer::start().await;

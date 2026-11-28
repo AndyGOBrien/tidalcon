@@ -102,10 +102,12 @@ and `set_mute` are tested against the simulator only.
 Known limits:
 
 - **No automatic reconnect.** A lost connection ends the session with a reason; attach again.
-- **`play_tracks` starts a list of at most 100 tracks** (measured with three and five). A queue
-  cannot be edited once loaded; what an unplayable track does to a list is unknown. No shuffle
-  or repeat, and no choice of audio quality (it always asks for the highest). Whether playback
-  continues after the access token expires is unknown.
+- **`play_tracks` starts a list of at most 100 tracks.** Lists of three and five were measured,
+  on one receiver, with an instrumented build; the released function has run against the
+  simulator only. This crate offers no way to edit a queue once loaded, and what an unplayable
+  track does to a list is unknown. No shuffle or repeat, and no choice of audio quality (it
+  always asks for the highest). Whether playback continues after the access token expires is
+  unknown.
 - **Other receiver models are untested.**
 - **Nothing is ever retried.** A command that gets no answer is reported as `Unconfirmed`; it
   may still have taken effect.
@@ -120,8 +122,8 @@ The guide's [section 15](docs/guide.md#15-what-is-verified-and-what-is-not) has 
 ids, access tokens or raw payloads.
 
 The `tungstenite` dependency does log complete frames at `TRACE` (and close frames at `DEBUG`)
-through the `log` crate. Those frames carry the user id and, for `play_track`, the access
-token. **Do not enable `TRACE` or `DEBUG` for the `tungstenite` and `tokio_tungstenite` targets
+through the `log` crate. Those frames carry the user id and, for `play_track` and
+`play_tracks`, the access token. **Do not enable `TRACE` or `DEBUG` for the `tungstenite` and `tokio_tungstenite` targets
 in builds that handle real sessions.**
 
 `play_track` hands the access token to the receiver, as the official apps do. No refresh token

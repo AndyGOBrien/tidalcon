@@ -48,6 +48,7 @@ async fn setup(status: u16) -> (MockServer, SimReceiver, Session) {
 
 fn commands(sim: &SimReceiver) -> Vec<Value> { sim.received().into_iter().filter(|m| m["command"] != "startSession").collect() }
 fn media(item: &str, id: &str) -> Value { json!({"command": "notifyMediaChanged", "mediaInfo": {"itemId": item, "mediaId": id}}) }
+fn queue(id: &str) -> Value { json!({"command": "notifyQueueChanged", "queueInfo": {"maxAfterSize": 10, "maxBeforeSize": 10, "queueId": id, "repeatMode": "OFF", "shuffled": false}}) }
 fn player(state: &str) -> Value { json!({"command": "notifyPlayerStatusChanged", "duration": 1000, "playerState": state, "progress": 0}) }
 
 #[tokio::test]
@@ -64,20 +65,32 @@ async fn a_list_is_loaded_at_the_start_and_the_receipt_maps_entries() {
     assert_eq!((posted["repeat_mode"].clone(), posted["shuffled"].clone()), (json!("off"), json!(false)));
     // The load names the start entry (the second occurrence of track 111) and the position.
     let sent = commands(&sim);
-    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent.len(), 1);
     assert_eq!((sent[0]["command"].as_str(), sent[0]["currentMediaInfo"]["itemId"].as_str(), sent[0]["currentMediaInfo"]["mediaId"].as_str(), sent[0]["position"].as_u64()),
         (Some("loadCloudQueue"), Some("e-3"), Some("111"), Some(15_000)));
     assert_eq!((sent[0]["queueInfo"]["queueId"].as_str(), sent[0]["queueInfo"]["repeatMode"].as_str(), sent[0]["queueInfo"]["shuffled"].as_bool()), (Some("q-1"), Some("off"), Some(false)));
     let state = s.state().borrow().clone();
     assert_eq!(state.media.as_ref().and_then(|m| receipt.index_of(&m.item_id)), Some(2));
     assert_eq!(state.player.as_ref().map(|p| (p.state.clone(), p.progress_ms)), Some((PlayerState::Playing, 15_000)));
-    // The receiver moves on by itself: the entry it reports maps back into the list.
-    sim.broadcast(media("e-2", "222"));
-    let state = wait_for(&s, |st| st.media.as_ref().is_some_and(|m| m.item_id == "e-2")).await;
-    assert_eq!(receipt.index_of(&state.media.unwrap().item_id), Some(1));
     assert_eq!(receipt.index_of("sim-item-1"), None, "an entry of another queue");
     let shown = format!("{receipt:?}");
     assert!(!shown.contains("q-1") && !shown.contains("e-1") && shown.contains("Confirmed"), "{shown}");
+}
+
+/// The receiver moves on by itself: each entry it reports maps back into the list, the two
+/// occurrences of one track apart.
+#[tokio::test]
+async fn entries_reported_as_the_receiver_advances_map_to_the_list() {
+    let (_q, sim, s) = setup(200).await;
+    let receipt = bounded(s.play_tracks(&account(), &tracks(), Start::default())).await.unwrap();
+    assert_eq!(receipt.outcome, Outcome::Confirmed);
+    let index = |st: &State| st.media.as_ref().and_then(|m| receipt.index_of(&m.item_id));
+    assert_eq!(index(&s.state().borrow()), Some(0));
+    for (entry, id, at) in [("e-2", "222", 1), ("e-3", "111", 2)] {
+        sim.broadcast(media(entry, id));
+        let state = wait_for(&s, |st| index(st) == Some(at)).await;
+        assert_eq!(state.media.unwrap().media_id, id);
+    }
 }
 
 /// The queue exists either way: a refused or unanswered load still returns the receipt.
@@ -98,6 +111,8 @@ async fn playing_counts_only_after_the_start_entry_is_current() {
     for (reports, outcome) in [
         (vec![player("PLAYING"), media("e-1", "111")], Outcome::Acknowledged),                                  // the old entry's playing report
         (vec![media("e-1", "111"), media("e-9", "999"), player("PLAYING")], Outcome::Acknowledged),             // another entry took over
+        (vec![media("e-3", "111"), player("PLAYING")], Outcome::Acknowledged),                                  // the same track, the other entry
+        (vec![media("e-1", "111"), queue("theirs"), player("PLAYING")], Outcome::Acknowledged),                 // another controller's queue
         (vec![media("e-1", "111"), player("BUFFERING"), player("PLAYING")], Outcome::Confirmed),
     ] {
         let (_q, sim, s) = setup(200).await;
@@ -149,4 +164,37 @@ async fn closed_session_makes_no_request() {
     wait_for(&s, |st| st.connection != tidalcon::Connection::Attached).await;
     assert!(matches!(bounded(s.play_tracks(&account(), &tracks(), Start::default())).await, Err(Error::Closed)));
     assert!(q.received_requests().await.unwrap().is_empty());
+}
+
+/// The session ends while the queue is being created: the queue exists, nothing is loaded, no receipt.
+#[tokio::test]
+async fn a_session_that_ends_during_queue_creation_loads_nothing() {
+    let q = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/v1/queues")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "q-1"})).set_delay(Duration::from_millis(300))).mount(&q).await;
+    let items = json!({"items": [{"id": "e-1", "media_id": "111"}], "offset": 0, "limit": 100, "total": 1});
+    Mock::given(method("GET")).and(path("/v1/queues/q-1/items")).respond_with(ResponseTemplate::new(200).set_body_json(items)).mount(&q).await;
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let options = Options { command_timeout: TIMEOUT, queue_url: format!("{}/v1/queues", q.uri()), ..Options::default() };
+    let s = Session::attach_with(sim.addr(), sim.pin(), USER, options).await.unwrap();
+    let (account, one) = (account(), [track("111", 38)]);
+    let end = async { tokio::time::sleep(Duration::from_millis(50)).await; sim.end_session(); };
+    let (r, ()) = bounded(async { tokio::join!(s.play_tracks(&account, &one, Start::default()), end) }).await;
+    assert!(matches!(r, Err(Error::Closed)), "{r:?}");
+    assert_eq!(q.received_requests().await.unwrap().len(), 2, "the queue was created and listed");
+    assert!(commands(&sim).is_empty(), "and never loaded");
+}
+
+/// The connection is lost after the load was sent: the receipt comes back, unconfirmed, ids intact.
+#[tokio::test]
+async fn a_connection_lost_while_the_load_is_pending_returns_an_unconfirmed_receipt() {
+    let (_q, sim, s) = setup(200).await;
+    sim.fault(Fault::HeldResult);
+    let drop = async {
+        bounded(async { while commands(&sim).is_empty() { tokio::time::sleep(Duration::from_millis(5)).await } }).await;
+        sim.drop_connections();
+    };
+    let (account, tracks) = (account(), tracks());
+    let (receipt, ()) = bounded(async { tokio::join!(s.play_tracks(&account, &tracks, Start::default()), drop) }).await;
+    let receipt = receipt.unwrap();
+    assert_eq!((receipt.outcome, receipt.queue_id.as_str(), receipt.entry_ids.len(), receipt.index_of("e-3")), (Outcome::Unconfirmed, "q-1", 3, Some(2)));
 }

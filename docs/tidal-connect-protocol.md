@@ -2005,14 +2005,16 @@ receivers or firmware.
 five, items (each as the single item this project already sent, `original_order` `"0"`, `"1"`, …)
 returned an id. GET `/queues/{id}/items` returned the items in the order sent with `total` equal
 to the count. With `limit=2` the five came back as pages of 2, 2 and 1 at `offset` 0, 2 and 4.
-A track sent twice got two distinct item ids.
+A track sent twice got two distinct item ids. The probe compared `media_id` after normalizing
+it, so whether the service returns it as a string or a number was not recorded; nor were the
+items' other fields.
 
 **[O] The receiver plays through the list by itself.** After one `loadCloudQueue` naming `E1`,
 it played `E1`, `E2`, `E3` with no further command. At each boundary (six observed):
 
 | t (ms) | Message |
 | ---: | --- |
-| 0 | `notifyMediaChanged` (next item id and track; stream `customData`) |
+| 0 | `notifyMediaChanged` (next item id and track; `customData` present, contents not recorded) |
 | 0 | BUFFERING, progress and duration still the **previous** item's |
 | 1060–1280 | PLAYING, same stale progress and duration |
 | +650–760 | PLAYING progress=557, duration of the new item |
@@ -2025,7 +2027,7 @@ item still current. Nothing further for 30 s: no IDLE, no session end. The same 
 queue earlier that day.
 
 **[O] `next` and `previous`** each returned result 0, then IDLE (0, 0), `notifyMediaChanged` for
-the neighbouring item (first without, then with stream `customData`), BUFFERING, and PLAYING from
+the neighbouring item (first without `customData`, then with), BUFFERING, and PLAYING from
 0 about 2.2 s after the command. `next` on the last item returned result 0 and changed nothing.
 `previous` was only sent about 5 s into an item, and never on the first item.
 

@@ -481,11 +481,12 @@ async fn start_album(session: &Session, account: &Account, album: &[Track]) -> R
     if receipt.outcome != Outcome::Confirmed {
         println!("not confirmed: {:?}", receipt.outcome);
     }
-    // Later: which track is the receiver on?
+    // Later: which track is the receiver's current entry? (Whether it is playing is a separate
+    // question: read `state.player`.)
     let state = session.state().borrow().clone();
     match state.media.and_then(|m| receipt.index_of(&m.item_id)) {
-        Some(index) => println!("playing {}", album[index].title),
-        None => println!("the receiver is playing something this list did not start"),
+        Some(index) => println!("current: {}", album[index].title),
+        None => println!("the receiver's current entry is not from this list"),
     }
     Ok(())
 }
@@ -496,17 +497,24 @@ async fn start_album(session: &Session, account: &Account, album: &[Track]) -> R
   track listed twice has two entries, so map by entry, not by track id.
 - **A refused or unanswered load still returns the receipt**, with that outcome: the queue
   exists at the queue service either way. An `Err` means nothing was sent to the receiver.
-- **`Confirmed` means** result 0, the start entry reported as current, and after that a playing
-  report.
+- **`Confirmed` means** result 0, the start entry reported as current in this queue, and after
+  that a playing report.
+- **Dropping the future returns nothing**, but the queue may exist and a load already sent may
+  still play. Read the state before loading again.
 - **At a track boundary the player counters lag.** The receiver reports the new entry first,
   then for about two seconds `buffering` and `playing` reports that still carry the previous
-  track's position and duration. Take the entry from `media`; do not pair it with `player`
-  until the reported duration has changed.
-- **At the end of the list** the receiver reports `paused` near the end of the last track, and
-  nothing more. `next` on the last entry is accepted and changes nothing.
+  track's position and duration. Take the entry from `media`, and treat `player`'s position as
+  of uncertain ownership for those two seconds. A changed duration shows the counters have
+  caught up, but two neighbouring tracks of equal length give no such sign.
+- **At the end of the list** the receiver reported `paused` near the end of the last track,
+  the last entry still current, and nothing more in the 30 seconds watched. `next` on the last
+  entry was accepted and changed nothing.
+- **Measured on one receiver, with lists of three and five tracks**; the released function has
+  run against the simulator only (section 15).
 - **At most `MAX_TRACKS` (100) tracks.** A longer list is refused whole, never shortened.
-- **Not offered, because never measured:** editing a loaded queue, and any promise about a
-  track that cannot be played. To change the list, load a new one.
+- **Not offered:** editing a loaded queue (the official apps' edit requests were not captured
+  whole). To change the list, load a new one. What a track that cannot be played does to a list
+  is unknown.
 
 Adding to the queue, shuffle, repeat and choosing the audio quality are not implemented.
 
@@ -758,14 +766,14 @@ agrees with that document. It does not show that your code works with every real
   | --- | --- | --- |
   | nothing | the receiver | `enroll` (TLS handshake only) |
   | user id | the receiver, after the pin check | `attach` |
-  | access token | TIDAL's queue service, and the receiver | `play_track` only |
+  | access token | TIDAL's queue service, and the receiver | `play_track` and `play_tracks` only |
   | refresh token | nobody | never |
 
 - **This crate's own output is redacted.** `Debug` and `Display` of its types and errors leave
   out user ids, session ids and access tokens.
 - **One dependency is not.** `tungstenite` logs complete WebSocket frames at `TRACE` and close
   frames at `DEBUG` through the `log` crate. Those frames contain the user id and, for
-  `play_track`, the access token. **Do not enable `TRACE` or `DEBUG` for the `tungstenite` and
+  `play_track` and `play_tracks`, the access token. **Do not enable `TRACE` or `DEBUG` for the `tungstenite` and
   `tokio_tungstenite` log targets** in a build that handles real sessions.
 - **Receiver text is untrusted.** Names, titles and model strings come from the network. Escape
   them before writing to a terminal or embedding them in HTML.

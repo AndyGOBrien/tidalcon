@@ -283,16 +283,24 @@ impl Session { pub async fn play_tracks(&self, account: &Account, tracks: &[Trac
   `repeat_mode` off and `shuffled` false, as before.
 - Validation before any request: an empty list, more than `MAX_TRACKS`, an empty track id, an
   empty token, a start index outside the list, a position that does not fit: `InvalidArgument`.
-- The listing must be exactly the tracks sent, in order, each under its own entry id, and
-  `total`, when present, must agree; otherwise `Cloud { status: None }` and nothing is loaded.
+- The listing must be exactly the tracks sent, in order, each under its own entry id, with
+  `total` present and equal and `offset`, if present, 0; otherwise `Cloud { status: None }` and
+  nothing is loaded. This applies to `play_track` too, whose listing check used to read only
+  the first item's id. Entries map to tracks by listing order.
   The list is never truncated. `MAX_TRACKS` is one listing page, the request already in use;
   nothing longer than five tracks has been measured.
-- Outcome: `Confirmed` = result 0, the start entry reported current, then a playing report.
+- Outcome: `Confirmed` = result 0, the start entry reported current in the queue loaded (a
+  report of another queue cancels it), then a playing report.
   The receipt is returned for every outcome once the queue exists. `Err(Closed)` after the
   queue was created means it was never loaded.
 - `play_track` is unchanged in what it sends and in its outcome rule.
-- `pause`: `Confirmed` requires a paused report received after the command was issued; a paused
-  state already mirrored never confirms (test `a_stale_cached_paused_does_not_confirm_a_pause`).
+- `pause` **changed**: it no longer latches. `Confirmed` = result 0 and, when the result arrives
+  or later within the timeout, the latest player report read since the command is paused. A
+  paused state already mirrored never confirms, and neither does a paused report that a later
+  report contradicts before the result (it used to). Frames arrive in the receiver's order, so
+  this says the receiver's own latest word, when it answered the pause, was "paused". Tests:
+  `a_stale_cached_paused_does_not_confirm_a_pause`,
+  `a_pause_contradicted_before_its_result_is_not_confirmed`.
 - Not offered, because unmeasured: queue edits (only method and status of the official edits
   were captured), and any behaviour for a track that cannot be played.
 - Simulator: `loadCloudQueue` starts at the load's `position`. Entry changes are driven by the
