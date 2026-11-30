@@ -3,9 +3,9 @@
 use serde_json::{Value, json};
 use std::time::Duration;
 use tidalcon::protocol::parse;
-use tidalcon::sim::{SimConfig, SimReceiver};
+use tidalcon::sim::{Fault, SimConfig, SimReceiver};
 use tidalcon::state::apply;
-use tidalcon::{CloseReason, Connection, Error, Options, PlayerState, Session, State};
+use tidalcon::{CloseReason, Connection, Error, Options, Outcome, PlayerState, Session, State};
 
 const USER: &str = "12345";
 const WAIT: Duration = Duration::from_secs(5);
@@ -441,4 +441,13 @@ async fn a_ping_from_the_receiver_changes_nothing() {
     sim.broadcast(device(0.5));
     let state = wait_for(&session, |s| s.device.as_ref().is_some_and(|d| d.level == 0.5)).await;
     assert_eq!(state.connection, Connection::Attached);
+}
+
+/// A command the receiver never answers settles at its deadline: the task's timer wakes it, not a frame.
+#[tokio::test]
+async fn an_unanswered_command_settles_at_its_deadline() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let session = Session::attach_with(sim.addr(), sim.pin(), USER, Options { command_timeout: Duration::from_millis(100), ..Options::default() }).await.unwrap();
+    sim.fault(Fault::NoResult);
+    assert_eq!(tokio::time::timeout(WAIT, session.play()).await.expect("settled within 5 s"), Ok(Outcome::Unconfirmed));
 }
