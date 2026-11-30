@@ -1280,4 +1280,122 @@ mod tests {
         assert!(!guard("q", Some("e-2")).holds(&state));
         assert!(!guard("other", Some("e-1")).holds(&state));
     }
+
+    fn ending() -> Ending { Ending { state: watch::channel(State::new()).0, pending: Tracker::default(), held: vec![] } }
+
+    /// A job with no targets, and its reply.
+    fn job(id: u64, command: Command, barrier: bool, guard: Option<Guard>, cancel: Option<Cancel>, deadline: Instant) -> (Job, oneshot::Receiver<Result<Outcome, Error>>) {
+        let (reply, rx) = oneshot::channel();
+        (Job { id, frame: command.to_json(), targets: vec![], barrier, guard, cancel, deadline, reply }, rx)
+    }
+
+    fn pause(id: u64) -> Command { Command::Pause { request_id: id } }
+    /// Unanswered and still owned by the task: neither settled nor dropped.
+    fn waiting(rx: &mut oneshot::Receiver<Result<Outcome, Error>>) -> bool { matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) }
+
+    /// The last check before the write: guard, then cancel flag. A refusal registers nothing.
+    #[test]
+    fn the_release_refuses_a_failed_guard_or_a_set_flag_and_registers_nothing() {
+        let t0 = Instant::now();
+        let mut e = ending();
+        let guard = |queue: &str| Some(Guard { queue_id: queue.into(), item_id: None });
+        let (j, mut rx) = job(1, pause(1), true, guard("q"), Some(Cancel::default()), t0 + D);
+        assert!(e.release(j, t0).is_none());
+        assert_eq!(rx.try_recv(), Ok(Err(Error::GuardFailed)), "no queue in the mirror");
+        e.state.send_modify(|s| { apply(s, &queue("q")); });
+        let (j, mut rx) = job(2, pause(2), true, guard("other"), Some(Cancel::default()), t0 + D);
+        assert!(e.release(j, t0).is_none());
+        assert_eq!(rx.try_recv(), Ok(Err(Error::GuardFailed)));
+        let set = Cancel::default();
+        set.cancel();
+        let (j, mut rx) = job(3, pause(3), true, guard("q"), Some(set.clone()), t0 + D);
+        assert!(e.release(j, t0).is_none());
+        assert_eq!(rx.try_recv(), Ok(Err(Error::Cancelled)));
+        let (j, mut rx) = job(4, pause(4), true, guard("other"), Some(set), t0 + D);
+        assert!(e.release(j, t0).is_none());
+        assert_eq!(rx.try_recv(), Ok(Err(Error::GuardFailed)), "the guard is read first");
+        // The flag set after the job's pong was matched and before the write: read at the release.
+        let late = Cancel::default();
+        let (j, mut rx) = job(5, pause(5), true, guard("q"), Some(late.clone()), t0 + D);
+        assert!(matches!(e.admit(j, t0), Some((Message::Ping(_), _))));
+        assert!(waiting(&mut rx));
+        let (_, j) = e.held.remove(0); // its pong has been matched
+        late.cancel();
+        assert!(e.release(j, t0).is_none());
+        assert_eq!(rx.try_recv(), Ok(Err(Error::Cancelled)));
+        // A new call whose caller has gone is not written either.
+        let (j, rx) = job(6, pause(6), true, guard("q"), Some(Cancel::default()), t0 + D);
+        drop(rx);
+        assert!(e.release(j, t0).is_none());
+        assert_eq!(e.pending.next_deadline(), None, "nothing was registered by any of these");
+        // The guard holds and the flag is clear: registered, and the frame to write comes back.
+        let (j, mut rx) = job(7, pause(7), true, guard("q"), Some(Cancel::default()), t0 + D);
+        assert!(matches!(e.release(j, t0), Some((Message::Text(_), deadline)) if deadline == t0 + D));
+        assert_eq!(e.pending.next_deadline(), Some(t0 + D));
+        assert!(waiting(&mut rx), "written, not settled");
+        // A released command is not taken back by a dropped future.
+        let (j, rx) = job(8, pause(8), true, None, None, t0 + D);
+        drop(rx);
+        assert!(e.release(j, t0).is_some());
+    }
+
+    /// A barrier job is held behind a ping; any other is released at once.
+    #[test]
+    fn admission_holds_a_barrier_job_behind_a_ping() {
+        let t0 = Instant::now();
+        let mut e = ending();
+        let (j, _rx) = job(1, pause(1), true, None, None, t0 + D);
+        let Some((Message::Ping(payload), deadline)) = e.admit(j, t0) else { panic!("a ping") };
+        assert_eq!((e.held.len(), &e.held[0].0[..], deadline), (1, &payload[..], t0 + D));
+        assert_eq!(e.pending.next_deadline(), None, "not registered while held");
+        let (j, _rx) = job(2, Command::Play { request_id: 2 }, false, None, None, t0 + D);
+        assert!(matches!(e.admit(j, t0), Some((Message::Text(_), _))));
+        assert_eq!((e.held.len(), e.pending.next_deadline()), (1, Some(t0 + D)));
+    }
+
+    /// Out of time before the write: an error for a call that promises one, `Unconfirmed` for a
+    /// released command. No ping is begun for a job already out of time. Held jobs expire in
+    /// any order, not as a prefix.
+    #[test]
+    fn a_job_out_of_time_before_its_write_lapses() {
+        let (t0, s) = (Instant::now(), Duration::from_secs);
+        let mut e = ending();
+        let (j, mut rx) = job(1, pause(1), true, None, Some(Cancel::default()), t0 + D);
+        assert!(e.release(j, t0 + D).is_none());
+        assert_eq!(rx.try_recv(), Ok(Err(Error::Cancelled)), "released at its deadline: never written late");
+        let (j, mut rx) = job(2, pause(2), true, None, None, t0 + D);
+        assert!(e.release(j, t0 + D).is_none());
+        assert_eq!(rx.try_recv(), Ok(Ok(Outcome::Unconfirmed)), "the plain pause keeps its released answer");
+        let (j, mut rx) = job(3, pause(3), true, None, Some(Cancel::default()), t0 + D);
+        assert!(e.admit(j, t0 + D).is_none(), "no ping for a job already out of time");
+        assert_eq!((rx.try_recv(), e.held.len()), (Ok(Err(Error::Cancelled)), 0));
+        // Held: a later deadline in front of an earlier one.
+        let (later, mut later_rx) = job(4, pause(4), true, None, None, t0 + s(28));
+        let (earlier, mut earlier_rx) = job(5, pause(5), true, None, Some(Cancel::default()), t0 + s(25));
+        let (plain, mut plain_rx) = job(6, pause(6), true, None, None, t0 + s(25));
+        for j in [later, earlier, plain] { assert!(e.admit(j, t0).is_some()); }
+        assert_eq!(e.next_wake(), Some(t0 + s(25)), "the earliest deadline, wherever it is held");
+        e.expire(t0 + s(25));
+        assert_eq!(earlier_rx.try_recv(), Ok(Err(Error::NoBarrier)));
+        assert_eq!(plain_rx.try_recv(), Ok(Ok(Outcome::Unconfirmed)));
+        assert!(waiting(&mut later_rx), "three seconds left");
+        assert_eq!(e.held.iter().map(|(_, j)| j.id).collect::<Vec<_>>(), [4]);
+    }
+
+    /// At the close, a job that was never written: `Closed` for a new call, overdue or not (its
+    /// pong may have been read); for a released command `Unconfirmed` if overdue, else `Closed`.
+    #[test]
+    fn the_close_answers_the_jobs_never_written() {
+        let t0 = Instant::now();
+        let mut e = ending();
+        let (overdue_new, mut a) = job(1, pause(1), true, None, Some(Cancel::default()), t0);
+        let (overdue_plain, mut b) = job(2, pause(2), true, None, None, t0);
+        let (live, mut c) = job(3, pause(3), true, None, Some(Cancel::default()), t0 + D);
+        for j in [overdue_new, overdue_plain, live] { e.held.push((fresh(), j)); }
+        e.end(CloseReason::Transport);
+        assert_eq!(a.try_recv(), Ok(Err(Error::Closed)));
+        assert_eq!(b.try_recv(), Ok(Ok(Outcome::Unconfirmed)));
+        assert!(matches!(c.try_recv(), Err(oneshot::error::TryRecvError::Closed)), "dropped: its caller returns Closed");
+        assert!(e.held.is_empty());
+    }
 }
