@@ -201,7 +201,6 @@ impl fmt::Debug for LoadReceipt {
 /// It cannot be changed, so its entries can never be separated from the tracks they were
 /// created for. It may be loaded more than once and on another session. The ids are private to
 /// the account: `Debug` output shows only how many entries there are.
-#[expect(dead_code)]
 pub struct PreparedQueue { queue_url: String, queue_id: String, entry_ids: Vec<String>, tracks: Vec<Track> }
 
 impl PreparedQueue {
@@ -866,12 +865,7 @@ impl Session {
     /// # Ok(()) }
     /// ```
     pub async fn play_track(&self, account: &Account, track: &Track) -> Result<Outcome, Error> {
-        if track.id.is_empty() || account.access_token.is_empty() { return Err(Error::InvalidArgument); }
-        if self.closed() { return Err(Error::Closed); }
-        let (queue_id, mut item_ids) = cloud::create_queue(&self.queue_url, account, std::slice::from_ref(track)).await?;
-        let (access_token, queue_url, track_box, item_id) = (account.access_token.clone(), self.queue_url.clone(), Box::new(track.clone()), item_ids.remove(0));
-        let started = Target::Started { queue: queue_id.clone(), entry: item_id.clone(), foreign: false, current: false };
-        self.command(|request_id| Command::LoadCloudQueue { access_token, queue_url, queue_id, item_id, track: track_box, position_ms: 0, request_id }, vec![started], false, None, None).await
+        Ok(self.play_tracks(account, std::slice::from_ref(track), Start::default()).await?.outcome)
     }
 
     /// Starts playing a list of tracks, replacing whatever the receiver was playing. The
@@ -957,15 +951,102 @@ impl Session {
     /// # Ok(()) }
     /// ```
     pub async fn play_tracks(&self, account: &Account, tracks: &[Track], start: Start) -> Result<LoadReceipt, Error> {
-        let position_ms = u64::try_from(start.position.as_millis()).map_err(|_| Error::InvalidArgument)?;
-        let track = tracks.get(start.index).ok_or(Error::InvalidArgument)?;
-        if tracks.len() > cloud::MAX_TRACKS || tracks.iter().any(|t| t.id.is_empty()) || account.access_token.is_empty() { return Err(Error::InvalidArgument); }
+        // The start is checked before anything is created.
+        if u64::try_from(start.position.as_millis()).is_err() || start.index >= tracks.len() { return Err(Error::InvalidArgument); }
+        let prepared = self.prepare_tracks(account, tracks).await?;
+        self.load(account, &prepared, start, None, None).await
+    }
+
+    /// Creates a queue of `tracks` at TIDAL's queue service and checks it, without loading it.
+    ///
+    /// This is the first half of [`play_tracks`](Session::play_tracks): the same two requests
+    /// to the queue service, the same checks of its reply, and nothing sent to the receiver.
+    /// Load the result with [`load_prepared`](Session::load_prepared), now or later.
+    ///
+    /// This crate cannot delete a queue it created and never loaded. How long the queue
+    /// service keeps one is unknown.
+    ///
+    /// # Errors
+    ///
+    /// * [`Error::InvalidArgument`] if `tracks` is empty or longer than
+    ///   [`MAX_TRACKS`](crate::MAX_TRACKS), or if any track id or the access token is empty.
+    ///   No request is made.
+    /// * [`Error::Closed`] if the session has already ended. No request is made.
+    /// * [`Error::Cloud`] as for [`play_tracks`](Session::play_tracks). The queue may then
+    ///   exist.
+    pub async fn prepare_tracks(&self, account: &Account, tracks: &[Track]) -> Result<PreparedQueue, Error> {
+        if tracks.is_empty() || tracks.len() > cloud::MAX_TRACKS || tracks.iter().any(|t| t.id.is_empty()) || account.access_token.is_empty() { return Err(Error::InvalidArgument); }
         if self.closed() { return Err(Error::Closed); }
         let (queue_id, entry_ids) = cloud::create_queue(&self.queue_url, account, tracks).await?;
-        let (access_token, queue_url, track_box, queue, item_id) = (account.access_token.clone(), self.queue_url.clone(), Box::new(track.clone()), queue_id.clone(), entry_ids[start.index].clone());
-        let outcome = self.command(|request_id| Command::LoadCloudQueue { access_token, queue_url, queue_id: queue, item_id, track: track_box, position_ms, request_id },
-            vec![Target::Started { queue: queue_id.clone(), entry: entry_ids[start.index].clone(), foreign: false, current: false }], false, None, None).await?;
-        Ok(LoadReceipt { queue_id, entry_ids, outcome })
+        Ok(PreparedQueue { queue_url: self.queue_url.clone(), queue_id, entry_ids, tracks: tracks.to_vec() })
+    }
+
+    /// Tells the receiver to load a queue made by [`prepare_tracks`](Session::prepare_tracks),
+    /// optionally only if the receiver is still where `guard` says.
+    ///
+    /// `start` chooses the track and position, as for [`play_tracks`](Session::play_tracks).
+    /// `account` supplies the access token handed to the receiver; it may be newer than the
+    /// one the queue was prepared with. No request is made to the queue service.
+    ///
+    /// Before the write, in this order:
+    ///
+    /// 1. **Spacing.** With [`Options::load_spacing`] set, the load waits until that long
+    ///    after the latest load was written.
+    /// 2. **The pong, if `guard` is given.** As in [`send_if`](Session::send_if). Without a
+    ///    guard there is no ping and no wait: use that for a receiver known not to echo.
+    /// 3. **The guard**, against the [`State`] as it is then: [`Error::GuardFailed`].
+    /// 4. **The cancel flag**: [`Error::Cancelled`]. It is read for an unguarded load too, and
+    ///    dropping this call's future before this point takes the load back as well.
+    ///
+    /// **An error means the load was not sent**, and the `PreparedQueue` is as good as before:
+    /// load it again if you still want it. `Ok` means a write was begun; the receipt carries
+    /// the [`Outcome`], with the rules of [`play_tracks`](Session::play_tracks).
+    ///
+    /// Run against the simulator only: no guarded load has been sent to a real receiver.
+    ///
+    /// # Errors
+    ///
+    /// * [`Error::InvalidArgument`] if `start.index` is not an index into the prepared tracks,
+    ///   if `start.position` does not fit in 64 bits of milliseconds, or if the access token
+    ///   is empty.
+    /// * [`Error::GuardFailed`] and [`Error::Cancelled`], as above. `Cancelled` also if the
+    ///   load ran out of time before its write: waiting for spacing again, or behind a stalled
+    ///   write.
+    /// * [`Error::NoBarrier`] if `guard` is given and no matching Pong arrived within
+    ///   [`Options::command_timeout`].
+    /// * [`Error::Closed`] if the session has ended, or ends while the load waits.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use tidalcon::{Account, Cancel, Error, Guard, Start, Track};
+    ///
+    /// # async fn run(session: tidalcon::Session, account: Account, next_up: Vec<Track>, playing_now: String) -> Result<(), Error> {
+    /// // Ahead of time: create the queue. The receiver is not told.
+    /// let prepared = session.prepare_tracks(&account, &next_up).await?;
+    /// // Later: load it, unless another controller has replaced the queue meanwhile.
+    /// let guard = Guard { queue_id: playing_now, item_id: None };
+    /// match session.load_prepared(&account, &prepared, Start::default(), Some(&guard), &Cancel::default()).await {
+    ///     Ok(receipt) => println!("{:?}", receipt.outcome),
+    ///     Err(Error::GuardFailed) => println!("the receiver is not reporting that queue; not sent"),
+    ///     Err(e) => return Err(e),
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub async fn load_prepared(&self, account: &Account, prepared: &PreparedQueue, start: Start, guard: Option<&Guard>, cancel: &Cancel) -> Result<LoadReceipt, Error> { self.load(account, prepared, start, guard, Some(cancel)).await }
+
+    /// The load itself. With `cancel` it is one of the new calls: an error means it was not
+    /// written. Without, it is a released command (`play_track`, `play_tracks`), with the
+    /// released answers and no cancellation.
+    async fn load(&self, account: &Account, prepared: &PreparedQueue, start: Start, guard: Option<&Guard>, cancel: Option<&Cancel>) -> Result<LoadReceipt, Error> {
+        let position_ms = u64::try_from(start.position.as_millis()).map_err(|_| Error::InvalidArgument)?;
+        let (track, entry) = prepared.tracks.get(start.index).zip(prepared.entry_ids.get(start.index)).ok_or(Error::InvalidArgument)?;
+        if account.access_token.is_empty() { return Err(Error::InvalidArgument); }
+        let (access_token, queue_url, queue_id, item_id, track_box) = (account.access_token.clone(), prepared.queue_url.clone(), prepared.queue_id.clone(), entry.clone(), Box::new(track.clone()));
+        let started = Target::Started { queue: prepared.queue_id.clone(), entry: entry.clone(), foreign: false, current: false };
+        let outcome = self.command(|request_id| Command::LoadCloudQueue { access_token, queue_url, queue_id, item_id, track: track_box, position_ms, request_id },
+            vec![started], guard.is_some(), guard.cloned(), cancel.cloned()).await?;
+        Ok(LoadReceipt { queue_id: prepared.queue_id.clone(), entry_ids: prepared.entry_ids.clone(), outcome })
     }
 
     fn closed(&self) -> bool { matches!(self.state.borrow().connection, Connection::Closed(_)) }
