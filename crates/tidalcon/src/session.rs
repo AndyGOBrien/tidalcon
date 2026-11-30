@@ -1138,4 +1138,43 @@ mod tests {
         t.incoming(&player(PlayerState::Paused), t0 + D + Duration::from_millis(1));
         assert_eq!(rx.try_recv(), Ok(Outcome::Acknowledged));
     }
+
+    fn media(item: &str) -> Incoming { Incoming::Media(crate::Media { item_id: item.into(), media_id: "42".into(), title: None, artists: vec![], album: None, duration_ms: None, image_url: None }) }
+    fn queue(id: &str) -> Incoming { Incoming::Queue(crate::QueueRef { queue_id: id.into(), repeat_mode: "OFF".into(), shuffled: false }) }
+
+    #[test]
+    fn the_new_types_hide_ids_and_clones_share_the_cancel_flag() {
+        let cancel = Cancel::default();
+        let shared = cancel.clone();
+        assert!(!shared.is_cancelled());
+        cancel.cancel();
+        assert!(shared.is_cancelled(), "clones share one flag");
+        // A flag the caller already owns: the same one, not a copy of its value.
+        let theirs = Arc::new(AtomicBool::new(false));
+        let wrapped = Cancel::from(theirs.clone());
+        theirs.store(true, Ordering::SeqCst);
+        assert!(wrapped.is_cancelled());
+        let guard = Guard { queue_id: "q-secret".into(), item_id: Some("e-secret".into()) };
+        let prepared = PreparedQueue { queue_url: "http://127.0.0.1:1/v1/queues".into(), queue_id: "q-secret".into(), entry_ids: vec!["e-secret".into()], tracks: vec![] };
+        assert_eq!((prepared.queue_id(), prepared.entry_ids()), ("q-secret", &["e-secret".to_owned()][..]));
+        for shown in [format!("{guard:?}"), format!("{prepared:?}")] { assert!(!shown.contains("secret") && !shown.contains("127.0.0.1"), "{shown}"); }
+        for e in [Error::GuardFailed, Error::NoBarrier, Error::Cancelled] { assert!(!e.to_string().is_empty() && e != Error::Closed); }
+        assert_eq!(Err::<Outcome, _>(Error::Cancelled), Err(Error::Cancelled), "errors compare");
+    }
+
+    /// The guard compares with the mirror: the queue always, the entry when it names one.
+    #[test]
+    fn a_guard_holds_only_for_the_queue_and_entry_the_mirror_shows() {
+        let guard = |queue: &str, item: Option<&str>| Guard { queue_id: queue.into(), item_id: item.map(Into::into) };
+        let mut state = State::new();
+        assert!(!guard("q", None).holds(&state), "no queue reported: nothing to compare with");
+        apply(&mut state, &queue("q"));
+        assert!(guard("q", None).holds(&state));
+        assert!(!guard("other", None).holds(&state));
+        assert!(!guard("q", Some("e-1")).holds(&state), "no entry reported");
+        apply(&mut state, &media("e-1"));
+        assert!(guard("q", Some("e-1")).holds(&state));
+        assert!(!guard("q", Some("e-2")).holds(&state));
+        assert!(!guard("other", Some("e-1")).holds(&state));
+    }
 }
