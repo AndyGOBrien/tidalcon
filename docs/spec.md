@@ -92,8 +92,9 @@ Rules the implementation must keep (from the conformance checklist, protocol §1
   `Acknowledged`. Exception: volume/mute settle at their own result — `Confirmed` only if a
   matching device status was read after registration and before that result, else
   `Acknowledged` at once. In trials on one WiiM (2026-11-28: 8 commands, paused and playing) no
-  device report arrived within 15 s, so `Acknowledged` is expected there; `state.device` shows
-  only what the receiver reported. No result by the deadline = `Unconfirmed`. Nonzero =
+  device report arrived within 15 s, so `Acknowledged` is expected there; on that outcome
+  the value sent is written into `state.device` (if a device status was ever reported) before
+  the call returns; a later report replaces it. No result by the deadline = `Unconfirmed`. Nonzero =
   `Rejected(code)`. seek/next/previous have no single target state:
   result 0 = `Acknowledged`. Nothing is ever retried or replayed.
 - `notifySessionEnded` or socket loss sets `connection = Closed(reason)`; pending

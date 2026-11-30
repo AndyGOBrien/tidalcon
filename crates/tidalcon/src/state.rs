@@ -34,7 +34,7 @@ pub enum Connection {
     Closed(CloseReason),
 }
 
-/// What the receiver last reported about itself.
+/// What the receiver last reported about itself. One exception: [`device`](State::device).
 ///
 /// Each of the first four parts is `None` until the receiver reports it. A receiver with
 /// nothing loaded may never report `media` or `queue`. Each report replaces its whole part, so
@@ -63,7 +63,8 @@ pub struct State {
     pub media: Option<Media>,
     /// The queue the receiver is playing from.
     pub queue: Option<QueueRef>,
-    /// Volume and mute.
+    /// Volume and mute: the last reported, or the last value `set_volume` or `set_mute` sent that
+    /// the receiver answered with result 0 since.
     pub device: Option<DeviceStatus>,
     /// Whether the connection is open. A [`Session`](crate::Session) stops updating its state
     /// once this is [`Connection::Closed`]; the other parts keep their last values.

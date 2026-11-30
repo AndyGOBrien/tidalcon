@@ -274,6 +274,15 @@ impl Tracker {
         for (id, outcome) in done { if let Some(p) = self.0.remove(&id) { let _ = p.reply.send(outcome); } }
     }
 
+    /// The level and mute flag `msg` shows the receiver took: `msg` is an in-time result 0 for a
+    /// command whose device targets no report has met. The receiver measured never reports them.
+    fn taken(&mut self, msg: &Incoming, now: Instant) -> (Option<f64>, Option<bool>) {
+        self.settle(now);
+        let Incoming::RequestResult { request_id, result_code: 0 } = msg else { return (None, None) };
+        let unmet = self.0.get(request_id).map(|p| p.unmet.as_slice()).unwrap_or_default();
+        (unmet.iter().find_map(|t| if let Target::Level(l) = t { Some(*l) } else { None }), unmet.iter().find_map(|t| if let Target::Mute(m) = t { Some(*m) } else { None }))
+    }
+
     /// Settles what is overdue at `now` first, so a result or state arriving at or after a deadline
     /// cannot count for that command; then counts `msg` for the rest and settles again.
     /// A result for an unknown (settled or foreign) id is ignored.
@@ -584,9 +593,11 @@ impl Session {
     /// result 0 without one is [`Outcome::Acknowledged`] at once. It never waits for a report
     /// after the result. In trials on one receiver (a WiiM, 2026-11-28: 8 commands, paused and
     /// playing) no device report arrived within 15 s of these commands, though the change applied,
-    /// so expect `Acknowledged` there. [`State::device`]
-    /// shows the last status the receiver *reported*; a command does not update it. To show the
-    /// level you set, remember it until the next report or attach.
+    /// so expect `Acknowledged` there. On result 0 with
+    /// no such report, the value sent is written into [`State::device`] before the call returns,
+    /// so the mirror shows what was set rather than what was last reported. That is the
+    /// receiver's acceptance, not a reading of its output; a later report replaces it. Nothing is
+    /// written if no device status was ever reported, or on any other outcome.
     ///
     /// # Errors
     ///
@@ -908,6 +919,9 @@ async fn run(mut ws: Ws, mut end: Ending, mut requests: mpsc::Receiver<Request>,
                     let msg = parse(&text);
                     let now = Instant::now();
                     end.state.send_if_modified(|s| apply(s, &msg));
+                    // Before the command settles, so its caller already sees the value in the mirror.
+                    let (level, mute) = pending.taken(&msg, now);
+                    end.state.send_if_modified(|s| s.device.as_mut().is_some_and(|d| { let old = d.clone(); d.level = level.unwrap_or(d.level); d.mute = mute.unwrap_or(d.mute); *d != old }));
                     pending.incoming(&msg, now);
                     if matches!(msg, Incoming::SessionEnded) { break (CloseReason::SessionEnded, Finish::Handshake) }
                 }

@@ -120,6 +120,25 @@ async fn volume_and_mute_settle_at_the_result() {
     assert_eq!(tokio::time::timeout(second, s.set_mute(true)).await.expect("mute settled within 1 s").unwrap(), Outcome::Acknowledged);
 }
 
+/// The receiver measured reports no level a controller set, so result 0 puts the value sent into
+/// the mirror, before the call returns. A refused command changes nothing.
+#[tokio::test]
+async fn a_volume_or_mute_answered_0_shows_in_the_mirror() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let s = attach(&sim, Duration::from_secs(5)).await;
+    let device = || s.state().borrow().device.clone().map(|d| (d.level, d.mute));
+    assert_eq!(device(), Some((0.14, false)), "the snapshot");
+    sim.fault(Fault::NoState);
+    assert_eq!(bounded(s.set_volume(0.3)).await.unwrap(), Outcome::Acknowledged);
+    assert_eq!(device(), Some((0.3, false)));
+    sim.fault(Fault::NoState);
+    assert_eq!(bounded(s.set_mute(true)).await.unwrap(), Outcome::Acknowledged);
+    assert_eq!(device(), Some((0.3, true)));
+    sim.fault(Fault::ResultCode(1002));
+    assert_eq!(bounded(s.set_volume(0.9)).await.unwrap(), Outcome::Rejected(1002));
+    assert_eq!(device(), Some((0.3, true)), "a refused level is not shown");
+}
+
 /// The consumer contract of `pause`: a paused state already in the mirror is not evidence. Only a
 /// paused report received after the command was issued confirms it.
 #[tokio::test]
