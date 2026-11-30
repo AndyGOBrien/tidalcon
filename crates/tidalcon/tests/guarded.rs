@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tidalcon::sim::{Fault, SimConfig, SimReceiver};
-use tidalcon::{Cancel, Error, Guard, Guarded, Options, Outcome, Session, State};
+use tidalcon::{Account, Cancel, Error, Guard, Guarded, MAX_TRACKS, Options, Outcome, Session, Start, State, Track};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const USER: &str = "12345";
 const WAIT: Duration = Duration::from_secs(5);
@@ -151,4 +153,115 @@ async fn a_closed_connection_is_closed_and_submits_nothing() {
     assert_eq!(outcome, Err(Error::Closed));
     assert_eq!(bounded(s.send_if(&guard, Guarded::Pause, &cancel)).await, Err(Error::Closed));
     assert!(commands(&sim).is_empty());
+}
+
+/// An obvious fake, built at runtime.
+fn account() -> Account { Account { access_token: format!("fake-token-{}", 4711), country_code: "NL".into() } }
+fn track(id: &str) -> Track { Track { id: id.into(), title: format!("Title {id}"), artists: vec!["Fake Artist".into()], album: "Fake Album".into(), duration: Duration::from_secs(40) } }
+/// Three tracks, the first one again at the end.
+fn tracks() -> Vec<Track> { vec![track("111"), track("222"), track("111")] }
+
+/// A queue service that creates `q-1` holding `e-1`, `e-2`, `e-3` for [`tracks`].
+async fn queue_service() -> MockServer {
+    let s = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/v1/queues")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "q-1"}))).mount(&s).await;
+    let items: Vec<Value> = [("e-1", "111"), ("e-2", "222"), ("e-3", "111")].iter().map(|(id, media)| json!({"id": id, "media_id": media, "type": "track", "properties": {}})).collect();
+    Mock::given(method("GET")).and(path("/v1/queues/q-1/items")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": items, "offset": 0, "limit": 100, "total": 3}))).mount(&s).await;
+    s
+}
+
+/// A session with `options`, its queue service pointed at a fresh mock.
+async fn with_queue(options: Options) -> (MockServer, SimReceiver, Session) {
+    let q = queue_service().await;
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let s = attach(&sim, Options { queue_url: format!("{}/v1/queues", q.uri()), ..options }).await;
+    (q, sim, s)
+}
+
+#[tokio::test]
+async fn prepare_creates_the_queue_and_sends_nothing_to_the_receiver() {
+    let (q, sim, s) = with_queue(quick()).await;
+    let prepared = bounded(s.prepare_tracks(&account(), &tracks())).await.unwrap();
+    assert_eq!((prepared.queue_id(), prepared.entry_ids()), ("q-1", &["e-1".to_owned(), "e-2".to_owned(), "e-3".to_owned()][..]));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(commands(&sim).is_empty(), "the receiver was told nothing");
+    assert_eq!(q.received_requests().await.unwrap().len(), 2, "created and listed");
+    // Loaded later, at the second track, 7 s in, on another session whose own queue service is a
+    // different one, with a newer token: no further request, the service the queue was prepared
+    // at, and the token given to the load.
+    let elsewhere = MockServer::start().await;
+    let other = attach(&sim, Options { queue_url: format!("{}/v1/queues", elsewhere.uri()), ..quick() }).await;
+    let newer = Account { access_token: format!("fake-token-{}", 4712), ..account() };
+    let start = Start { index: 1, position: Duration::from_secs(7) };
+    let receipt = bounded(other.load_prepared(&newer, &prepared, start, None, &Cancel::default())).await.unwrap();
+    assert_eq!((receipt.queue_id.as_str(), receipt.entry_ids.as_slice(), receipt.outcome), ("q-1", prepared.entry_ids(), Outcome::Confirmed));
+    let sent = commands(&sim);
+    assert_eq!(sent.len(), 1);
+    assert_eq!((sent[0]["command"].as_str(), sent[0]["currentMediaInfo"]["itemId"].as_str(), sent[0]["currentMediaInfo"]["mediaId"].as_str(), sent[0]["position"].as_u64(), sent[0]["queueInfo"]["queueId"].as_str()),
+        (Some("loadCloudQueue"), Some("e-2"), Some("222"), Some(7000), Some("q-1")));
+    assert_eq!(sent[0]["queueServerInfo"]["serverUrl"], format!("{}/v1/queues", q.uri()), "the service it was prepared at");
+    assert_eq!(sent[0]["queueServerInfo"]["authInfo"]["headerAuth"], format!("Bearer {}", newer.access_token), "the load's own token");
+    assert!(elsewhere.received_requests().await.unwrap().is_empty(), "a load makes no request of its own");
+    assert_eq!(q.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn prepare_and_load_refuse_bad_arguments_before_anything_is_sent() {
+    let (q, sim, s) = with_queue(quick()).await;
+    let no_token = Account { access_token: String::new(), ..account() };
+    let mut no_id = tracks();
+    no_id[1].id.clear();
+    let too_many = vec![track("111"); MAX_TRACKS + 1];
+    for (a, t) in [(&account(), &Vec::new()), (&account(), &too_many), (&account(), &no_id), (&no_token, &tracks())] {
+        assert!(matches!(bounded(s.prepare_tracks(a, t)).await, Err(Error::InvalidArgument)));
+    }
+    assert!(q.received_requests().await.unwrap().is_empty());
+    let prepared = bounded(s.prepare_tracks(&account(), &tracks())).await.unwrap();
+    let cancel = Cancel::default();
+    for (a, start) in [(&account(), Start { index: 3, position: Duration::ZERO }), (&account(), Start { index: 0, position: Duration::MAX }), (&no_token, Start::default())] {
+        assert!(matches!(bounded(s.load_prepared(a, &prepared, start, None, &cancel)).await, Err(Error::InvalidArgument)));
+    }
+    assert!(commands(&sim).is_empty());
+    // A closed session: no request to the queue service, and no load.
+    sim.end_session();
+    wait_for(&s, |st| st.connection != tidalcon::Connection::Attached).await;
+    assert!(matches!(bounded(s.prepare_tracks(&account(), &tracks())).await, Err(Error::Closed)));
+    assert!(matches!(bounded(s.load_prepared(&account(), &prepared, Start::default(), None, &cancel)).await, Err(Error::Closed)));
+    assert_eq!(q.received_requests().await.unwrap().len(), 2);
+}
+
+/// A failed guard writes nothing and uses nothing up: the same preparation loads on the next try.
+#[tokio::test]
+async fn a_guarded_load_is_written_only_while_the_guard_holds() {
+    let (q, sim, s) = with_queue(quick()).await;
+    let prepared = bounded(s.prepare_tracks(&account(), &tracks())).await.unwrap();
+    let cancel = Cancel::default();
+    let elsewhere = Guard { queue_id: "another".into(), item_id: None };
+    assert_eq!(bounded(s.load_prepared(&account(), &prepared, Start::default(), Some(&elsewhere), &cancel)).await.unwrap_err(), Error::GuardFailed);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(commands(&sim).is_empty());
+    let receipt = bounded(s.load_prepared(&account(), &prepared, Start::default(), Some(&here()), &cancel)).await.unwrap();
+    assert_eq!(receipt.outcome, Outcome::Confirmed);
+    assert_eq!(names(&sim), ["loadCloudQueue"]);
+    let state = s.state().borrow().clone();
+    assert_eq!((state.queue.unwrap().queue_id.as_str(), state.media.unwrap().item_id.as_str()), ("q-1", "e-1"));
+    assert_eq!(q.received_requests().await.unwrap().len(), 2, "one preparation, loaded once");
+}
+
+/// No echo and a set flag each write nothing. An unguarded load needs no pong, but still obeys its flag.
+#[tokio::test]
+async fn a_load_with_no_echo_or_a_set_flag_submits_nothing() {
+    let (_q, sim, s) = with_queue(quick()).await;
+    let prepared = bounded(s.prepare_tracks(&account(), &tracks())).await.unwrap();
+    let set = Cancel::default();
+    set.cancel();
+    assert_eq!(bounded(s.load_prepared(&account(), &prepared, Start::default(), Some(&here()), &set)).await.unwrap_err(), Error::Cancelled);
+    assert_eq!(bounded(s.load_prepared(&account(), &prepared, Start::default(), None, &set)).await.unwrap_err(), Error::Cancelled, "unguarded, and still cancellable");
+    sim.ignore_pings(true);
+    assert_eq!(bounded(s.load_prepared(&account(), &prepared, Start::default(), Some(&here()), &Cancel::default())).await.unwrap_err(), Error::NoBarrier);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(commands(&sim).is_empty());
+    // What a consumer does once it knows the receiver never echoes: the same preparation, unguarded.
+    let receipt = bounded(s.load_prepared(&account(), &prepared, Start::default(), None, &Cancel::default())).await.unwrap();
+    assert_eq!((receipt.outcome, names(&sim)), (Outcome::Confirmed, vec!["loadCloudQueue".to_owned()]));
 }
