@@ -1088,6 +1088,13 @@ impl Ending {
         for (_, job) in self.held.extract_if(.., |(_, j)| now >= j.deadline) { job.lapse(Error::NoBarrier) }
     }
 
+    /// How many held jobs, from the front, a pong carrying `payload` read at `now` releases.
+    /// Overdue jobs are expired first, at that one reading of the clock: the echo of an expired
+    /// job's ping releases nothing, whichever of timer and socket was polled first. A pong
+    /// carrying a held job's payload answers that job's ping, so also every earlier one (a
+    /// receiver may answer only its latest ping, RFC 6455 §5.5.3). Any other pong releases nothing.
+    fn answered_by(&mut self, payload: &[u8], now: Instant) -> usize { self.expire(now); self.held.iter().position(|(p, _)| p[..] == *payload).map_or(0, |i| i + 1) }
+
     /// Publishes `Closed(reason)` unless already closed, settles overdue commands by the rules
     /// and every other pending command `Unconfirmed` (it may have reached the receiver). A job
     /// still held was never written: a new call's returns `Closed` (overdue or not: its pong
@@ -1139,13 +1146,7 @@ async fn run(mut ws: Ws, mut end: Ending, mut requests: mpsc::Receiver<Request>,
                 Some(Err(_)) | None => break (CloseReason::Transport, Finish::Drop),
                 Some(Ok(Message::Pong(payload))) => {
                     unanswered = None;
-                    // Overdue jobs go first, at this reading of the clock: the echo of an expired
-                    // job's ping releases nothing, whichever of timer and socket was polled first.
-                    end.expire(Instant::now());
-                    // A pong carrying a held job's payload answers that job's ping, so also every
-                    // earlier one (a receiver may answer only its latest ping, RFC 6455 §5.5.3). Any
-                    // other pong releases nothing.
-                    let answered = end.held.iter().position(|(p, _)| p[..] == payload[..]).map_or(0, |i| i + 1);
+                    let answered = end.answered_by(&payload, Instant::now());
                     // One at a time, each at its own reading of the clock: a job not yet reached stays
                     // held, so a close during an earlier write settles it as held, and a write that
                     // outlasted a later job's deadline is seen by that job's release.
