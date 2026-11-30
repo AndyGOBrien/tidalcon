@@ -229,7 +229,7 @@ struct MarkdownDocs;
 pub use cloud::{Account, MAX_TRACKS, Track};
 pub use discovery::{Receiver, Record, discover, select};
 pub use protocol::{DeviceStatus, Media, PlayerState, PlayerStatus, QueueRef};
-pub use session::{LoadReceipt, Options, Outcome, Session, Start};
+pub use session::{Cancel, Guard, Guarded, LoadReceipt, Options, Outcome, PreparedQueue, Session, Start};
 pub use state::{CloseReason, Connection, State};
 pub use transport::enroll;
 
@@ -253,6 +253,9 @@ use std::{fmt, str::FromStr};
 /// | `Closed` | [`Session::attach`], every command | the connection is closed |
 /// | `InvalidArgument` | most calls | an argument was rejected before anything was sent |
 /// | `Cloud` | [`Session::play_track`] | TIDAL's queue service failed |
+/// | `GuardFailed` | [`Session::load_prepared`], [`Session::send_if`] | the receiver's latest report did not satisfy the guard; the command was not sent |
+/// | `NoBarrier` | [`Session::load_prepared`], [`Session::send_if`] | the receiver did not echo the ping; the command was not sent |
+/// | `Cancelled` | [`Session::load_prepared`], [`Session::send_if`] | the [`Cancel`] flag was set, or time ran out before the write; the command was not sent |
 ///
 /// # Examples
 ///
@@ -268,7 +271,7 @@ use std::{fmt, str::FromStr};
 /// }
 /// # }
 /// ```
-#[derive(Debug, thiserror::Error)] #[non_exhaustive]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)] #[non_exhaustive]
 pub enum Error {
     /// The mDNS browse could not be started, or its event channel failed.
     #[error("receiver discovery failed")] Discovery,
@@ -304,6 +307,19 @@ pub enum Error {
         /// which case nothing was sent. A `401` usually means the access token has expired.
         status: Option<u16>,
     },
+    /// The receiver was not where a guarded command expected: its queue, or its current entry,
+    /// was not the one named in the [`Guard`], or it had reported no queue at all. Nothing was
+    /// sent.
+    #[error("the receiver was not where the command expected")] GuardFailed,
+    /// The receiver did not echo the ping a guarded command waits behind, within
+    /// [`Options::command_timeout`]. The command was not sent. A receiver that never echoes can never
+    /// take a guarded command.
+    #[error("the receiver did not answer the ordering check")] NoBarrier,
+    /// The command was taken back before it was written: its [`Cancel`] flag was set when its
+    /// turn came, or the session gave it up because its time ran out first (waiting for
+    /// [`Options::load_spacing`], or behind a stalled write). A flag still clear rules out the
+    /// first. The command was not sent.
+    #[error("the command was cancelled")] Cancelled,
 }
 
 /// A receiver's certificate fingerprint: the SHA-256 of its leaf certificate (protocol §5.3).

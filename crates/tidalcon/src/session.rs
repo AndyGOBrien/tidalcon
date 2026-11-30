@@ -12,7 +12,8 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::BuildHasher;
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -192,6 +193,108 @@ impl fmt::Debug for LoadReceipt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LoadReceipt").field("entries", &self.entry_ids.len()).field("outcome", &self.outcome).finish_non_exhaustive()
     }
+}
+
+/// A queue created at TIDAL's queue service and checked, but not loaded: what
+/// [`Session::prepare_tracks`] returns and [`Session::load_prepared`] takes.
+///
+/// It cannot be changed, so its entries can never be separated from the tracks they were
+/// created for. It may be loaded more than once and on another session. The ids are private to
+/// the account: `Debug` output shows only how many entries there are.
+#[expect(dead_code)]
+pub struct PreparedQueue { queue_url: String, queue_id: String, entry_ids: Vec<String>, tracks: Vec<Track> }
+
+impl PreparedQueue {
+    /// The queue at the queue service. The receiver reports it in
+    /// [`QueueRef::queue_id`](crate::QueueRef::queue_id) while it plays this queue.
+    pub fn queue_id(&self) -> &str { &self.queue_id }
+    /// One entry id per track given to [`Session::prepare_tracks`], in the same order.
+    pub fn entry_ids(&self) -> &[String] { &self.entry_ids }
+}
+
+impl fmt::Debug for PreparedQueue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("PreparedQueue").field("entries", &self.entry_ids.len()).finish_non_exhaustive() }
+}
+
+/// Where the receiver must still be for a guarded command to be sent.
+///
+/// The session compares it with its mirror of the receiver's reports immediately before the
+/// write, after everything the receiver had sent up to a fresh pong has been read. The queue
+/// must be the one named. If `item_id` is set, the current entry must be that one too.
+///
+/// This is a check of what the receiver has **reported**, in order. It is not atomic: the
+/// receiver has no compare-and-load, so it can still move between the check and the moment it
+/// acts on the command. How wide that gap is has not been measured.
+///
+/// `Debug` output shows only whether an entry is named.
+///
+/// # Examples
+///
+/// ```
+/// let guard = tidalcon::Guard { queue_id: "the queue I loaded".into(), item_id: None };
+/// assert!(!format!("{guard:?}").contains("the queue"));
+/// ```
+#[derive(Clone, PartialEq, Eq)]
+pub struct Guard {
+    /// The queue the receiver must be reporting, as in [`QueueRef::queue_id`](crate::QueueRef::queue_id).
+    pub queue_id: String,
+    /// The entry that must be current, as in [`Media::item_id`](crate::Media::item_id). `None`:
+    /// any entry of that queue.
+    pub item_id: Option<String>,
+}
+
+impl Guard {
+    /// Whether `state` shows this guard's queue and, if it names one, its entry.
+    #[cfg_attr(not(test), expect(dead_code))]
+    fn holds(&self, state: &State) -> bool {
+        state.queue.as_ref().is_some_and(|q| q.queue_id == self.queue_id) && self.item_id.as_ref().is_none_or(|item| state.media.as_ref().is_some_and(|m| m.item_id == *item))
+    }
+}
+
+impl fmt::Debug for Guard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("Guard").field("entry", &self.item_id.is_some()).finish_non_exhaustive() }
+}
+
+/// The commands [`Session::send_if`] can send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guarded {
+    /// As [`Session::pause`].
+    Pause,
+    /// As [`Session::seek`], to this position in the current track.
+    Seek(Duration),
+}
+
+/// A flag that takes a command back while it has not been written.
+///
+/// Clones share one flag. The session reads it once, at the last moment before the write: a
+/// command cancelled before then returns [`Error::Cancelled`] and nothing is sent. Setting it
+/// later does nothing, and setting it does not end a wait early: the call returns when its
+/// turn to be written comes, or at its deadline. If something else stops the command first (a
+/// failed guard, a missing echo, a closed connection), that is the answer.
+///
+/// An application that already has a flag of its own can share it: `Cancel::from(flag)`.
+///
+/// # Examples
+///
+/// ```
+/// let cancel = tidalcon::Cancel::default();
+/// let held_elsewhere = cancel.clone();
+/// cancel.cancel();
+/// assert!(held_elsewhere.is_cancelled());
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    /// Sets the flag, for every clone. It cannot be cleared.
+    pub fn cancel(&self) { self.0.store(true, Ordering::SeqCst); }
+    /// Whether the flag has been set.
+    pub fn is_cancelled(&self) -> bool { self.0.load(Ordering::SeqCst) }
+}
+
+impl From<Arc<AtomicBool>> for Cancel {
+    /// Shares `flag`: storing `true` in it cancels, exactly as [`Cancel::cancel`] does.
+    fn from(flag: Arc<AtomicBool>) -> Cancel { Cancel(flag) }
 }
 
 /// A state a command aims for, checked against notifications received after it was registered.
