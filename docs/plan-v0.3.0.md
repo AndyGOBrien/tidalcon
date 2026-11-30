@@ -37,11 +37,11 @@ is the consumer; this plan is only the library half. Nothing here has been built
   `~/.local/share/tidalcon-poc` or `~/.config/perigee`.
 - **No secrets or private identifiers** in code, tests, docs or commit messages. Test tokens are
   built at runtime (`format!("fake-token-{}", 4711)`); test user ids are `"12345"`.
-- **`Debug` and error text never show** a queue id, entry id, user id, session id, token or URL.
+- **`Debug` of the new types, and all error text, never show** a queue id, entry id, user id, session id, token or URL.
 - **Nothing is retried or replayed.** `endSession` is never sent.
 - **`scripts/coverage` must pass**: 100% of lines in `session.rs`, `cloud.rs`, `protocol.rs`,
-  `state.rs`, `transport.rs`. The gate counts lines, so keep a rarely-taken branch on the same
-  line as code that always runs, as the file already does.
+  `state.rs`, `transport.rs`. The gate counts lines, not paths: a covered line does not show
+  that each of its branches is tested. The tests named in each task are the requirement.
 - **Protocol facts are measured.** This plan adds no wire message. A guarded load behind a pong
   has never been sent to a real receiver; the docs must say "simulator only".
 - Commit after each step that says so, with a conventional message ending in the
@@ -55,7 +55,7 @@ is the consumer; this plan is only the library half. Nothing here has been built
 pub struct PreparedQueue { /* private */ }                 // queue_id(), entry_ids()
 #[derive(Clone, PartialEq, Eq)] pub struct Guard { pub queue_id: String, pub item_id: Option<String> }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum Guarded { Pause, Seek(Duration) }
-#[derive(Debug, Clone, Default)] pub struct Cancel(/* Arc<AtomicBool> */);  // cancel(), is_cancelled()
+#[derive(Debug, Clone, Default)] pub struct Cancel(/* Arc<AtomicBool> */);  // cancel(), is_cancelled(), From<Arc<AtomicBool>>
 
 impl Session {
     pub async fn prepare_tracks(&self, account: &Account, tracks: &[Track]) -> Result<PreparedQueue, Error>;
@@ -63,19 +63,24 @@ impl Session {
                                guard: Option<&Guard>, cancel: &Cancel) -> Result<LoadReceipt, Error>;
     pub async fn send_if(&self, guard: &Guard, command: Guarded, cancel: &Cancel) -> Result<Outcome, Error>;
 }
-// Error gains GuardFailed, NoBarrier, Cancelled, Expired, and derives PartialEq + Eq.
+// Error gains GuardFailed, NoBarrier, Cancelled, and derives PartialEq + Eq.
 // Options gains load_spacing: Duration (default zero).
 ```
 
 **The contract of `load_prepared` and `send_if`:**
 
-- `Err` means the command was definitely not handed to a write.
+- `Err` means the command was definitely not handed to a write. (A barrier ping may have been
+  written. It changes nothing on the receiver.)
 - `Ok` means a write was begun and the command may have been sent. A failed or interrupted
   write is `Outcome::Unconfirmed`.
+- Dropping the call's future before the write takes the command back, as the flag does. Nothing
+  is learned that way, so a caller that wants to know cancels and awaits.
 
 **Unchanged:** every released method keeps its signature and, with `load_spacing` zero, its
-behaviour. The plain `pause` on a receiver that never echoes still returns
-`Ok(Outcome::Unconfirmed)` with nothing written.
+behaviour, including what dropping its future does (nothing). A released command that runs out
+of time unwritten keeps the released answer, `Ok(Outcome::Unconfirmed)`: the plain `pause` on a
+receiver that never echoes, and (new, only with `load_spacing` set) a `play_track` or
+`play_tracks` whose load never got its turn.
 
 **Source-breaking:** `Options` gains a public field, so a struct literal without
 `..Options::default()` stops compiling. Perigee's two uses already spread the default.
@@ -87,16 +92,24 @@ reviewer should challenge them; the owner decides D1.
 
 | # | Decision | Why |
 |---|---|---|
-| D1 | A fourth error, `Error::Expired`: the command ran out of time before its write for a reason other than a missing pong. | The design names no result for a load that expires in a second spacing wait, or whose turn comes after its deadline because an earlier write stalled. `NoBarrier` would make Perigee latch "this receiver never echoes" wrongly, and `Ok(Unconfirmed)` breaks the contract. Rare: with a 15 s timeout and 1.5 s spacing it needs about ten loads queued, or a pong more than 13 s late. Perigee's design must say what a live decision does with it. |
+| D1 | A command of the two new calls that runs out of time unwritten, for a reason other than a missing pong, returns `Error::Cancelled`: the session cancelled it. No fourth error. | The design names no result for a load that expires in a second spacing wait, or whose turn comes after its deadline because an earlier write stalled. It takes only two loads and a spacing longer than the timeout. `NoBarrier` would make Perigee latch "this receiver never echoes" wrongly; `GuardFailed` would spend its one guard retry; `Ok(Unconfirmed)` breaks the contract. With `Cancelled`, Perigee's §2.4 already does the right thing: the continuation is ignored and the stage fails at its own deadline. The caller's flag is not touched, so `cancel.is_cancelled()` tells the two causes apart. (The first draft added an `Expired` error; the review of 2026-11-30 showed revision 6 has no transition for it.) |
 | D2 | The reply channel carries `Result<Outcome, Error>`. No internal `NotWritten` type. | `Error` already has the three names; a second enum would only be mapped onto it. |
 | D3 | `Error` derives `PartialEq` and `Eq`. | Every variant is a unit or holds an `Option<u16>`. Tests compare `Result<Outcome, Error>` directly. |
 | D4 | `PreparedQueue` remembers the queue service URL it was created at; `load_prepared` sends that URL. | A queue prepared on one session and loaded on another must still name its own service. |
-| D5 | `play_track` is rebuilt on the new path too (as `play_tracks` of one track). | One load path. Its two requests and its wire message are identical; its tests pin them. |
-| D6 | The cancel flag is read once, at the final check before the write. It does not end a wait early. | The design's "cancellation's last point". A cancelled command resolves when its pong arrives or its deadline passes. |
+| D5 | `play_track` and `play_tracks` are rebuilt on the new path, but as released commands: no flag, no drop-cancellation, and `Ok(Unconfirmed)` if they run out of time unwritten. | One load path, and no released behaviour changes. Their two requests and wire message are identical; their tests pin them. |
+| D6 | The cancel flag is read once, at the final check before the write. It does not end a wait early, and a failed guard, a missing echo or a close can decide the answer before it is read. | The design's "cancellation's last point". Nothing in the design needs the flag to wake the task: Perigee's `Closing` awaits its calls. |
 | D7 | A command's deadline is fixed when the task picks it up: the end of its first spacing wait (or now) plus `command_timeout`. | The design's "runs from the first time its spacing wait ends", computed once. |
-| D8 | `load_spacing` applies to every `loadCloudQueue`, whichever method sent it. | The design spaces "load write attempts". |
-| D9 | A guarded load sent back to wait for spacing gets a **new** ping when the wait ends, and its guard is read behind that pong. | The design's "the guard checked again after the delay"; an old pong says nothing about reports sent during the wait. |
-| D10 | Released at the same pong, guard and cancel are checked in the design's order: spacing, guard, cancel. A command that fails both reports `GuardFailed`. | Design §1.7, step 4. |
+| D8 | `load_spacing` applies to every `loadCloudQueue`, whichever method sent it, and counts from the latest load write **begun**, whatever its answer. | The design spaces "load write attempts". |
+| D9 | A guarded load sent back to wait for spacing gets a **new** ping when the wait ends, and its guard is read behind that pong. Its deadline is unchanged. | The design's "the guard checked again after the delay"; an old pong says nothing about reports sent during the wait. |
+| D10 | At the release the checks run in the design's order: spacing, guard, cancel. A command that fails both guard and flag reports `GuardFailed`. | Design §1.7, step 4, and its worked case. |
+| D11 | A call of the two new methods whose future was dropped is treated as cancelled at the release. | Design §1.7: "Dropping the future cancels too". Read from the reply channel being closed; the caller's flag, which other calls may share, is not set. |
+| D12 | When the connection closes, a job of the two new calls that was never written returns `Closed`, overdue or not. | A pong read in time, then a stalled write that fails, would otherwise report `NoBarrier` for the jobs behind it, and Perigee acts on `NoBarrier`. |
+| D13 | `Cancel` implements `From<Arc<AtomicBool>>`. | Perigee's port has its own std-only `RemoteCancel`. Its adapter must hand `tidalcon` the same flag, not a copy of its value at dispatch. |
+| D14 | When a pong is read, held jobs already overdue are expired first, at that one reading of the clock. | So the released rule "the echo of an expired job's ping releases nothing" does not depend on whether the timer or the socket was polled first. |
+
+Not done, deliberately: a load picked up while an older load waits for spacing may be written
+first if the slot opens at that instant; the session does not queue loads strictly in order.
+Serialising a command happens after the deadline check, as released; it takes microseconds.
 
 ## File map (`/home/andyo/projects/worktrees/tidalcon/v0.3.0`, branch `feat/v0.3.0`)
 
@@ -110,7 +123,7 @@ docs/spec.md                        addendum "prepared queues and guarded comman
 docs/guide.md, README.md            user docs; README pin line
 ```
 
-`session.rs` grows from 1141 lines to roughly 1450. It stays one file: the gates share the
+`session.rs` grows from 1141 lines to roughly 1500. It stays one file: the gates share the
 task's state with everything else in it, and a split is not part of this change.
 
 ## Background an implementer needs
@@ -142,10 +155,10 @@ Read `crates/tidalcon/src/session.rs` whole first. The parts this plan changes:
 
 **Interfaces:**
 - Consumes: nothing.
-- Produces: `Cancel` (`cancel()`, `is_cancelled()`), `Guard { queue_id, item_id }` with the
-  crate-private `Guard::holds(&self, &State) -> bool`, `Guarded`, `PreparedQueue { queue_url,
-  queue_id, entry_ids, tracks }` (private fields; `queue_id()`, `entry_ids()`),
-  `Options::load_spacing`, `Error::{GuardFailed, NoBarrier, Cancelled, Expired}`,
+- Produces: `Cancel` (`cancel()`, `is_cancelled()`, `From<Arc<AtomicBool>>`),
+  `Guard { queue_id, item_id }` with the crate-private `Guard::holds(&self, &State) -> bool`,
+  `Guarded`, `PreparedQueue { queue_url, queue_id, entry_ids, tracks }` (private fields;
+  `queue_id()`, `entry_ids()`), `Error::{GuardFailed, NoBarrier, Cancelled}`,
   `Error: PartialEq + Eq`.
 
 - [ ] **Step 1: Write the failing test**
@@ -163,13 +176,16 @@ Append inside `mod tests` in `crates/tidalcon/src/session.rs`:
         assert!(!shared.is_cancelled());
         cancel.cancel();
         assert!(shared.is_cancelled(), "clones share one flag");
+        // A flag the caller already owns: the same one, not a copy of its value.
+        let theirs = Arc::new(AtomicBool::new(false));
+        let wrapped = Cancel::from(theirs.clone());
+        theirs.store(true, Ordering::SeqCst);
+        assert!(wrapped.is_cancelled());
         let guard = Guard { queue_id: "q-secret".into(), item_id: Some("e-secret".into()) };
         let prepared = PreparedQueue { queue_url: "http://127.0.0.1:1/v1/queues".into(), queue_id: "q-secret".into(), entry_ids: vec!["e-secret".into()], tracks: vec![] };
         assert_eq!((prepared.queue_id(), prepared.entry_ids()), ("q-secret", &["e-secret".to_owned()][..]));
         for shown in [format!("{guard:?}"), format!("{prepared:?}")] { assert!(!shown.contains("secret") && !shown.contains("127.0.0.1"), "{shown}"); }
-        assert!(Options::default().load_spacing.is_zero() && Options::default().valid(), "zero spacing is the default, and valid");
-        assert!(!Options { load_spacing: Duration::MAX, ..Options::default() }.valid());
-        for e in [Error::GuardFailed, Error::NoBarrier, Error::Cancelled, Error::Expired] { assert!(!e.to_string().is_empty() && e != Error::Closed); }
+        for e in [Error::GuardFailed, Error::NoBarrier, Error::Cancelled] { assert!(!e.to_string().is_empty() && e != Error::Closed); }
         assert_eq!(Err::<Outcome, _>(Error::Cancelled), Err(Error::Cancelled), "errors compare");
     }
 
@@ -209,7 +225,7 @@ git commit -m "test: the v0.3.0 public types (failing)"
 
 - [ ] **Step 4: Add the errors**
 
-In `crates/tidalcon/src/lib.rs`, change the derive line of `Error` and add four variants after
+In `crates/tidalcon/src/lib.rs`, change the derive line of `Error` and add three variants after
 `Cloud`:
 
 ```rust
@@ -225,21 +241,19 @@ In `crates/tidalcon/src/lib.rs`, change the derive line of `Error` and add four 
     /// [`Options::command_timeout`]. Nothing was sent. A receiver that never echoes can never
     /// take a guarded command.
     #[error("the receiver did not answer the ordering check")] NoBarrier,
-    /// The command's [`Cancel`] flag was set when its turn to be written came. Nothing was sent.
+    /// The command was taken back before it was written: its [`Cancel`] flag was set when its
+    /// turn came, or the session gave it up because its time ran out first (waiting for
+    /// [`Options::load_spacing`], or behind a stalled write). [`Cancel::is_cancelled`] tells
+    /// the two apart. Nothing was sent.
     #[error("the command was cancelled")] Cancelled,
-    /// The command's time ran out before it could be written, for a reason other than a missing
-    /// echo: it was still waiting for [`Options::load_spacing`], or an earlier write stalled.
-    /// Nothing was sent.
-    #[error("the command ran out of time before it was written")] Expired,
 ```
 
-Add four rows to the table in `Error`'s doc comment, after the `Cloud` row:
+Add three rows to the table in `Error`'s doc comment, after the `Cloud` row:
 
 ```rust
 /// | `GuardFailed` | [`Session::load_prepared`], [`Session::send_if`] | the receiver had moved on; nothing was sent |
 /// | `NoBarrier` | [`Session::load_prepared`], [`Session::send_if`] | the receiver did not echo the ping; nothing was sent |
-/// | `Cancelled` | [`Session::load_prepared`], [`Session::send_if`] | the [`Cancel`] flag was set; nothing was sent |
-/// | `Expired` | [`Session::load_prepared`], [`Session::send_if`], and the other loads when [`Options::load_spacing`] is set | time ran out before the write; nothing was sent |
+/// | `Cancelled` | [`Session::load_prepared`], [`Session::send_if`] | the [`Cancel`] flag was set, or time ran out before the write; nothing was sent |
 ```
 
 Change the re-export line:
@@ -248,46 +262,10 @@ Change the re-export line:
 pub use session::{Cancel, Guard, Guarded, LoadReceipt, Options, Outcome, PreparedQueue, Session, Start};
 ```
 
-The doc links to `Session::load_prepared` and `Session::send_if` do not resolve until Task 2
-and Task 3. `cargo doc` with warnings denied is run only in Task 5; do not run it now.
+The doc links to `Session::load_prepared`, `Session::send_if` and `Options::load_spacing` do
+not resolve until Tasks 2, 3 and 4. `cargo doc` with warnings denied is run only in Task 5; do not run it now.
 
-- [ ] **Step 5: Add `load_spacing` to `Options`**
-
-In `crates/tidalcon/src/session.rs`, add the field after `queue_url` and set it in `default`:
-
-```rust
-    /// The least time between two loads written to the receiver, whichever method sent them
-    /// ([`Session::play_track`], [`Session::play_tracks`], [`Session::load_prepared`]). A load
-    /// that arrives sooner waits inside the session, without holding up other commands, and
-    /// its [`command_timeout`](Options::command_timeout) starts when that wait first ends.
-    /// Default: zero, no spacing. The one receiver measured was only ever sent loads at least
-    /// 1.5 s apart.
-    pub load_spacing: Duration,
-```
-
-```rust
-        Options { admission_timeout: s(15), command_timeout: s(15), ping_interval: s(5), ping_timeout: s(15), queue_url: "https://connectqueue.tidal.com/v1/queues".into(), load_spacing: Duration::ZERO }
-```
-
-In `Options::valid`, replace the doc comment and add the spacing to the offset check (it may be
-zero, the others may not):
-
-```rust
-    /// Every timeout nonzero; every duration, and `load_spacing` plus `command_timeout`, usable
-    /// as an offset from now; `queue_url` an http(s) URL.
-    fn valid(&self) -> bool {
-        let now = Instant::now();
-        [self.admission_timeout, self.command_timeout, self.ping_interval, self.ping_timeout].into_iter().all(|d| !d.is_zero() && now.checked_add(d).is_some())
-            && self.load_spacing.checked_add(self.command_timeout).is_some_and(|d| now.checked_add(d).is_some())
-            && reqwest::Url::parse(&self.queue_url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
-    }
-```
-
-Update the `Default` doc comment's last clause to "…the queue service the official clients use,
-and no load spacing." and the `attach_with` `InvalidArgument` bullet to "…if any timeout in
-`options` is zero, or any duration is too large to add to the current time…".
-
-- [ ] **Step 6: Add the types**
+- [ ] **Step 5: Add the types**
 
 In `crates/tidalcon/src/session.rs`, add to the imports `use std::sync::Arc;` and
 `AtomicBool` (`use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};`). Insert after the
@@ -366,7 +344,10 @@ pub enum Guarded {
 /// Clones share one flag. The session reads it once, at the last moment before the write: a
 /// command cancelled before then returns [`Error::Cancelled`] and nothing is sent. Setting it
 /// later does nothing, and setting it does not end a wait early: the call returns when its
-/// turn to be written comes, or at its deadline.
+/// turn to be written comes, or at its deadline. If something else stops the command first (a
+/// failed guard, a missing echo, a closed connection), that is the answer.
+///
+/// An application that already has a flag of its own can share it: `Cancel::from(flag)`.
 ///
 /// # Examples
 ///
@@ -385,6 +366,11 @@ impl Cancel {
     /// Whether the flag has been set.
     pub fn is_cancelled(&self) -> bool { self.0.load(Ordering::SeqCst) }
 }
+
+impl From<Arc<AtomicBool>> for Cancel {
+    /// Shares `flag`: storing `true` in it cancels, exactly as [`Cancel::cancel`] does.
+    fn from(flag: Arc<AtomicBool>) -> Cancel { Cancel(flag) }
+}
 ```
 
 Two items are unused until later tasks. Put `#[cfg_attr(not(test), expect(dead_code))]` on
@@ -393,7 +379,7 @@ on the `PreparedQueue` struct (nothing reads `queue_url` or `tracks` yet, tests 
 removes it). An `expect` that no longer fires is itself an error under `-D warnings`, so neither
 can be forgotten.
 
-- [ ] **Step 7: Run the tests**
+- [ ] **Step 6: Run the tests**
 
 Run: `/home/andyo/.local/bin/run-limited env CARGO_BUILD_JOBS=4 cargo test -j 4 --all-features -- --test-threads=4`
 Expected: PASS, every existing test included.
@@ -401,11 +387,11 @@ Expected: PASS, every existing test included.
 Run: `/home/andyo/.local/bin/run-limited env CARGO_BUILD_JOBS=4 cargo clippy -j 4 --all-targets --all-features -- -D warnings`
 Expected: clean.
 
-- [ ] **Step 8: Commit**
+- [ ] **Step 7: Commit**
 
 ```bash
 git add crates/tidalcon/src
-git commit -m "feat: Guard, Guarded, Cancel, PreparedQueue, four errors, Options::load_spacing"
+git commit -m "feat: Guard, Guarded, Cancel, PreparedQueue and three errors"
 ```
 
 ---
@@ -420,7 +406,7 @@ The socket task learns to refuse a command at the last moment and to say why.
 - Modify: `crates/tidalcon/Cargo.toml` (one `[[test]]` entry)
 
 **Interfaces:**
-- Consumes: Task 1's `Guard`, `Guard::holds`, `Guarded`, `Cancel`, the four errors.
+- Consumes: Task 1's `Guard`, `Guard::holds`, `Guarded`, `Cancel`, the three errors.
 - Produces:
   - `type Reply = oneshot::Sender<Result<Outcome, Error>>`
   - `struct Job { id: u64, command: Command, targets: Vec<Target>, barrier: bool, guard: Option<Guard>, cancel: Option<Cancel>, deadline: Instant, reply: Reply }` with `Job::lapse(self, why: Error)`
@@ -434,11 +420,16 @@ The socket task learns to refuse a command at the last moment and to say why.
 
 **The rule for a job that is never written**, used everywhere below:
 
-| The job | Its caller gets |
-|---|---|
-| has `cancel: Some(_)` (it came from `send_if` or `load_prepared`) | `Err(why)` |
-| has `cancel: None` (a released command; only `pause` can be in this position) | `Ok(Outcome::Unconfirmed)`, as released |
-| is dropped unanswered because the connection closed | `Err(Error::Closed)` |
+| The job | never written because | Its caller gets |
+|---|---|---|
+| has `cancel: Some(_)` (it came from `send_if` or `load_prepared`) | no matching pong by its deadline | `Err(NoBarrier)` |
+| | its time ran out otherwise | `Err(Cancelled)` |
+| | its guard failed | `Err(GuardFailed)` |
+| | its flag was set, or its caller dropped the call | `Err(Cancelled)` |
+| | the connection closed | `Err(Closed)` |
+| has `cancel: None` (a released command) | its time ran out, pong or not | `Ok(Outcome::Unconfirmed)`, as released |
+| | the connection closed, and it was overdue | `Ok(Outcome::Unconfirmed)`, as released |
+| | the connection closed, and it was not | `Err(Closed)`, as released |
 
 - [ ] **Step 1: Write the failing unit tests**
 
@@ -454,6 +445,8 @@ Append inside `mod tests` in `crates/tidalcon/src/session.rs`:
     }
 
     fn pause(id: u64) -> Command { Command::Pause { request_id: id } }
+    /// Unanswered and still owned by the task: neither settled nor dropped.
+    fn waiting(rx: &mut oneshot::Receiver<Result<Outcome, Error>>) -> bool { matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) }
 
     /// The last check before the write: guard, then cancel flag. A refusal registers nothing.
     #[test]
@@ -476,12 +469,29 @@ Append inside `mod tests` in `crates/tidalcon/src/session.rs`:
         let (j, mut rx) = job(4, pause(4), true, guard("other"), Some(set), t0 + D);
         assert!(e.release(j, t0).is_none());
         assert_eq!(rx.try_recv(), Ok(Err(Error::GuardFailed)), "the guard is read first");
-        assert_eq!(e.pending.next_deadline(), None, "nothing was registered");
+        // The flag set after the job was admitted, while it is held: read at the release.
+        let late = Cancel::default();
+        let (j, mut rx) = job(5, pause(5), true, guard("q"), Some(late.clone()), t0 + D);
+        assert!(matches!(e.admit(j, t0), Some((Message::Ping(_), _))));
+        assert!(waiting(&mut rx));
+        late.cancel();
+        let (_, j) = e.held.remove(0);
+        assert!(e.release(j, t0).is_none());
+        assert_eq!(rx.try_recv(), Ok(Err(Error::Cancelled)));
+        // A new call whose caller has gone is not written either.
+        let (j, rx) = job(6, pause(6), true, guard("q"), Some(Cancel::default()), t0 + D);
+        drop(rx);
+        assert!(e.release(j, t0).is_none());
+        assert_eq!(e.pending.next_deadline(), None, "nothing was registered by any of these");
         // The guard holds and the flag is clear: registered, and the frame to write comes back.
-        let (j, mut rx) = job(5, pause(5), true, guard("q"), Some(Cancel::default()), t0 + D);
+        let (j, mut rx) = job(7, pause(7), true, guard("q"), Some(Cancel::default()), t0 + D);
         assert!(matches!(e.release(j, t0), Some((Message::Text(_), deadline)) if deadline == t0 + D));
         assert_eq!(e.pending.next_deadline(), Some(t0 + D));
-        assert!(rx.try_recv().is_err(), "written, not settled");
+        assert!(waiting(&mut rx), "written, not settled");
+        // A released command is not taken back by a dropped future.
+        let (j, rx) = job(8, pause(8), true, None, None, t0 + D);
+        drop(rx);
+        assert!(e.release(j, t0).is_some());
     }
 
     /// A barrier job is held behind a ping; any other is released at once.
@@ -499,28 +509,49 @@ Append inside `mod tests` in `crates/tidalcon/src/session.rs`:
     }
 
     /// Out of time before the write: an error for a call that promises one, `Unconfirmed` for a
-    /// plain `pause`. Held jobs expire in any order, not as a prefix.
+    /// released command. No ping is begun for a job already out of time. Held jobs expire in
+    /// any order, not as a prefix.
     #[test]
     fn a_job_out_of_time_before_its_write_lapses() {
         let (t0, s) = (Instant::now(), Duration::from_secs);
         let mut e = ending();
         let (j, mut rx) = job(1, pause(1), true, None, Some(Cancel::default()), t0 + D);
         assert!(e.release(j, t0 + D).is_none());
-        assert_eq!(rx.try_recv(), Ok(Err(Error::Expired)), "released at its deadline: never written late");
+        assert_eq!(rx.try_recv(), Ok(Err(Error::Cancelled)), "released at its deadline: never written late");
         let (j, mut rx) = job(2, pause(2), true, None, None, t0 + D);
         assert!(e.release(j, t0 + D).is_none());
         assert_eq!(rx.try_recv(), Ok(Ok(Outcome::Unconfirmed)), "the plain pause keeps its released answer");
+        let (j, mut rx) = job(3, pause(3), true, None, Some(Cancel::default()), t0 + D);
+        assert!(e.admit(j, t0 + D).is_none(), "no ping for a job already out of time");
+        assert_eq!((rx.try_recv(), e.held.len()), (Ok(Err(Error::Cancelled)), 0));
         // Held: a later deadline in front of an earlier one.
-        let (later, mut later_rx) = job(3, pause(3), true, None, None, t0 + s(28));
-        let (earlier, mut earlier_rx) = job(4, pause(4), true, None, Some(Cancel::default()), t0 + s(25));
-        let (plain, mut plain_rx) = job(5, pause(5), true, None, None, t0 + s(25));
+        let (later, mut later_rx) = job(4, pause(4), true, None, None, t0 + s(28));
+        let (earlier, mut earlier_rx) = job(5, pause(5), true, None, Some(Cancel::default()), t0 + s(25));
+        let (plain, mut plain_rx) = job(6, pause(6), true, None, None, t0 + s(25));
         for j in [later, earlier, plain] { assert!(e.admit(j, t0).is_some()); }
         assert_eq!(e.next_wake(), Some(t0 + s(25)), "the earliest deadline, wherever it is held");
         e.expire(t0 + s(25));
         assert_eq!(earlier_rx.try_recv(), Ok(Err(Error::NoBarrier)));
         assert_eq!(plain_rx.try_recv(), Ok(Ok(Outcome::Unconfirmed)));
-        assert!(later_rx.try_recv().is_err(), "three seconds left");
-        assert_eq!(e.held.iter().map(|(_, j)| j.id).collect::<Vec<_>>(), [3]);
+        assert!(waiting(&mut later_rx), "three seconds left");
+        assert_eq!(e.held.iter().map(|(_, j)| j.id).collect::<Vec<_>>(), [4]);
+    }
+
+    /// At the close, a job that was never written: `Closed` for a new call, overdue or not (its
+    /// pong may have been read); for a released command `Unconfirmed` if overdue, else `Closed`.
+    #[test]
+    fn the_close_answers_the_jobs_never_written() {
+        let t0 = Instant::now();
+        let mut e = ending();
+        let (overdue_new, mut a) = job(1, pause(1), true, None, Some(Cancel::default()), t0);
+        let (overdue_plain, mut b) = job(2, pause(2), true, None, None, t0);
+        let (live, mut c) = job(3, pause(3), true, None, Some(Cancel::default()), t0 + D);
+        for j in [overdue_new, overdue_plain, live] { e.held.push((fresh(), j)); }
+        e.end(CloseReason::Transport);
+        assert_eq!(a.try_recv(), Ok(Err(Error::Closed)));
+        assert_eq!(b.try_recv(), Ok(Ok(Outcome::Unconfirmed)));
+        assert!(matches!(c.try_recv(), Err(oneshot::error::TryRecvError::Closed)), "dropped: its caller returns Closed");
+        assert!(e.held.is_empty());
     }
 ```
 
@@ -544,7 +575,9 @@ Create `crates/tidalcon/tests/guarded.rs`:
 use serde_json::{Value, json};
 use std::future::Future;
 use std::time::{Duration, Instant};
-use tidalcon::sim::{SimConfig, SimReceiver};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tidalcon::sim::{Fault, SimConfig, SimReceiver};
 use tidalcon::{Cancel, Error, Guard, Guarded, Options, Outcome, Session, State};
 
 const USER: &str = "12345";
@@ -637,39 +670,75 @@ async fn no_echo_is_no_barrier_and_submits_nothing() {
 }
 
 #[tokio::test]
-async fn a_cancelled_command_submits_nothing() {
+async fn a_cancelled_command_submits_nothing_and_a_written_one_is_not_taken_back() {
     let (sim, s) = setup().await;
-    let set = Cancel::default();
+    let (guard, set) = (here(), Cancel::default());
     set.cancel();
-    assert_eq!(bounded(s.send_if(&here(), Guarded::Pause, &set)).await, Err(Error::Cancelled));
-    // Cancelled while it waits for its pong: decided when the pong arrives.
+    assert_eq!(bounded(s.send_if(&guard, Guarded::Pause, &set)).await, Err(Error::Cancelled));
+    // Cancelled while it waits for its pong, through a flag the caller owns: decided when the pong arrives.
     sim.hold_pings(true);
-    let cancel = Cancel::default();
-    let late = async { until(|| sim.held_pings() == 1).await; cancel.cancel(); sim.release_ping(0); };
-    let (outcome, ()) = bounded(async { tokio::join!(s.send_if(&here(), Guarded::Seek(Duration::ZERO), &cancel), late) }).await;
+    let flag = Arc::new(AtomicBool::new(false));
+    let cancel = Cancel::from(flag.clone());
+    let late = async { until(|| sim.held_pings() == 1).await; flag.store(true, Ordering::SeqCst); sim.release_ping(0); };
+    let (outcome, ()) = bounded(async { tokio::join!(s.send_if(&guard, Guarded::Seek(Duration::ZERO), &cancel), late) }).await;
     assert_eq!(outcome, Err(Error::Cancelled));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(commands(&sim).is_empty());
+    // Cancelled after the write: too late. The answer is the outcome.
+    sim.hold_pings(false);
+    sim.fault(Fault::HeldResult);
+    let cancel = Cancel::default();
+    let after = async { until(|| commands(&sim).len() == 1).await; cancel.cancel(); sim.release(); };
+    let (outcome, ()) = bounded(async { tokio::join!(s.send_if(&guard, Guarded::Seek(Duration::ZERO), &cancel), after) }).await;
+    assert_eq!(outcome, Ok(Outcome::Acknowledged));
+}
+
+/// Dropping the future of a `send_if` before its write takes the command back. Dropping a
+/// released command's future does not.
+#[tokio::test]
+async fn a_dropped_call_is_not_written_and_a_dropped_pause_still_is() {
+    let (sim, s) = setup().await;
+    let (guard, cancel) = (here(), Cancel::default());
+    sim.hold_pings(true);
+    tokio::select! { r = s.send_if(&guard, Guarded::Pause, &cancel) => panic!("settled while held: {r:?}"), () = until(|| sim.held_pings() == 1) => {} }
+    sim.release_ping(0);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(commands(&sim).is_empty(), "the dropped call was not written");
+    assert!(!cancel.is_cancelled(), "the caller's flag, which other calls may share, is untouched");
+    tokio::select! { r = s.pause() => panic!("settled while held: {r:?}"), () = until(|| sim.held_pings() == 1) => {} }
+    sim.release_ping(0);
+    until(|| commands(&sim).len() == 1).await;
+    assert_eq!(names(&sim), ["pause"]);
 }
 
 /// Still waiting for its pong when the connection closes, or called on a closed session: `Closed`.
 #[tokio::test]
 async fn a_closed_connection_is_closed_and_submits_nothing() {
     let (sim, s) = setup().await;
+    let (guard, cancel) = (here(), Cancel::default());
     sim.hold_pings(true);
     let closer = async { until(|| sim.held_pings() == 1).await; sim.drop_connections(); };
-    let (outcome, ()) = bounded(async { tokio::join!(s.send_if(&here(), Guarded::Pause, &Cancel::default()), closer) }).await;
+    let (outcome, ()) = bounded(async { tokio::join!(s.send_if(&guard, Guarded::Pause, &cancel), closer) }).await;
     assert_eq!(outcome, Err(Error::Closed));
-    assert_eq!(bounded(s.send_if(&here(), Guarded::Pause, &Cancel::default())).await, Err(Error::Closed));
+    assert_eq!(bounded(s.send_if(&guard, Guarded::Pause, &cancel)).await, Err(Error::Closed));
     assert!(commands(&sim).is_empty());
 }
 ```
 
+Arguments borrowed by a future inside `tokio::join!` or `tokio::select!` are bound to a
+variable first, as above: a temporary such as `&here()` would be dropped before the future is
+polled.
+
 - [ ] **Step 3: Run them and see them fail**
 
-Run: `/home/andyo/.local/bin/run-limited env CARGO_BUILD_JOBS=4 cargo test -j 4 --all-features -- --test-threads=4`
-Expected: does not compile; `cannot find struct Job`, `no method named send_if`,
-`Ending` has no field `held` of that type.
+Two separate runs, so one compile failure cannot hide the other:
+
+Run: `/home/andyo/.local/bin/run-limited env CARGO_BUILD_JOBS=4 cargo test -j 4 --all-features --lib -- --test-threads=4`
+Expected: does not compile; `cannot find struct Job`, `Ending` has no field `held` of that
+type, no method `admit`.
+
+Run: `/home/andyo/.local/bin/run-limited env CARGO_BUILD_JOBS=4 cargo test -j 4 --all-features --test guarded -- --test-threads=4`
+Expected: does not compile; `no method named send_if`.
 
 - [ ] **Step 4: Commit the failing tests**
 
@@ -705,8 +774,8 @@ type Reply = oneshot::Sender<Result<Outcome, Error>>;
 struct Job { id: u64, command: Command, targets: Vec<Target>, barrier: bool, guard: Option<Guard>, cancel: Option<Cancel>, deadline: Instant, reply: Reply }
 
 impl Job {
-    /// Settles a job whose time ran out before it was written: `why` for a call that promises
-    /// an error, `Unconfirmed` (unwritten, as released) for a plain `pause`.
+    /// Settles a job that was never written and never will be: `why` for a call that promises
+    /// an error, `Unconfirmed` (unwritten, as released) for a released command.
     fn lapse(self, why: Error) { let _ = self.reply.send(if self.cancel.is_some() { Err(why) } else { Ok(Outcome::Unconfirmed) }); }
 }
 
@@ -721,15 +790,24 @@ the parameter `reply: oneshot::Sender<Outcome>` becomes `reply: Reply`. In `Trac
 and `Tracker::close`, `p.reply.send(outcome)` becomes `p.reply.send(Ok(outcome))` and
 `p.reply.send(Outcome::Unconfirmed)` becomes `p.reply.send(Ok(Outcome::Unconfirmed))`.
 
-The existing unit tests compare `rx.try_recv()` with `Ok(Outcome::…)`. Rewrite them in place:
+The existing unit tests build their channel in `one()` and compare `rx.try_recv()` with
+`Ok(Outcome::…)`. Change the return type of `one()`:
 
-```bash
-sed -i -E '/try_recv\(\)/ s/Ok\((Outcome::[A-Za-z]+(\([0-9]+\))?)\)/Ok(Ok(\1))/' crates/tidalcon/src/session.rs
-git diff --stat crates/tidalcon/src/session.rs
+```rust
+    fn one(target: Option<Target>, t0: Instant) -> (Tracker, oneshot::Receiver<Result<Outcome, Error>>) {
 ```
 
-Check the diff: only lines inside `mod tests` that contain `try_recv()` may have changed, and
-the lines you added in Step 1 already had the new form and must be untouched.
+and rewrite the comparisons in place. The pattern is anchored on `try_recv(), ` so that the
+tests added in Step 1, which already have the new form, are not touched:
+
+```bash
+sed -i -E 's/(try_recv\(\), )Ok\((Outcome::[A-Za-z]+(\([0-9]+\))?)\)/\1Ok(Ok(\2))/' crates/tidalcon/src/session.rs
+git diff crates/tidalcon/src/session.rs | grep -c '^+.*Ok(Ok(Outcome'
+git diff crates/tidalcon/src/session.rs | grep -c 'Ok(Ok(Ok('
+```
+
+Expected: the first count is 17, the second is 0. Read the diff: only assertions inside
+`mod tests` that existed before this task may have changed.
 
 - [ ] **Step 7: Move the gates into `Ending`**
 
@@ -746,10 +824,11 @@ Replace the `Ending` struct, its comment and its `impl` block with:
 struct Ending { state: watch::Sender<State>, pending: Tracker, held: Vec<([u8; 8], Job)> }
 
 impl Ending {
-    /// A job the task has picked up: a barrier job gets a ping and is held; any other goes
-    /// straight to `release`. Returns the frame to write now, if any, and the deadline of that
-    /// write.
+    /// A job the task has picked up: out of time already, it lapses; a barrier job gets a ping
+    /// and is held; any other goes straight to `release`. Returns the frame to write now, if
+    /// any, and the deadline of that write.
     fn admit(&mut self, job: Job, now: Instant) -> Option<(Message, Instant)> {
+        if now >= job.deadline { job.lapse(Error::Cancelled); return None }
         if !job.barrier { return self.release(job, now) }
         let (payload, deadline) = (fresh(), job.deadline);
         self.held.push((payload, job));
@@ -757,12 +836,12 @@ impl Ending {
     }
 
     /// The last stop before the write, in this order: the deadline (a write is never begun
-    /// late), the guard against the mirror as it is now, the cancel flag. A job that passes is
-    /// registered and its frame returned; one that does not is answered, and nothing of it is
-    /// written.
+    /// late), the guard against the mirror as it is now, the cancel flag (a new call whose
+    /// caller dropped it counts as cancelled). A job that passes is registered and its frame
+    /// returned; one that does not is answered, and nothing of it is written.
     fn release(&mut self, job: Job, now: Instant) -> Option<(Message, Instant)> {
-        if now >= job.deadline { job.lapse(Error::Expired); return None }
-        let refused = if !job.guard.as_ref().is_none_or(|g| g.holds(&self.state.borrow())) { Some(Error::GuardFailed) } else if job.cancel.as_ref().is_some_and(Cancel::is_cancelled) { Some(Error::Cancelled) } else { None };
+        if now >= job.deadline { job.lapse(Error::Cancelled); return None }
+        let refused = if job.guard.as_ref().is_some_and(|g| !g.holds(&self.state.borrow())) { Some(Error::GuardFailed) } else if job.cancel.as_ref().is_some_and(|c| c.is_cancelled() || job.reply.is_closed()) { Some(Error::Cancelled) } else { None };
         if let Some(why) = refused { let _ = job.reply.send(Err(why)); return None }
         let message = Message::text(job.command.to_json());
         self.pending.insert(job.id, job.targets, job.deadline, job.reply);
@@ -773,22 +852,23 @@ impl Ending {
     /// held. Held deadlines are in no particular order.
     fn next_wake(&self) -> Option<Instant> { self.pending.next_deadline().into_iter().chain(self.held.iter().map(|(_, j)| j.deadline)).min() }
 
-    /// Settles, unwritten, every held job overdue at `now`, wherever it is in the list.
+    /// Settles, unwritten, every held job overdue at `now`, wherever it is in the list: its
+    /// ping was not echoed in time.
     fn expire(&mut self, now: Instant) {
         for (_, job) in self.held.extract_if(.., |(_, j)| now >= j.deadline) { job.lapse(Error::NoBarrier) }
     }
 
     /// Publishes `Closed(reason)` unless already closed, settles overdue commands by the rules
     /// and every other pending command `Unconfirmed` (it may have reached the receiver). A job
-    /// still held was never written: overdue it lapses, else its reply is dropped and the
-    /// caller returns `Err(Closed)`.
+    /// still held was never written: a new call's returns `Closed` (overdue or not: its pong
+    /// may have been read while an earlier write stalled); a released command's is
+    /// `Unconfirmed` if overdue, else its reply is dropped and the caller returns `Closed`.
     fn end(&mut self, reason: CloseReason) {
         // One reading of the clock, taken before anything is settled, decides what was overdue.
         let now = Instant::now();
         self.state.send_if_modified(|s| !matches!(s.connection, Connection::Closed(_)) && { s.connection = Connection::Closed(reason); true });
         self.pending.close(now);
-        self.expire(now);
-        self.held.clear();
+        for (_, job) in self.held.drain(..) { if now >= job.deadline { job.lapse(Error::Closed) } }
     }
 }
 ```
@@ -823,6 +903,9 @@ In `run`, replace everything from `let (pending, held) = …` through the end of
                 Some(Err(_)) | None => break (CloseReason::Transport, Finish::Drop),
                 Some(Ok(Message::Pong(payload))) => {
                     unanswered = None;
+                    // Overdue jobs go first, at this reading of the clock: the echo of an expired
+                    // job's ping releases nothing, whichever of timer and socket was polled first.
+                    end.expire(Instant::now());
                     // A pong carrying a held job's payload answers that job's ping, so also every
                     // earlier one (a receiver may answer only its latest ping, RFC 6455 §5.5.3). Any
                     // other pong releases nothing.
@@ -898,12 +981,14 @@ Add `send_if` after `set_mute`:
     ///
     /// 1. `guard` is compared with that state. A different queue, a different entry when the
     ///    guard names one, or no queue reported at all: [`Error::GuardFailed`].
-    /// 2. `cancel` is read. Set: [`Error::Cancelled`].
+    /// 2. `cancel` is read. Set: [`Error::Cancelled`]. Dropping this call's future before
+    ///    this point takes the command back too; nobody is left to be told.
     /// 3. The command is written. From here on the answer is an [`Outcome`], with the rules of
     ///    [`pause`](Session::pause) or [`seek`](Session::seek).
     ///
-    /// **An error means nothing was written.** An `Ok`, whatever the outcome, means a write
-    /// was begun and the command may have reached the receiver.
+    /// **An error means the command was not sent.** (The ping may have been; it changes
+    /// nothing on the receiver.) An `Ok`, whatever the outcome, means a write was begun and
+    /// the command may have reached the receiver.
     ///
     /// The check is of reports, in order; it is not atomic. See [`Guard`].
     ///
@@ -912,11 +997,10 @@ Add `send_if` after `set_mute`:
     /// # Errors
     ///
     /// * [`Error::InvalidArgument`] if a seek position is more than `u64::MAX` milliseconds.
-    /// * [`Error::GuardFailed`] and [`Error::Cancelled`], as above.
+    /// * [`Error::GuardFailed`] and [`Error::Cancelled`], as above. `Cancelled` also if the
+    ///   command's turn came only after its deadline, because an earlier write stalled.
     /// * [`Error::NoBarrier`] if no matching Pong arrived within [`Options::command_timeout`].
     ///   Unlike [`pause`](Session::pause), which reports that as [`Outcome::Unconfirmed`].
-    /// * [`Error::Expired`] if the command's turn came only after its deadline, because an
-    ///   earlier write stalled.
     /// * [`Error::Closed`] if the session has ended, or ends while the command waits.
     ///
     /// # Examples
@@ -928,7 +1012,7 @@ Add `send_if` after `set_mute`:
     /// let guard = Guard { queue_id: my_queue, item_id: None };
     /// match session.send_if(&guard, Guarded::Pause, &Cancel::default()).await {
     ///     Ok(outcome) => println!("sent: {outcome:?}"),
-    ///     Err(Error::GuardFailed) => println!("someone else has taken over; left alone"),
+    ///     Err(Error::GuardFailed) => println!("the receiver is not reporting my queue; not sent"),
     ///     Err(e) => return Err(e),
     /// }
     /// # Ok(()) }
@@ -948,7 +1032,7 @@ Add `send_if` after `set_mute`:
 - [ ] **Step 10: Run the tests**
 
 Run: `/home/andyo/.local/bin/run-limited env CARGO_BUILD_JOBS=4 cargo test -j 4 --all-features -- --test-threads=4`
-Expected: PASS: the new unit tests, `tests/guarded.rs` (6 tests), and every existing test
+Expected: PASS: the new unit tests, `tests/guarded.rs` (7 tests), and every existing test
 unchanged, in particular the six barrier tests at the end of `tests/commands.rs`.
 
 Run: `/home/andyo/.local/bin/run-limited env CARGO_BUILD_JOBS=4 cargo clippy -j 4 --all-targets --all-features -- -D warnings`
@@ -977,8 +1061,9 @@ them.
 - Produces:
   - `pub async fn Session::prepare_tracks(&self, account: &Account, tracks: &[Track]) -> Result<PreparedQueue, Error>`
   - `pub async fn Session::load_prepared(&self, account: &Account, prepared: &PreparedQueue, start: Start, guard: Option<&Guard>, cancel: &Cancel) -> Result<LoadReceipt, Error>`
+  - the private `Session::load(&self, account, prepared, start, guard: Option<&Guard>, cancel: Option<&Cancel>) -> Result<LoadReceipt, Error>`
   - test helpers in `guarded.rs`: `account()`, `tracks()`, `queue_service()`,
-    `with_queue(load_spacing: Duration, command_timeout: Duration) -> (MockServer, SimReceiver, Session)`.
+    `with_queue(options: Options) -> (MockServer, SimReceiver, Session)`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1008,36 +1093,42 @@ async fn queue_service() -> MockServer {
     s
 }
 
-async fn with_queue(load_spacing: Duration, command_timeout: Duration) -> (MockServer, SimReceiver, Session) {
+/// A session with `options`, its queue service pointed at a fresh mock.
+async fn with_queue(options: Options) -> (MockServer, SimReceiver, Session) {
     let q = queue_service().await;
     let sim = SimReceiver::start(SimConfig::default()).await;
-    let s = attach(&sim, Options { command_timeout, load_spacing, queue_url: format!("{}/v1/queues", q.uri()), ..Options::default() }).await;
+    let s = attach(&sim, Options { queue_url: format!("{}/v1/queues", q.uri()), ..options }).await;
     (q, sim, s)
 }
 
 #[tokio::test]
 async fn prepare_creates_the_queue_and_sends_nothing_to_the_receiver() {
-    let (q, sim, s) = with_queue(Duration::ZERO, TIMEOUT).await;
+    let (q, sim, s) = with_queue(quick()).await;
     let prepared = bounded(s.prepare_tracks(&account(), &tracks())).await.unwrap();
     assert_eq!((prepared.queue_id(), prepared.entry_ids()), ("q-1", &["e-1".to_owned(), "e-2".to_owned(), "e-3".to_owned()][..]));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(commands(&sim).is_empty(), "the receiver was told nothing");
     assert_eq!(q.received_requests().await.unwrap().len(), 2, "created and listed");
-    // Loaded later, at the second track, 7 s in: no further request to the queue service.
+    // Loaded later, at the second track, 7 s in, on another session whose own queue service is a
+    // different one, with a newer token: no further request, the service the queue was prepared
+    // at, and the token given to the load.
+    let other = attach(&sim, quick()).await;
+    let newer = Account { access_token: format!("fake-token-{}", 4712), ..account() };
     let start = Start { index: 1, position: Duration::from_secs(7) };
-    let receipt = bounded(s.load_prepared(&account(), &prepared, start, None, &Cancel::default())).await.unwrap();
+    let receipt = bounded(other.load_prepared(&newer, &prepared, start, None, &Cancel::default())).await.unwrap();
     assert_eq!((receipt.queue_id.as_str(), receipt.entry_ids.as_slice(), receipt.outcome), ("q-1", prepared.entry_ids(), Outcome::Confirmed));
     let sent = commands(&sim);
     assert_eq!(sent.len(), 1);
     assert_eq!((sent[0]["command"].as_str(), sent[0]["currentMediaInfo"]["itemId"].as_str(), sent[0]["currentMediaInfo"]["mediaId"].as_str(), sent[0]["position"].as_u64(), sent[0]["queueInfo"]["queueId"].as_str()),
         (Some("loadCloudQueue"), Some("e-2"), Some("222"), Some(7000), Some("q-1")));
     assert_eq!(sent[0]["queueServerInfo"]["serverUrl"], format!("{}/v1/queues", q.uri()), "the service it was prepared at");
+    assert_eq!(sent[0]["queueServerInfo"]["authInfo"]["headerAuth"], format!("Bearer {}", newer.access_token), "the load's own token");
     assert_eq!(q.received_requests().await.unwrap().len(), 2);
 }
 
 #[tokio::test]
 async fn prepare_and_load_refuse_bad_arguments_before_anything_is_sent() {
-    let (q, sim, s) = with_queue(Duration::ZERO, TIMEOUT).await;
+    let (q, sim, s) = with_queue(quick()).await;
     let no_token = Account { access_token: String::new(), ..account() };
     let mut no_id = tracks();
     no_id[1].id.clear();
@@ -1063,7 +1154,7 @@ async fn prepare_and_load_refuse_bad_arguments_before_anything_is_sent() {
 /// A failed guard writes nothing and uses nothing up: the same preparation loads on the next try.
 #[tokio::test]
 async fn a_guarded_load_is_written_only_while_the_guard_holds() {
-    let (q, sim, s) = with_queue(Duration::ZERO, TIMEOUT).await;
+    let (q, sim, s) = with_queue(quick()).await;
     let prepared = bounded(s.prepare_tracks(&account(), &tracks())).await.unwrap();
     let cancel = Cancel::default();
     let elsewhere = Guard { queue_id: "another".into(), item_id: None };
@@ -1081,7 +1172,7 @@ async fn a_guarded_load_is_written_only_while_the_guard_holds() {
 /// No echo and a set flag each write nothing. An unguarded load needs no pong, but still obeys its flag.
 #[tokio::test]
 async fn a_load_with_no_echo_or_a_set_flag_submits_nothing() {
-    let (_q, sim, s) = with_queue(Duration::ZERO, TIMEOUT).await;
+    let (_q, sim, s) = with_queue(quick()).await;
     let prepared = bounded(s.prepare_tracks(&account(), &tracks())).await.unwrap();
     let set = Cancel::default();
     set.cancel();
@@ -1152,9 +1243,10 @@ Add after `play_tracks`:
     /// 2. **The pong, if `guard` is given.** As in [`send_if`](Session::send_if). Without a
     ///    guard there is no ping and no wait: use that for a receiver known not to echo.
     /// 3. **The guard**, against the [`State`] as it is then: [`Error::GuardFailed`].
-    /// 4. **The cancel flag**: [`Error::Cancelled`]. It is read for an unguarded load too.
+    /// 4. **The cancel flag**: [`Error::Cancelled`]. It is read for an unguarded load too, and
+    ///    dropping this call's future before this point takes the load back as well.
     ///
-    /// **An error means nothing was written**, and the `PreparedQueue` is as good as before:
+    /// **An error means the load was not sent**, and the `PreparedQueue` is as good as before:
     /// load it again if you still want it. `Ok` means a write was begun; the receipt carries
     /// the [`Outcome`], with the rules of [`play_tracks`](Session::play_tracks).
     ///
@@ -1165,11 +1257,11 @@ Add after `play_tracks`:
     /// * [`Error::InvalidArgument`] if `start.index` is not an index into the prepared tracks,
     ///   if `start.position` does not fit in 64 bits of milliseconds, or if the access token
     ///   is empty.
-    /// * [`Error::GuardFailed`] and [`Error::Cancelled`], as above.
+    /// * [`Error::GuardFailed`] and [`Error::Cancelled`], as above. `Cancelled` also if the
+    ///   load ran out of time before its write: waiting for spacing again, or behind a stalled
+    ///   write.
     /// * [`Error::NoBarrier`] if `guard` is given and no matching Pong arrived within
     ///   [`Options::command_timeout`].
-    /// * [`Error::Expired`] if the load ran out of time while waiting for spacing a second
-    ///   time, or behind a stalled write.
     /// * [`Error::Closed`] if the session has ended, or ends while the load waits.
     ///
     /// # Examples
@@ -1184,19 +1276,24 @@ Add after `play_tracks`:
     /// let guard = Guard { queue_id: playing_now, item_id: None };
     /// match session.load_prepared(&account, &prepared, Start::default(), Some(&guard), &Cancel::default()).await {
     ///     Ok(receipt) => println!("{:?}", receipt.outcome),
-    ///     Err(Error::GuardFailed) => println!("someone else has taken over; nothing was sent"),
+    ///     Err(Error::GuardFailed) => println!("the receiver is not reporting that queue; not sent"),
     ///     Err(e) => return Err(e),
     /// }
     /// # Ok(()) }
     /// ```
-    pub async fn load_prepared(&self, account: &Account, prepared: &PreparedQueue, start: Start, guard: Option<&Guard>, cancel: &Cancel) -> Result<LoadReceipt, Error> {
+    pub async fn load_prepared(&self, account: &Account, prepared: &PreparedQueue, start: Start, guard: Option<&Guard>, cancel: &Cancel) -> Result<LoadReceipt, Error> { self.load(account, prepared, start, guard, Some(cancel)).await }
+
+    /// The load itself. With `cancel` it is one of the new calls: an error means it was not
+    /// written. Without, it is a released command (`play_track`, `play_tracks`), with the
+    /// released answers and no cancellation.
+    async fn load(&self, account: &Account, prepared: &PreparedQueue, start: Start, guard: Option<&Guard>, cancel: Option<&Cancel>) -> Result<LoadReceipt, Error> {
         let position_ms = u64::try_from(start.position.as_millis()).map_err(|_| Error::InvalidArgument)?;
         let (track, entry) = prepared.tracks.get(start.index).zip(prepared.entry_ids.get(start.index)).ok_or(Error::InvalidArgument)?;
         if account.access_token.is_empty() { return Err(Error::InvalidArgument); }
         let (access_token, queue_url, queue_id, item_id, track_box) = (account.access_token.clone(), prepared.queue_url.clone(), prepared.queue_id.clone(), entry.clone(), Box::new(track.clone()));
         let started = Target::Started { queue: prepared.queue_id.clone(), entry: entry.clone(), foreign: false, current: false };
         let outcome = self.command(|request_id| Command::LoadCloudQueue { access_token, queue_url, queue_id, item_id, track: track_box, position_ms, request_id },
-            vec![started], guard.is_some(), guard.cloned(), Some(cancel.clone())).await?;
+            vec![started], guard.is_some(), guard.cloned(), cancel.cloned()).await?;
         Ok(LoadReceipt { queue_id: prepared.queue_id.clone(), entry_ids: prepared.entry_ids.clone(), outcome })
     }
 ```
@@ -1210,7 +1307,7 @@ Replace the body of `play_tracks` (keep its doc comment):
         // The start is checked before anything is created.
         if u64::try_from(start.position.as_millis()).is_err() || start.index >= tracks.len() { return Err(Error::InvalidArgument); }
         let prepared = self.prepare_tracks(account, tracks).await?;
-        self.load_prepared(account, &prepared, start, None, &Cancel::default()).await
+        self.load(account, &prepared, start, None, None).await
     }
 ```
 
@@ -1221,10 +1318,6 @@ Replace the body of `play_track` (keep its doc comment):
         Ok(self.play_tracks(account, std::slice::from_ref(track), Start::default()).await?.outcome)
     }
 ```
-
-In the doc comments of both, add one sentence to the `# Errors` section:
-"* [`Error::Expired`], only with [`Options::load_spacing`] set: the load ran out of time
-waiting for its turn. Nothing was sent to the receiver; the queue exists."
 
 - [ ] **Step 6: Run the tests**
 
@@ -1257,10 +1350,11 @@ up.
 
 **Interfaces:**
 - Consumes: Task 2's `Job`, `Ending::{admit, release, next_wake, expire, end}`; Task 3's
-  `with_queue`, `load_prepared`.
-- Produces: `Ending` gains `deferred: Vec<(Instant, Job)>`, `last_load: Option<Instant>`,
-  `spacing: Duration`, `spaced(&self, job: &Job, now: Instant) -> Option<Instant>`,
-  `due(&mut self, now: Instant) -> Vec<Job>`; `Job::is_load(&self) -> bool`.
+  `with_queue(options)`, `load_prepared`.
+- Produces: `Options::load_spacing: Duration`; `Ending` gains `deferred: Vec<(Instant, Job)>`,
+  `last_load: Option<Instant>`, `spacing: Duration`,
+  `spaced(&self, job: &Job, now: Instant) -> Option<Instant>`,
+  `due(&mut self, now: Instant) -> Option<Job>`; `Job::is_load(&self) -> bool`.
 
 **The path of a load**, design §1.7 "Inside the socket task":
 
@@ -1278,7 +1372,7 @@ therefore cannot be written back to back, and the second's guard is read after i
 - [ ] **Step 1: Write the failing unit tests**
 
 In `mod tests` of `crates/tidalcon/src/session.rs`, change the `ending` helper to take the
-spacing, and update its three callers from Task 2 to `ending(Duration::ZERO)`:
+spacing, and update its four callers from Task 2 to `ending(Duration::ZERO)`:
 
 ```rust
     fn ending(spacing: Duration) -> Ending { Ending { state: watch::channel(State::new()).0, pending: Tracker::default(), held: vec![], deferred: vec![], last_load: None, spacing } }
@@ -1290,6 +1384,12 @@ Append:
     fn load(id: u64) -> Command {
         let track = Track { id: "42".into(), title: "T".into(), artists: vec![], album: "A".into(), duration: Duration::ZERO };
         Command::LoadCloudQueue { access_token: format!("fake-token-{}", 4711), queue_url: "http://127.0.0.1:1/v1/queues".into(), queue_id: "q".into(), item_id: "e-1".into(), track: Box::new(track), position_ms: 0, request_id: id }
+    }
+
+    #[test]
+    fn load_spacing_defaults_to_zero_and_must_fit_the_clock() {
+        assert!(Options::default().load_spacing.is_zero() && Options::default().valid());
+        assert!(!Options { load_spacing: Duration::MAX, ..Options::default() }.valid());
     }
 
     /// Only loads are spaced, and only from the latest load written.
@@ -1307,12 +1407,11 @@ Append:
         assert_eq!(e.spaced(&play, t0 + s(1)), None);
         assert!(e.admit(play, t0 + s(1)).is_some(), "a command that is not a load is written at once");
         assert_eq!(e.next_wake(), Some(t0 + s(10)), "the end of the wait, before any deadline");
-        assert!(e.due(t0 + s(10) - Duration::from_millis(1)).is_empty());
-        let due = e.due(t0 + s(10));
-        assert_eq!(due.iter().map(|j| j.id).collect::<Vec<_>>(), [2]);
-        assert!(r2.try_recv().is_err());
-        for j in due { assert!(matches!(e.admit(j, t0 + s(10)), Some((Message::Text(_), _)))); }
-        assert_eq!(e.last_load, Some(t0 + s(10)));
+        assert!(e.due(t0 + s(10) - Duration::from_millis(1)).is_none());
+        let due = e.due(t0 + s(10)).expect("its wait is over");
+        assert!(due.id == 2 && e.due(t0 + s(10)).is_none() && waiting(&mut r2));
+        assert!(matches!(e.admit(due, t0 + s(10)), Some((Message::Text(_), _))));
+        assert_eq!(e.last_load, Some(t0 + s(10)), "the write just begun is what the next load is spaced from");
     }
 
     /// Design §1.7, "Deadline order": a load sent back to its spacing wait ends up held behind
@@ -1329,7 +1428,7 @@ Append:
         // L2, guarded, arrives at 1 s: it waits until 10 s, so its deadline is 10 s + 15 s.
         let (l2, mut r2) = job(2, load(2), true, Some(Guard { queue_id: "q".into(), item_id: None }), flag(), t0 + s(25));
         assert!(e.admit(l2, t0 + s(1)).is_none());
-        let l2 = e.due(t0 + s(10)).pop().expect("L2's wait is over");
+        let l2 = e.due(t0 + s(10)).expect("L2's wait is over");
         assert!(matches!(e.admit(l2, t0 + s(10)), Some((Message::Ping(_), _))), "now its ping");
         // L3, unguarded, is written at 11 s: outside L1's spacing.
         let (l3, _r3) = job(3, load(3), false, None, flag(), t0 + s(26));
@@ -1337,62 +1436,95 @@ Append:
         // L2's pong at 12 s is inside L3's spacing: back to wait, unwritten, its guard not yet read.
         let (_, l2) = e.held.remove(0);
         assert!(e.release(l2, t0 + s(12)).is_none());
-        assert!(r2.try_recv().is_err(), "still waiting");
+        assert!(waiting(&mut r2));
         // A pause arrives at 13 s and is held: deadline 28 s.
         let (p, mut rp) = job(4, pause(4), true, None, None, t0 + s(28));
         assert!(e.admit(p, t0 + s(13)).is_some());
-        // L2's second wait ends at 21 s: a new ping, held behind the pause.
-        let l2 = e.due(t0 + s(21)).pop().expect("L2's second wait is over");
-        assert!(matches!(e.admit(l2, t0 + s(21)), Some((Message::Ping(_), _))));
+        // L2's second wait ends at 21 s: a new ping, held behind the pause, its deadline unchanged.
+        let l2 = e.due(t0 + s(21)).expect("L2's second wait is over");
+        assert!(matches!(e.admit(l2, t0 + s(21)), Some((Message::Ping(_), deadline)) if deadline == t0 + s(25)));
         assert_eq!(e.held.iter().map(|(_, j)| j.id).collect::<Vec<_>>(), [4, 2]);
         e.pending.settle(t0 + s(21));
         assert_eq!(e.next_wake(), Some(t0 + s(25)), "L2's deadline, though it is held second");
         e.expire(t0 + s(25));
         assert_eq!(r2.try_recv(), Ok(Err(Error::NoBarrier)));
-        assert!(rp.try_recv().is_err(), "the pause has three seconds left");
+        assert!(waiting(&mut rp), "the pause has three seconds left");
         assert_eq!(e.held.iter().map(|(_, j)| j.id).collect::<Vec<_>>(), [4]);
     }
 
-    /// A load whose deadline passes during a second spacing wait was never written: `Expired`.
+    /// A load whose guard stops holding during its spacing wait is refused behind its new ping,
+    /// and an unwritten load does not move the spacing.
     #[test]
-    fn a_load_out_of_time_in_its_spacing_wait_is_expired() {
+    fn a_respaced_load_reads_its_guard_after_the_wait() {
+        let (t0, s) = (Instant::now(), Duration::from_secs);
+        let mut e = ending(s(10));
+        e.state.send_modify(|st| { apply(st, &queue("q")); });
+        let (l1, _r1) = job(1, load(1), false, None, Some(Cancel::default()), t0 + D);
+        assert!(e.admit(l1, t0).is_some());
+        let (l2, mut r2) = job(2, load(2), true, Some(Guard { queue_id: "q".into(), item_id: None }), Some(Cancel::default()), t0 + s(25));
+        assert!(e.admit(l2, t0 + s(1)).is_none());
+        e.state.send_modify(|st| { apply(st, &queue("theirs")); });
+        let l2 = e.due(t0 + s(10)).expect("its wait is over");
+        assert!(matches!(e.admit(l2, t0 + s(10)), Some((Message::Ping(_), _))));
+        let (_, l2) = e.held.remove(0);
+        assert!(e.release(l2, t0 + s(11)).is_none());
+        assert_eq!(r2.try_recv(), Ok(Err(Error::GuardFailed)));
+        assert_eq!(e.last_load, Some(t0));
+    }
+
+    /// A load whose deadline passes during a second spacing wait was never written: `Cancelled`
+    /// for a new call, `Unconfirmed` for a released one. At the close both follow the close rule.
+    #[test]
+    fn a_load_out_of_time_in_its_spacing_wait_lapses() {
         let (t0, s) = (Instant::now(), Duration::from_secs);
         let mut e = ending(s(10));
         let (l1, _r1) = job(1, load(1), false, None, Some(Cancel::default()), t0 + D);
         assert!(e.admit(l1, t0).is_some());
         let (l2, mut r2) = job(2, load(2), false, None, Some(Cancel::default()), t0 + s(5));
-        assert!(e.release(l2, t0 + s(1)).is_none(), "inside the spacing: deferred");
-        assert_eq!(e.next_wake(), Some(t0 + s(5)), "its deadline comes before the end of its wait");
+        let (l3, mut r3) = job(3, load(3), false, None, None, t0 + s(5));
+        assert!(e.release(l2, t0 + s(1)).is_none() && e.release(l3, t0 + s(1)).is_none(), "inside the spacing: deferred");
+        assert_eq!(e.next_wake(), Some(t0 + s(5)), "their deadline comes before the end of their wait");
         e.expire(t0 + s(5));
-        assert_eq!(r2.try_recv(), Ok(Err(Error::Expired)));
+        assert_eq!((r2.try_recv(), r3.try_recv()), (Ok(Err(Error::Cancelled)), Ok(Ok(Outcome::Unconfirmed))));
+        assert!(e.deferred.is_empty());
+        // Deferred at the close: an overdue new call is `Closed`; a live one is dropped.
+        let (l4, mut r4) = job(4, load(4), false, None, Some(Cancel::default()), t0);
+        let (l5, mut r5) = job(5, load(5), false, None, Some(Cancel::default()), t0 + D);
+        e.deferred.extend([(t0 + s(10), l4), (t0 + s(10), l5)]);
+        e.end(CloseReason::Transport);
+        assert_eq!(r4.try_recv(), Ok(Err(Error::Closed)));
+        assert!(matches!(r5.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
         assert!(e.deferred.is_empty());
     }
 ```
 
 - [ ] **Step 2: Write the failing end-to-end tests**
 
-Append to `crates/tidalcon/tests/guarded.rs`:
+Append to `crates/tidalcon/tests/guarded.rs`. The exact interval is asserted by the unit tests
+above, with instants they choose. These tests assert order, and one-sided bounds that a slow
+machine cannot break: each compares against an instant taken **before** the first write.
 
 ```rust
-const SPACING: Duration = Duration::from_millis(300);
-/// What a measured gap must reach: the spacing, less the granularity of the polling that times it.
-const NEARLY: Duration = Duration::from_millis(250);
+const SPACING: Duration = Duration::from_secs(1);
+fn spaced() -> Options { Options { load_spacing: SPACING, command_timeout: Duration::from_secs(3), ..Options::default() } }
 
-/// When the simulator has received `n` commands.
+/// When the simulator has received `n` commands (observed, so never earlier than the write).
 async fn seen(sim: &SimReceiver, n: usize) -> Instant { until(|| commands(sim).len() >= n).await; Instant::now() }
+fn second() -> Start { Start { index: 1, position: Duration::ZERO } }
 
 /// Two loads issued together: the second is written `load_spacing` after the first.
 #[tokio::test]
 async fn two_loads_are_written_load_spacing_apart() {
-    let (_q, sim, s) = with_queue(SPACING, Duration::from_secs(2)).await;
+    let (_q, sim, s) = with_queue(spaced()).await;
     let prepared = bounded(s.prepare_tracks(&account(), &tracks())).await.unwrap();
     let (account, cancel) = (account(), Cancel::default());
-    let (a, b, first, second) = bounded(async { tokio::join!(
+    let before = Instant::now();
+    let (a, b, both) = bounded(async { tokio::join!(
         s.load_prepared(&account, &prepared, Start::default(), None, &cancel),
-        s.load_prepared(&account, &prepared, Start { index: 1, position: Duration::ZERO }, None, &cancel),
-        seen(&sim, 1), seen(&sim, 2)) }).await;
+        s.load_prepared(&account, &prepared, second(), None, &cancel),
+        seen(&sim, 2)) }).await;
     assert_eq!((a.unwrap().outcome, b.unwrap().outcome), (Outcome::Confirmed, Outcome::Confirmed));
-    assert!(second - first >= NEARLY, "{:?}", second - first);
+    assert!(both.duration_since(before) >= SPACING, "{:?}", both.duration_since(before));
     assert_eq!(commands(&sim).iter().map(|m| m["currentMediaInfo"]["itemId"].as_str().unwrap().to_owned()).collect::<Vec<_>>(), ["e-1", "e-2"], "in the order issued");
 }
 
@@ -1401,80 +1533,93 @@ async fn two_loads_are_written_load_spacing_apart() {
 /// load brings in, so it fails if read at the shared pong and holds only if read after the wait.
 #[tokio::test]
 async fn two_loads_released_by_one_pong_are_spaced_and_the_second_guard_is_read_after_the_wait() {
-    let (_q, sim, s) = with_queue(SPACING, Duration::from_secs(2)).await;
+    let (_q, sim, s) = with_queue(spaced()).await;
     let prepared = bounded(s.prepare_tracks(&account(), &tracks())).await.unwrap();
     let (account, cancel) = (account(), Cancel::default());
-    let (before, after) = (Guard { queue_id: "sim-queue-1".into(), item_id: None }, Guard { queue_id: "q-1".into(), item_id: None });
+    let (old, new) = (Guard { queue_id: "sim-queue-1".into(), item_id: None }, Guard { queue_id: "q-1".into(), item_id: None });
     sim.hold_pings(true);
     let drive = async {
         until(|| sim.held_pings() == 2).await;
         assert!(commands(&sim).is_empty(), "both wait for a pong");
+        let released = Instant::now();
         sim.release_ping(1); // the pong for the second ping releases both
-        let first = seen(&sim, 1).await;
+        seen(&sim, 1).await;
         // The first load's ping was never answered and is still held; the second load pings again.
         until(|| sim.held_pings() == 2).await;
         let pinged_again = Instant::now();
         assert_eq!(commands(&sim).len(), 1, "the second load is not written before its own pong");
         sim.release_ping(1);
-        (first, pinged_again, seen(&sim, 2).await)
+        seen(&sim, 2).await;
+        pinged_again.duration_since(released)
     };
-    let (a, b, (first, pinged_again, second)) = bounded(async { tokio::join!(
-        s.load_prepared(&account, &prepared, Start::default(), Some(&before), &cancel),
-        s.load_prepared(&account, &prepared, Start { index: 1, position: Duration::ZERO }, Some(&after), &cancel),
+    let (a, b, waited) = bounded(async { tokio::join!(
+        s.load_prepared(&account, &prepared, Start::default(), Some(&old), &cancel),
+        s.load_prepared(&account, &prepared, second(), Some(&new), &cancel),
         drive) }).await;
     assert_eq!((a.unwrap().outcome, b.unwrap().outcome), (Outcome::Confirmed, Outcome::Confirmed));
-    assert!(pinged_again - first >= NEARLY && second >= pinged_again, "{:?}", pinged_again - first);
+    assert!(waited >= SPACING, "{waited:?}");
 }
 
-/// A waiting load holds nothing up: a pause issued meanwhile is written, and confirmed, first.
+/// A waiting load holds nothing up: a pause issued meanwhile is written and settles first.
 #[tokio::test]
 async fn a_pause_is_serviced_while_a_load_waits_for_its_spacing() {
-    let (_q, sim, s) = with_queue(SPACING, Duration::from_secs(2)).await;
+    let (_q, sim, s) = with_queue(spaced()).await;
     let prepared = bounded(s.prepare_tracks(&account(), &tracks())).await.unwrap();
     let (account, cancel) = (account(), Cancel::default());
-    let pause = async { seen(&sim, 1).await; s.pause().await };
-    let (a, b, paused) = bounded(async { tokio::join!(
+    let pause = async { seen(&sim, 1).await; (s.pause().await, names(&sim)) };
+    let (a, b, (paused, at_the_pause)) = bounded(async { tokio::join!(
         s.load_prepared(&account, &prepared, Start::default(), None, &cancel),
-        s.load_prepared(&account, &prepared, Start { index: 1, position: Duration::ZERO }, None, &cancel),
+        s.load_prepared(&account, &prepared, second(), None, &cancel),
         pause) }).await;
-    assert_eq!(paused, Ok(Outcome::Confirmed));
+    assert_eq!((paused, at_the_pause), (Ok(Outcome::Confirmed), vec!["loadCloudQueue".to_owned(), "pause".to_owned()]), "settled while the second load still waited");
     assert!(a.is_ok() && b.is_ok());
     assert_eq!(names(&sim), ["loadCloudQueue", "pause", "loadCloudQueue"]);
 }
 
 /// A load still waiting for its spacing when the connection closes was never written: `Closed`.
+/// The one that was written keeps its receipt.
 #[tokio::test]
 async fn a_load_waiting_for_its_spacing_when_the_connection_closes_is_an_error() {
-    let (_q, sim, s) = with_queue(SPACING, Duration::from_secs(2)).await;
+    let (_q, sim, s) = with_queue(spaced()).await;
     let prepared = bounded(s.prepare_tracks(&account(), &tracks())).await.unwrap();
     let (account, cancel) = (account(), Cancel::default());
     let closer = async { seen(&sim, 1).await; sim.drop_connections(); };
-    let (_a, b, ()) = bounded(async { tokio::join!(
+    let (a, b, ()) = bounded(async { tokio::join!(
         s.load_prepared(&account, &prepared, Start::default(), None, &cancel),
-        s.load_prepared(&account, &prepared, Start { index: 1, position: Duration::ZERO }, None, &cancel),
+        s.load_prepared(&account, &prepared, second(), None, &cancel),
         closer) }).await;
+    assert_eq!(a.unwrap().entry_ids.len(), 3, "written: a receipt, whatever its outcome");
     assert_eq!(b.unwrap_err(), Error::Closed);
     assert_eq!(commands(&sim).len(), 1);
 }
+
+/// The timeout starts when the spacing wait ends: a wait longer than the timeout does not use
+/// it up. The released methods are spaced too.
+#[tokio::test]
+async fn a_load_keeps_its_whole_timeout_after_its_spacing_wait() {
+    let (_q, sim, s) = with_queue(Options { load_spacing: Duration::from_millis(600), command_timeout: TIMEOUT, ..Options::default() }).await;
+    let (account, tracks) = (account(), tracks());
+    let before = Instant::now();
+    let (a, b) = bounded(async { tokio::join!(s.play_tracks(&account, &tracks, Start::default()), s.play_tracks(&account, &tracks, second())) }).await;
+    assert_eq!((a.unwrap().outcome, b.unwrap().outcome), (Outcome::Confirmed, Outcome::Confirmed));
+    assert!(before.elapsed() >= Duration::from_millis(600));
+    assert_eq!(commands(&sim).len(), 2);
+}
 ```
 
-`tokio::join!` polls its futures in the order written on the first pass, so the first
-`load_prepared` reaches the task's queue before the second. The tests rely on that.
+`tokio::join!` polls its futures in the order written on the first pass, so the first load
+reaches the task's queue before the second. In the last test each `play_tracks` first makes
+two HTTP requests, so which load is written first is not fixed; the test does not depend on it.
 
 - [ ] **Step 3: Run them and see them fail**
 
-Run: `/home/andyo/.local/bin/run-limited env CARGO_BUILD_JOBS=4 cargo test -j 4 --all-features -- --test-threads=4`
-Expected: does not compile; `Ending` has no field `deferred`, no method `spaced`, `due`.
+Run: `/home/andyo/.local/bin/run-limited env CARGO_BUILD_JOBS=4 cargo test -j 4 --all-features --lib -- --test-threads=4`
+Expected: does not compile; `Ending` has no field `deferred`, no method `spaced` or `due`,
+`Options` has no field `load_spacing`.
 
-To see the end-to-end tests fail for the right reason, stash the unit-test changes
-(`git stash push crates/tidalcon/src/session.rs`), run
-`… cargo test -j 4 --all-features --test guarded -- --test-threads=4`, and expect
-`two_loads_are_written_load_spacing_apart` to FAIL on the gap assertion (a few milliseconds,
-not 250), `two_loads_released_by_one_pong_…` to FAIL (the second load returns `GuardFailed` at
-the shared pong, so the test's wait for a second ping runs into the 5 s bound),
-`a_pause_is_serviced_…` to FAIL on the order, and `a_load_waiting_for_its_spacing_…` to FAIL
-(the second load was written and answered, so there is no error to unwrap). Then
-`git stash pop`.
+Run: `/home/andyo/.local/bin/run-limited env CARGO_BUILD_JOBS=4 cargo test -j 4 --all-features --test guarded -- --test-threads=4`
+Expected: does not compile; `Options` has no field `load_spacing`. (An integration test builds
+the library without its unit tests, so this failure is its own.)
 
 - [ ] **Step 4: Commit the failing tests**
 
@@ -1483,15 +1628,60 @@ git add crates/tidalcon
 git commit -m "test: load spacing and the deadline order (failing)"
 ```
 
-- [ ] **Step 5: Implement the spacing**
+- [ ] **Step 5: Add `load_spacing` to `Options`**
 
-In `crates/tidalcon/src/session.rs`, add to `impl Job`:
+In `crates/tidalcon/src/session.rs`, add the field after `queue_url` and set it in `default`:
+
+```rust
+    /// The least time between two loads written to the receiver, whichever method sent them
+    /// ([`Session::play_track`], [`Session::play_tracks`], [`Session::load_prepared`]). A load
+    /// that arrives sooner waits inside the session, without holding up other commands, and
+    /// its [`command_timeout`](Options::command_timeout) starts when that wait first ends.
+    /// Default: zero, no spacing. No least gap has been measured: the probes that measured
+    /// loads kept every command at least 1.5 s from the one before.
+    pub load_spacing: Duration,
+```
+
+```rust
+        Options { admission_timeout: s(15), command_timeout: s(15), ping_interval: s(5), ping_timeout: s(15), queue_url: "https://connectqueue.tidal.com/v1/queues".into(), load_spacing: Duration::ZERO }
+```
+
+In `Options::valid`, replace the doc comment and add the spacing to the offset check (it may be
+zero, the others may not):
+
+```rust
+    /// Every timeout nonzero; every duration, and `load_spacing` plus `command_timeout`, usable
+    /// as an offset from now; `queue_url` an http(s) URL.
+    fn valid(&self) -> bool {
+        let now = Instant::now();
+        [self.admission_timeout, self.command_timeout, self.ping_interval, self.ping_timeout].into_iter().all(|d| !d.is_zero() && now.checked_add(d).is_some())
+            && self.load_spacing.checked_add(self.command_timeout).is_some_and(|d| now.checked_add(d).is_some())
+            && reqwest::Url::parse(&self.queue_url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+    }
+```
+
+Doc comments that this makes incomplete:
+
+- `Default for Options`: the last clause becomes "…the queue service the official clients use,
+  and no load spacing."
+- `Options::command_timeout`: after "…is not counted," add "nor is a load's wait for
+  [`load_spacing`](Options::load_spacing),".
+- `attach_with`, the `InvalidArgument` bullet: "…if any timeout in `options` is zero, if any
+  duration (or `load_spacing` plus `command_timeout`) is too large to add to the current
+  time,…".
+- `play_track` and `play_tracks`, at the end of the paragraph on time bounds: "With
+  [`Options::load_spacing`] set, the load may first wait its turn. If its time runs out while
+  it waits, the outcome is [`Outcome::Unconfirmed`] and the load was not sent."
+
+- [ ] **Step 6: Implement the spacing**
+
+Add to `impl Job`:
 
 ```rust
     fn is_load(&self) -> bool { matches!(self.command, Command::LoadCloudQueue { .. }) }
 ```
 
-Change the `Ending` struct and its first comment paragraph:
+Change the `Ending` struct and the first paragraph of its comment:
 
 ```rust
 /// The task's state that outlives a single pass of its loop: the mirror; the commands written
@@ -1512,10 +1702,12 @@ Replace `admit`, `release`, `next_wake` and `expire`, and add `spaced` and `due`
     /// the latest load write was begun.
     fn spaced(&self, job: &Job, now: Instant) -> Option<Instant> { self.last_load.filter(|_| job.is_load()).map(|t| t + self.spacing).filter(|at| *at > now) }
 
-    /// A job the task has picked up, or a load whose spacing wait is over: a load inside the
-    /// spacing waits (again); a barrier job gets a ping and is held; any other goes straight to
-    /// `release`. Returns the frame to write now, if any, and the deadline of that write.
+    /// A job the task has picked up, or a load whose spacing wait is over: out of time already,
+    /// it lapses; a load inside the spacing waits (again); a barrier job gets a ping and is
+    /// held; any other goes straight to `release`. Returns the frame to write now, if any, and
+    /// the deadline of that write.
     fn admit(&mut self, job: Job, now: Instant) -> Option<(Message, Instant)> {
+        if now >= job.deadline { job.lapse(Error::Cancelled); return None }
         if let Some(at) = self.spaced(&job, now) { self.deferred.push((at, job)); return None }
         if !job.barrier { return self.release(job, now) }
         let (payload, deadline) = (fresh(), job.deadline);
@@ -1526,13 +1718,13 @@ Replace `admit`, `release`, `next_wake` and `expire`, and add `spaced` and `due`
     /// The last stop before the write, in this order: the deadline (a write is never begun
     /// late); the spacing again (another load may have been written since this one was
     /// admitted: it goes back to wait, keeping its deadline, and a guarded one will get a new
-    /// ping); the guard against the mirror as it is now; the cancel flag. A job that passes is
-    /// registered and its frame returned; one that does not is answered or deferred, and
-    /// nothing of it is written.
+    /// ping); the guard against the mirror as it is now; the cancel flag (a new call whose
+    /// caller dropped it counts as cancelled). A job that passes is registered and its frame
+    /// returned; one that does not is answered or deferred, and nothing of it is written.
     fn release(&mut self, job: Job, now: Instant) -> Option<(Message, Instant)> {
-        if now >= job.deadline { job.lapse(Error::Expired); return None }
+        if now >= job.deadline { job.lapse(Error::Cancelled); return None }
         if let Some(at) = self.spaced(&job, now) { self.deferred.push((at, job)); return None }
-        let refused = if !job.guard.as_ref().is_none_or(|g| g.holds(&self.state.borrow())) { Some(Error::GuardFailed) } else if job.cancel.as_ref().is_some_and(Cancel::is_cancelled) { Some(Error::Cancelled) } else { None };
+        let refused = if job.guard.as_ref().is_some_and(|g| !g.holds(&self.state.borrow())) { Some(Error::GuardFailed) } else if job.cancel.as_ref().is_some_and(|c| c.is_cancelled() || job.reply.is_closed()) { Some(Error::Cancelled) } else { None };
         if let Some(why) = refused { let _ = job.reply.send(Err(why)); return None }
         if job.is_load() { self.last_load = Some(now); }
         let message = Message::text(job.command.to_json());
@@ -1547,18 +1739,24 @@ Replace `admit`, `release`, `next_wake` and `expire`, and add `spaced` and `due`
         self.pending.next_deadline().into_iter().chain(self.held.iter().map(|(_, j)| j.deadline)).chain(self.deferred.iter().flat_map(|(at, j)| [*at, j.deadline])).min()
     }
 
-    /// Settles, unwritten, every held or deferred job overdue at `now`, wherever it is.
+    /// Settles, unwritten, every job overdue at `now`, wherever it is: a held one's ping was
+    /// not echoed in time; a deferred one ran out of time waiting for its turn.
     fn expire(&mut self, now: Instant) {
         for (_, job) in self.held.extract_if(.., |(_, j)| now >= j.deadline) { job.lapse(Error::NoBarrier) }
-        for (_, job) in self.deferred.extract_if(.., |(_, j)| now >= j.deadline) { job.lapse(Error::Expired) }
+        for (_, job) in self.deferred.extract_if(.., |(_, j)| now >= j.deadline) { job.lapse(Error::Cancelled) }
     }
 
-    /// Takes out the loads whose spacing wait has ended at `now`, oldest first.
-    fn due(&mut self, now: Instant) -> Vec<Job> { self.deferred.extract_if(.., |(at, _)| now >= *at).map(|(_, j)| j).collect() }
+    /// Takes out the oldest load whose spacing wait has ended at `now`. One at a time: the
+    /// others stay in `deferred`, where a close finds them.
+    fn due(&mut self, now: Instant) -> Option<Job> { let i = self.deferred.iter().position(|(at, _)| now >= *at)?; Some(self.deferred.remove(i).1) }
 ```
 
-In `Ending::end`, after `self.held.clear();` add `self.deferred.clear();`, and in its comment
-"A job still held" becomes "A job still held or deferred".
+In `Ending::end`, the last line becomes (and "A job still held" in its comment becomes "A job
+still held or deferred"):
+
+```rust
+        for job in self.held.drain(..).map(|(_, j)| j).chain(self.deferred.drain(..).map(|(_, j)| j)) { if now >= job.deadline { job.lapse(Error::Closed) } }
+```
 
 In `attach_with`, the construction becomes:
 
@@ -1581,8 +1779,9 @@ and replace the timer arm (the line starting `_ = tokio::time::sleep_until(wake�
                 let now = Instant::now();
                 end.pending.settle(now);
                 end.expire(now);
-                // Loads whose wait is over, one at a time: the first one written spaces the rest again.
-                for job in end.due(now) {
+                // Loads whose wait is over, one at a time, each at its own reading of the clock: the
+                // first one written spaces the rest again, and one out of time by then lapses.
+                while let Some(job) = end.due(Instant::now()) {
                     if let Some((message, deadline)) = end.admit(job, Instant::now()) && let Some(reason) = write(&mut ws, message, deadline, keepalive).await { break 'run (reason, Finish::Drop) }
                 }
             }
@@ -1592,25 +1791,24 @@ Add one sentence to `run`'s doc comment: "A load is written no sooner than `load
 after the one before it; while it waits, the loop keeps reading, writing other commands,
 expiring deadlines and sending keepalives."
 
-- [ ] **Step 6: Run the tests**
+- [ ] **Step 7: Run the tests**
 
 Run: `/home/andyo/.local/bin/run-limited env CARGO_BUILD_JOBS=4 cargo test -j 4 --all-features -- --test-threads=4`
 Expected: PASS, everything.
 
-Run the four spacing tests ten times, to see that the timing assertions are not flaky on this
-machine:
+Run the end-to-end file ten times, stopping at the first failure:
 
 ```bash
-for i in $(seq 10); do /home/andyo/.local/bin/run-limited env CARGO_BUILD_JOBS=4 cargo test -j 4 --all-features --test guarded -- --test-threads=4 2>&1 | grep -E "^test result|FAILED|panicked" ; done
+for i in $(seq 10); do /home/andyo/.local/bin/run-limited env CARGO_BUILD_JOBS=4 cargo test -j 4 --all-features --test guarded -- --test-threads=4 || break; done
 ```
 
-Expected: ten `test result: ok` lines. If a gap assertion fails, report the measured gap; do
-not lower `NEARLY` without saying so.
+Expected: ten passes. Ten passes show the tests are not flaky here; they prove no timing bound.
+If one fails, report its output; do not change a constant to make it pass.
 
 Run: `/home/andyo/.local/bin/run-limited env CARGO_BUILD_JOBS=4 cargo clippy -j 4 --all-targets --all-features -- -D warnings`
 Expected: clean.
 
-- [ ] **Step 7: Commit**
+- [ ] **Step 8: Commit**
 
 ```bash
 git add crates/tidalcon
@@ -1621,43 +1819,68 @@ git commit -m "feat: loads are written load_spacing apart; deadlines no longer a
 
 ### Task 5: documentation, version, gates
 
+No behaviour changes here. If the coverage gate finds an untested line, the test goes in with
+this task and is reported as a gap in the task that should have had it.
+
 **Files:**
 - Modify: `Cargo.toml`, `Cargo.lock`, `README.md`, `docs/spec.md`, `docs/guide.md`,
   `crates/tidalcon/src/lib.rs`, `crates/tidalcon/src/session.rs` (doc comments only)
 
 **Interfaces:**
 - Consumes: everything above.
-- Produces: version `0.3.0`; no code.
+- Produces: version `0.3.0`.
+
+**Wording rules for everything written in this task:**
+
+- "Not sent" means the **command** was not sent to the receiver. A barrier ping may have been,
+  and `prepare_tracks` may have created a queue.
+- `GuardFailed` means the receiver was not **reporting** the guard's queue or entry. Do not
+  write "someone else took over": a receiver that has reported nothing fails the guard too.
+- `NoBarrier` describes one attempt. Do not write "this receiver does not echo".
+- The guard "checks the latest queue and entry reports the receiver sent before the pong; the
+  receiver can move afterwards". Do not write that it closes "most of" the gap: no part of the
+  race was measured.
+- Nothing in v0.3.0 has met a real receiver. Say "simulator only" wherever a reader could
+  assume otherwise.
 
 - [ ] **Step 1: Run the coverage gate first**
 
 Run: `scripts/coverage`
 Expected: `coverage gate: PASS`, with `session.rs` at 0 missed lines.
 
-If `session.rs` misses a line, that line has no test. Add the smallest test that reaches it to
-the file that tests its neighbours (a unit test in `session.rs` for a gate method, a test in
-`tests/guarded.rs` for a path through the loop), see it pass, and commit it as
-`test: cover <what>`. Do not restructure code to hide a line from the gate. If a line cannot be
-reached at all, it is dead: report it instead of deleting it.
+If `session.rs` misses a line, add the smallest test that reaches it to the file that tests
+its neighbours, see it pass, and commit it as `test: cover <what>`. Do not restructure code to
+hide a line from the gate. If a line cannot be reached at all, it is dead: report it.
 
 - [ ] **Step 2: Bump the version**
 
 `Cargo.toml`: `version = "0.2.1"` becomes `version = "0.3.0"`. `README.md` line 66:
-`tag = "v0.2.1"` becomes `tag = "v0.3.0"`. Then refresh the lock file:
+`tag = "v0.2.1"` becomes `tag = "v0.3.0"` (the tag is created at release, by the owner; until
+then the line names the release this branch becomes). Then refresh the lock file:
 
 Run: `/home/andyo/.local/bin/run-limited env CARGO_BUILD_JOBS=4 cargo check -j 4 --all-features`
 Expected: `Cargo.lock` shows `tidalcon` at `0.3.0` and no other change (`git diff Cargo.lock`).
 
-- [ ] **Step 3: The crate's front page (`crates/tidalcon/src/lib.rs`)**
+- [ ] **Step 3: Released doc comments the change makes wrong (`session.rs`)**
 
-- In "# Overview", extend the commands bullet: after "`[play_track](Session::play_track)`,
-  each returning an [`Outcome`];" add a bullet:
+| Where | Now says | Change to |
+|---|---|---|
+| `Outcome`, the table of target states | no rows for the new calls | add rows: "[`send_if`](Session::send_if) with `Pause` / `Seek` — as `pause` / as `seek`" and "[`load_prepared`](Session::load_prepared) — the start entry is current and **then** the player is playing" |
+| `Session`, "Dropping the future of a command does not take the command back." | true of every command | add: "The exceptions are [`send_if`](Session::send_if) and [`load_prepared`](Session::load_prepared): dropping one of those before its write takes it back." |
+| `pause`, barrier step 2 | "(or a later pause's)" | "(or those of a later command waiting the same way)" |
+| `pause`, "While a pause waits for its Pong, other commands are not held back" | unchanged in substance | leave; check it still reads true |
+| `play_track`, "This is the only command that involves TIDAL's servers." | no longer the only one | "This command, [`play_tracks`](Session::play_tracks) and [`prepare_tracks`](Session::prepare_tracks) are the ones that contact TIDAL's servers." |
+| `detach`, "commands not yet sent return [`Error::Closed`]" | true for a new call even if overdue | leave; check it still reads true |
+
+- [ ] **Step 4: The crate's front page (`crates/tidalcon/src/lib.rs`)**
+
+- In "# Overview", after the commands bullet ("…each returning an [`Outcome`];") add:
 
 ```rust
 //!   * [`prepare_tracks`](Session::prepare_tracks), [`load_prepared`](Session::load_prepared)
 //!     and [`send_if`](Session::send_if), for a controller that shares the receiver with
 //!     others: create a queue ahead of time, and load, pause or seek only if the receiver is
-//!     still where you last saw it;
+//!     still reporting the queue you last saw;
 ```
 
 - After the "# Starting a track" section, add:
@@ -1669,19 +1892,30 @@ Expected: `Cargo.lock` shows `tidalcon` at `0.3.0` and no other change (`git dif
 //! a moment ago may then land on their music. [`Session::send_if`] and
 //! [`Session::load_prepared`] take a [`Guard`]: the queue, and optionally the entry, the
 //! receiver must still be reporting. The session first reads everything the receiver has sent
-//! up to a fresh pong, then compares, then writes. A [`Cancel`] flag takes the command back
-//! until that moment.
+//! up to a fresh pong, then compares, then writes. A [`Cancel`] flag, or dropping the call,
+//! takes the command back until that moment.
 //!
-//! For these two calls an error always means that nothing was written, and `Ok` that a write
+//! For these two calls an error always means the command was not sent, and `Ok` that a write
 //! was begun. The check is of the receiver's reports, in order. It is not atomic: the receiver
-//! has no compare-and-load, so it can still move after the check.
+//! has no compare-and-load, so it can still move after the check. How often it does has not
+//! been measured, and none of this has run against a real receiver.
 ```
 
-- In "# Limits", change the first bullet's last sentences to add: "`prepare_tracks`,
-  `load_prepared`, `send_if` and `Options::load_spacing` are tested against the simulator
-  only; no guarded command has been sent to a real receiver."
+- "# Command outcomes", the last sentences: after "Dropping a command's future does not take
+  the command back; it may still be sent and take effect." add "(Two calls differ:
+  [`Session::send_if`] and [`Session::load_prepared`].)"
+- "# Errors": after "…commands not yet sent, and all later ones, return [`Error::Closed`]."
+  no change. In the `Error` table, the `Cloud` row's "Returned by" becomes
+  "[`Session::play_track`], [`Session::play_tracks`], [`Session::prepare_tracks`]"; the
+  `Cloud` variant's doc comment "failed during [`Session::play_track`]" becomes "failed while
+  a queue was being created".
+- "# Limits", first bullet: add "`prepare_tracks`, `load_prepared`, `send_if` and
+  `Options::load_spacing` are tested against the simulator only; no guarded command has been
+  sent to a real receiver."
+- "# Privacy and logging": "for `play_track` and `play_tracks`, the access token" becomes "for
+  every load (`play_track`, `play_tracks`, `load_prepared`), the access token".
 
-- [ ] **Step 4: The spec addendum (`docs/spec.md`)**
+- [ ] **Step 5: The spec addendum (`docs/spec.md`)**
 
 Append at the end of the file:
 
@@ -1696,49 +1930,56 @@ been sent to a real receiver.
 pub struct PreparedQueue { /* private */ }                 // queue_id(), entry_ids()
 pub struct Guard { pub queue_id: String, pub item_id: Option<String> }
 pub enum Guarded { Pause, Seek(Duration) }
-pub struct Cancel(/* Arc<AtomicBool> */);                  // Clone, Default; cancel(), is_cancelled()
+pub struct Cancel(/* Arc<AtomicBool> */);                  // Clone, Default, From<Arc<AtomicBool>>; cancel(), is_cancelled()
 impl Session {
     pub async fn prepare_tracks(&self, account: &Account, tracks: &[Track]) -> Result<PreparedQueue, Error>;
     pub async fn load_prepared(&self, account: &Account, prepared: &PreparedQueue, start: Start,
                                guard: Option<&Guard>, cancel: &Cancel) -> Result<LoadReceipt, Error>;
     pub async fn send_if(&self, guard: &Guard, command: Guarded, cancel: &Cancel) -> Result<Outcome, Error>;
 }
-// Error: GuardFailed, NoBarrier, Cancelled, Expired; PartialEq + Eq.
+// Error: GuardFailed, NoBarrier, Cancelled; PartialEq + Eq.
 // Options: load_spacing: Duration, default zero.
 ```
 
-- **Contract of `load_prepared` and `send_if`.** `Err`: the command was not handed to a write.
-  `Ok`: a write was begun; a failed or interrupted write is `Unconfirmed`.
+- **Contract of `load_prepared` and `send_if`.** `Err`: the command was not handed to a write
+  (a barrier ping may have been written). `Ok`: a write was begun; a failed or interrupted
+  write is `Unconfirmed`.
 - **`prepare_tracks`** is steps 1 and 2 of the 2026-11-11 addendum with the 2026-11-28 listing
   check, and sends nothing to the receiver. The `PreparedQueue` is immutable and remembers the
-  queue service it was created at. It is not consumed by a load.
+  queue service it was created at. It is not consumed by a load, and the load carries the token
+  given to the load.
 - **`play_tracks`** checks its start (index and position) first, then is `prepare_tracks`
-  followed by an unguarded `load_prepared`. **`play_track`** is `play_tracks` of one track.
-  Neither changed in what it sends, validates or returns.
+  followed by an unguarded load. **`play_track`** is `play_tracks` of one track. Neither
+  changed in what it sends, validates or returns. They remain released commands: no flag, and
+  dropping their future takes nothing back.
 - **The path to the write**, in the socket task. Every command is a job with one deadline:
   `command_timeout` from when the task picks it up, or for a load from the end of its first
   spacing wait.
   1. *Spacing* (loads only): a load waits until `load_spacing` after the latest load write was
-     begun.
+     begun, whatever that load's answer.
   2. *Barrier* (guarded commands and `pause`): a Ping with 8 fresh random bytes; the job is
-     held until a Pong carrying them, or those of a job held after it, is read.
+     held until a Pong carrying them, or those of a job held after it, is read. Jobs already
+     overdue when a Pong is read are expired before it is matched.
   3. *Release*, in this order: the deadline; the spacing again (a load goes back to 1, keeping
      its deadline; a guarded one then gets a new ping); the guard against the mirror; the
-     cancel flag. Then the job is registered and written.
+     cancel flag, or for the two new calls a dropped future. Then the job is registered and
+     written.
 - **The guard** holds when the mirror's queue id equals `queue_id` and, if `item_id` is given,
   the mirror's current entry equals it. No queue in the mirror fails it. It is a check of
   ordered observations, not an atomic compare: the race at the receiver remains, unmeasured.
 - **A job that is never written:**
 
-  | Why | `send_if`, `load_prepared`, and the loads built on it | `pause` |
+  | Why | `send_if`, `load_prepared` | A released command (`pause`, `play_track`, `play_tracks`) |
   |---|---|---|
   | No matching Pong by the deadline | `Err(NoBarrier)` | `Ok(Unconfirmed)`, as released |
-  | Deadline passed in a spacing wait, or before its turn at a release | `Err(Expired)` | `Ok(Unconfirmed)`, as released |
+  | Out of time otherwise: in a spacing wait, or its turn came after its deadline | `Err(Cancelled)` | `Ok(Unconfirmed)` |
   | Guard does not hold | `Err(GuardFailed)` | not applicable |
-  | Cancel flag set at the release | `Err(Cancelled)` | not applicable |
-  | Connection closed first | `Err(Closed)` | `Err(Closed)` |
+  | Flag set, or the call's future dropped, at the release | `Err(Cancelled)` | not applicable |
+  | Connection closed first | `Err(Closed)`, overdue or not | `Ok(Unconfirmed)` if overdue, else `Err(Closed)`, as released |
 
-- **The cancel flag** is read once, at the release. Setting it does not end a wait early.
+- **The cancel flag** is read once, at the release. Setting it does not end a wait early, and
+  an earlier refusal (guard, missing echo, close) is the answer if it comes first. A session
+  that gives a command up at its deadline also answers `Cancelled`, without setting the flag.
 - **Deadlines are not ordered.** A load sent back to its spacing wait keeps its deadline and can
   end up held behind a newer job. The task wakes at the earliest of every pending, held and
   deferred deadline and every spacing end, and expiry examines every job.
@@ -1746,30 +1987,33 @@ impl Session {
   sending keepalives. A keepalive ping sent while a job is held carries the latest held payload,
   as before.
 - **Source-breaking:** `Options` gained a public field.
-- Tests: `tests/guarded.rs` (the three calls, spacing, closing) and the gate tests in
-  `session.rs` (`the_release_refuses_…`, `admission_holds_…`, `a_job_out_of_time_…`,
+- Tests: `tests/guarded.rs` and the gate tests in `session.rs` (`the_release_refuses_…`,
+  `admission_holds_…`, `a_job_out_of_time_…`, `the_close_answers_…`,
   `a_load_inside_the_spacing_waits_…`, `a_respaced_load_expires_at_its_own_deadline_…`,
-  `a_load_out_of_time_in_its_spacing_wait_is_expired`). Simulator: unchanged.
-- Not tested: a stalled write that outlasts a later job's deadline inside one pong's batch, end
-  to end (the rule itself is unit-tested in `a_job_out_of_time_before_its_write_lapses`).
+  `a_respaced_load_reads_its_guard_after_the_wait`, `a_load_out_of_time_in_its_spacing_wait_lapses`).
+  Simulator: unchanged.
+- Not tested end to end, only as rules on the gate methods: a write that stalls past a later
+  job's deadline inside one pong's batch or one timer pass; a pong and a deadline becoming
+  ready in the same instant. Not guaranteed: strict first-come order between a load waiting
+  for spacing and one picked up as the slot opens.
 ````
 
-- [ ] **Step 5: The guide (`docs/guide.md`) and README**
+- [ ] **Step 6: The guide (`docs/guide.md`) and README**
 
 - Section 8's command table: add two rows after `play_tracks`:
 
 ```markdown
-| `prepare_tracks(account, tracks)` then `load_prepared(account, &prepared, start, guard, &cancel)` | the two halves of `play_tracks`: create now, load later, optionally only if the receiver has not moved ([section 11](#11-sharing-a-receiver-with-the-official-apps)) | `Confirmed` |
-| `send_if(&guard, Guarded::Pause or Guarded::Seek(position), &cancel)` | a pause or seek sent only if the receiver has not moved | as `pause` or `seek` |
+| `prepare_tracks(account, tracks)` then `load_prepared(account, &prepared, start, guard, &cancel)` | the two halves of `play_tracks`: create now, load later, optionally only while the receiver still reports a given queue ([section 11](#11-sharing-a-receiver-with-the-official-apps)) | `Confirmed` |
+| `send_if(&guard, Guarded::Pause or Guarded::Seek(position), &cancel)` | a pause or seek sent only while the receiver still reports a given queue or entry | as `pause` or `seek` |
 ```
 
 - Section 11, "Sharing a receiver with the official apps": append this subsection.
 
 ````markdown
-### Acting only if the receiver has not moved
+### Acting only if the receiver is still where you saw it
 
 Another controller can replace the queue between the moment you decide on a command and the
-moment the receiver reads it. A guarded command closes most of that gap:
+moment the receiver reads it. A guarded command checks first:
 
 ```rust,no_run
 use tidalcon::{Account, Cancel, Error, Guard, Guarded, Session, Start, Track};
@@ -1777,13 +2021,13 @@ use tidalcon::{Account, Cancel, Error, Guard, Guarded, Session, Start, Track};
 async fn swap_queue(session: &Session, account: &Account, next_up: &[Track], mine: &str) -> Result<(), Error> {
     // Create the new queue ahead of time. The receiver is not told.
     let prepared = session.prepare_tracks(account, next_up).await?;
-    // Load it, but only over my own queue.
+    // Load it, but only while the receiver still reports my queue.
     let guard = Guard { queue_id: mine.to_owned(), item_id: None };
     let cancel = Cancel::default();
     match session.load_prepared(account, &prepared, Start::default(), Some(&guard), &cancel).await {
-        Ok(receipt) => println!("loaded: {:?}", receipt.outcome),
-        Err(Error::GuardFailed) => println!("someone else took over; nothing was sent"),
-        Err(Error::NoBarrier) => println!("this receiver does not echo pings; nothing was sent"),
+        Ok(receipt) => println!("a load was written: {:?}", receipt.outcome),
+        Err(Error::GuardFailed) => println!("the receiver is not reporting my queue; not sent"),
+        Err(Error::NoBarrier) => println!("no echo to the ping this time; not sent"),
         Err(e) => return Err(e),
     }
     // The same for a pause or a seek.
@@ -1792,49 +2036,62 @@ async fn swap_queue(session: &Session, account: &Account, next_up: &[Track], min
 }
 ```
 
-- **An error means nothing was written.** `Ok`, with any outcome, means a write was begun.
+- **An error means the command was not sent.** `Ok`, with any outcome, means a write was begun
+  and the command may have arrived. (A ping may have been sent either way; it changes nothing.)
 - **How the check works.** The session sends a ping, waits for its echo, and by then has read
   everything the receiver reported before it. It compares the guard with that state and writes
-  at once. It is a check of reports, in order, and not atomic: the receiver can still move
-  after it. The remaining gap has not been measured.
+  at once. It checks the latest queue and entry reports the receiver sent before the pong; the
+  receiver can move afterwards. How often that happens has not been measured.
 - **`Guard::item_id`** narrows the check to one entry: use it for a seek, which is meant for a
   particular track.
 - **`Cancel`** takes a command back until the moment of the write. Keep a clone, call
   `cancel()` when the command is no longer wanted, and still await the call: it returns
-  `Err(Cancelled)` when its turn comes. Cancelling does not end the wait early.
-- **A receiver that does not echo pings** gives `Err(NoBarrier)` after the command timeout,
-  every time. Load without a guard there (`None`); `send_if` has no unguarded form, so use
-  `seek`, and note that `pause` cannot reach such a receiver at all.
-- **A failed attempt uses nothing up.** The same `PreparedQueue` can be loaded again.
+  `Err(Cancelled)` when its turn comes, unless a failed guard, a missing echo or a closed
+  connection answers first. Cancelling does not end the wait early. Dropping the call instead
+  also takes it back, but tells you nothing. `Cancelled` with your flag still clear means the
+  session gave the command up because its time ran out before its turn.
+- **A receiver that never echoes pings** gives `Err(NoBarrier)` after the command timeout,
+  every time. If you see that, load without a guard (`None`). `send_if` has no unguarded form:
+  use `seek`. `pause` cannot reach such a receiver at all. None is known.
+- **A failed attempt uses nothing up.** The same `PreparedQueue` can be loaded again, with a
+  newer token if you have one.
 - **`Options::load_spacing`** keeps loads apart: a load issued too soon after another waits
   inside the session while everything else carries on. It is zero unless you set it.
 
 All of this has run against the simulator only.
 ````
 
-- Section 12's error table: add four rows after `Cloud { status }`, and add `prepare_tracks`
-  and `load_prepared` to the "Returned by" cell of `InvalidArgument` and `Cloud`:
+- Section 12's error table: add three rows after `Cloud { status }`; add `prepare_tracks`,
+  `load_prepared` and `send_if` to the "Returned by" cell of `InvalidArgument`; and make the
+  `Cloud` row's cell "`play_track`, `play_tracks`, `prepare_tracks`":
 
 ```markdown
-| `GuardFailed` | `load_prepared`, `send_if` | The receiver's queue or entry was not the one in the guard, or it had reported no queue | Read the state. Nothing was sent. |
-| `NoBarrier` | `load_prepared`, `send_if` | The receiver did not echo the ping within the command timeout | It may never echo: load unguarded. Nothing was sent. |
-| `Cancelled` | `load_prepared`, `send_if` | The `Cancel` flag was set when the command's turn came | Nothing; that was the request. Nothing was sent. |
-| `Expired` | `load_prepared`, `send_if`; `play_track` and `play_tracks` with `load_spacing` set | Time ran out before the write, while waiting for load spacing or behind a stalled write | Try again if still wanted. Nothing was sent. |
+| `GuardFailed` | `load_prepared`, `send_if` | The receiver was not reporting the guard's queue or entry, or had reported no queue | Read the state. The command was not sent. |
+| `NoBarrier` | `load_prepared`, `send_if` | The receiver did not echo the ping within the command timeout | Try again; if it never echoes, load unguarded. The command was not sent. |
+| `Cancelled` | `load_prepared`, `send_if` | The `Cancel` flag was set when the command's turn came, or the session gave it up because its time ran out first (`is_cancelled()` tells which) | Nothing, or try again if it is still wanted. The command was not sent. |
 ```
 
+- Section 10, "Leaving, and losing the connection", and section 8 "Outcomes": wherever the text
+  says a dropped future never takes a command back, add the two exceptions (`send_if`,
+  `load_prepared`).
+- Section 14's table of what is sent where: the access-token row's last cell becomes
+  "`play_track`, `play_tracks`, `prepare_tracks` (to the queue service); `play_track`,
+  `play_tracks`, `load_prepared` (to the receiver)".
 - Section 15, the paragraph "**Tested only against the simulator:**": add "`prepare_tracks`,
   `load_prepared`, `send_if`, load spacing" to its list.
-
 - `README.md`: in the feature list near line 46, add one bullet after the `play_tracks` one:
-  "- **Share a receiver safely**: create a queue ahead of time (`prepare_tracks`), and load,
-  pause or seek only if the receiver is still where you last saw it (`load_prepared`,
-  `send_if`). Simulator-tested only."
+  "- **Act only if the receiver is still where you saw it**: create a queue ahead of time
+  (`prepare_tracks`), and load, pause or seek only while the receiver still reports your queue
+  (`load_prepared`, `send_if`). Simulator-tested only." Near line 112, where it says an
+  unanswered command may still have happened, add: "(An error from `load_prepared` or `send_if`
+  is different: that command was not sent.)"
 
 The guide and README are compiled as doctests. The example above must compile as written.
 
-- [ ] **Step 6: Run every gate**
+- [ ] **Step 7: Run every gate**
 
 ```bash
+set -euo pipefail
 L="/home/andyo/.local/bin/run-limited env CARGO_BUILD_JOBS=4"
 $L cargo clippy -j 4 --all-targets --all-features -- -D warnings
 $L cargo test -j 4 --all-features -- --test-threads=4
@@ -1848,7 +2105,7 @@ Expected: clippy clean; both test runs pass, doctests included; the docs build w
 The aws-lc-rs run needs `cmake` and a C compiler; if they are missing, report that instead of
 skipping silently.
 
-- [ ] **Step 7: Commit**
+- [ ] **Step 8: Commit**
 
 ```bash
 git add -A
@@ -1863,8 +2120,10 @@ Not part of this plan, and each needs the owner's go-ahead:
 
 - Opening a pull request for `feat/v0.3.0`; merging it; tagging and releasing `v0.3.0`.
 - Perigee: the pin bump, the ADR-0026 amendment, the adapter (`PreparedLoad` backing records,
-  the mapping of the four errors to `RemoteError`), and what a live decision does with
-  `Expired` (decision D1).
+  the mapping of the three errors to `RemoteError`, `RemoteCancel` handing its
+  `Arc<AtomicBool>` to `Cancel::from`), and one sentence in its design for D1: a `Cancelled`
+  the module did not ask for means the attempt was not written and the stage's own deadline
+  decides.
 - The live measurements of Perigee's design §7 (L1 to L6), of which L3 is the first time a
   guarded load meets a real receiver.
 
@@ -1878,15 +2137,39 @@ Design §8's `tidalcon` line, item by item:
 | Guard mismatch submits nothing | Task 2 `a_guard_that_does_not_hold_submits_nothing`; Task 3 `a_guarded_load_is_written_only_while_the_guard_holds` |
 | Absent queue id submits nothing | Task 2, same test (the `silent` receiver); unit `the_release_refuses_…` |
 | No echo submits nothing | Task 2 `no_echo_is_no_barrier_and_submits_nothing`; Task 3 `a_load_with_no_echo_or_a_set_flag_submits_nothing` |
-| Cancellation submits nothing | Task 2 `a_cancelled_command_submits_nothing`; Task 3, same test as above |
-| A cancel set after the pong and before the write submits nothing | Unit `the_release_refuses_…` (the release is that moment; nothing can interleave inside the task) |
-| Two loads released by one pong are written `load_spacing` apart, the guard checked again after the delay | Task 4 `two_loads_released_by_one_pong_…` |
+| Cancellation submits nothing | Task 2 `a_cancelled_command_submits_nothing_and_a_written_one_is_not_taken_back`; Task 3, same test as above |
+| A cancel set after the pong and before the write submits nothing | Unit `the_release_refuses_…`: the flag is set after admission and read at the release, which is the only point between pong and write. End to end the flag is set while the ping is held, then the ping released. |
+| Dropping the future cancels (§1.7) | Task 2 `a_dropped_call_is_not_written_and_a_dropped_pause_still_is`; unit `the_release_refuses_…` |
+| Two loads released by one pong are written `load_spacing` apart, the guard checked again after the delay | Task 4 `two_loads_released_by_one_pong_…`; unit `a_respaced_load_reads_its_guard_after_the_wait` |
 | A pause is serviced while a load waits for its spacing | Task 4 `a_pause_is_serviced_while_a_load_waits_for_its_spacing` |
 | A load sent back to its spacing wait behind a newer held pause still expires at its own, earlier deadline | Task 4 unit `a_respaced_load_expires_at_its_own_deadline_behind_a_newer_pause` |
 
 Design §1.7 items: `PreparedQueue` immutable with getters (Task 1); `Guard`, `Guarded`,
-`Cancel` (Task 1); the three methods (Tasks 2, 3); the three errors plus D1's fourth (Task 1);
-`load_spacing` default zero (Task 1), enforced in the socket task (Task 4); the contract
-(Tasks 2, 3, spec addendum); "the loop never sleeps inside a branch" (Task 4 Step 5: waits are
-list entries and one timer arm); deadline order (Task 2 removes the prefix assumption, Task 4
-exercises it); no echo gets nothing (Tasks 2, 3).
+`Cancel` (Task 1); the three methods (Tasks 2, 3); the three errors (Task 1); `load_spacing`
+default zero, enforced in the socket task (Task 4); the contract (Tasks 2, 3, spec addendum);
+"the loop never sleeps inside a branch" (Task 4 Step 6: waits are list entries and one timer
+arm); deadline order (Task 2 removes the prefix assumption, Task 4 exercises it); no echo gets
+nothing (Tasks 2, 3).
+
+## Review record
+
+**2026-11-30, Astra (read-only, xhigh), first draft: CHANGES_REQUIRED.** Applied in this
+revision; **not re-reviewed**.
+
+| Finding | Resolution |
+|---|---|
+| Task 2's `sed` double-wrapped two new assertions; `one()` kept the old receiver type | Anchored pattern, counts to check, `one()` retyped (Task 2 Step 6) |
+| `&here()` and `&Cancel::default()` temporaries inside `join!` | Bound to variables; rule stated after the tests |
+| A dropped new call was still written | D11; `release` reads `reply.is_closed()`; tests |
+| Pong and expiry could be handled in either order | D14: expire at the pong, then match |
+| A pong read in time, then a failed write, reported `NoBarrier` for the jobs behind it | D12: `Closed` at the close |
+| `due()` took every due job out at once; `admit` could ping for a job out of time | `due` returns one; `admit` checks the deadline first |
+| `Expired` had no transition in Perigee's design | D1: `Cancelled`; `Expired` removed |
+| `Cancel` could not share Perigee's flag | D13: `From<Arc<AtomicBool>>` |
+| Tests: cancel-after-admission, cancel-after-write, cross-session URL and token, deadline from the end of the wait, guard after re-ping, `Empty` versus `Closed`, timing thresholds | Added or rewritten; end-to-end timing is now one-sided against an instant before the first write, exact intervals are unit-tested |
+| `load_spacing` promised in Task 1, implemented in Task 4 | The field moved to Task 4 |
+| Doc wording: "closes most of the gap", "took over", "does not echo", scope of "nothing was written"; released docs made false | Task 5's wording rules and Step 3 |
+
+Declined, with reasons: building the frame before the deadline check (serialising takes
+microseconds against deadlines of seconds, and the released code has the same order); strict
+first-come order between waiting and newly arrived loads (stated as not guaranteed).
