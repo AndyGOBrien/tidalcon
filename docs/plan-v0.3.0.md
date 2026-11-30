@@ -2234,3 +2234,17 @@ Not done: the pause-during-spacing test still relies on a pause settling inside 
 second window (the close test now uses a 60 s spacing), and no test fails a write to check
 which list owns the jobs behind it. Both are listed in the spec addendum's "not tested end to
 end".
+
+**2026-11-30, Astra, check of revision 3 (commit `2dc2437`): CHANGES_REQUIRED.** The result
+arrived while the plan was being executed. Its two blockers were applied in the code, not in
+the task text above; its notes on wording were not.
+
+| Finding | Resolution |
+|---|---|
+| Task 4's timer arm admitted a due load at the timestamp read before settling and expiring | The arm calls `end.admit(job, Instant::now())` |
+| Task 2's cancel-after-pong unit test took the job from `held` without matching a pong | The matcher is `Ending::answered_by(payload, now)`, called by the pong arm and asserted in the test before the removal |
+
+Found in execution: the coverage gate scores a function by its best single test binary. For
+the session loop that is `tests/attach.rs`, which never let a command deadline fire, so the
+timer arm (four lines since Task 4) read as uncovered. `an_unanswered_command_settles_at_its_deadline`
+was added there.

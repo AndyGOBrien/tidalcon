@@ -42,6 +42,10 @@
 //!     [`next`](Session::next), [`previous`](Session::previous),
 //!     [`set_volume`](Session::set_volume), [`set_mute`](Session::set_mute) and
 //!     [`play_track`](Session::play_track), each returning an [`Outcome`];
+//!   * [`prepare_tracks`](Session::prepare_tracks), [`load_prepared`](Session::load_prepared)
+//!     and [`send_if`](Session::send_if), for a controller that shares the receiver with
+//!     others: create a queue ahead of time, and load, pause or seek only if the receiver is
+//!     still reporting the queue you last saw;
 //!   * [`detach`](Session::detach), which leaves without stopping playback.
 //!
 //! Attaching does not interrupt anything: other controllers, including the official apps, stay
@@ -102,7 +106,8 @@
 //! `seek`, `next` and `previous` have no single state to aim for, so their best outcome is
 //! `Acknowledged`. This crate never retries or replays a command. Do not blindly repeat an
 //! `Unconfirmed` one: look at the state first. Dropping a command's future does not take the
-//! command back; it may still be sent and take effect.
+//! command back; it may still be sent and take effect. (Two calls differ:
+//! [`Session::send_if`] and [`Session::load_prepared`].)
 //!
 //! # Starting a track
 //!
@@ -121,6 +126,20 @@
 //! to TIDAL's queue service. No refresh token is ever sent.
 //!
 //! </div>
+//!
+//! # Sharing a receiver: guarded commands
+//!
+//! Another controller can replace the receiver's queue at any moment. A command you decided on
+//! a moment ago may then land on their music. [`Session::send_if`] and
+//! [`Session::load_prepared`] take a [`Guard`]: the queue, and optionally the entry, the
+//! receiver must still be reporting. The session first reads everything the receiver has sent
+//! up to a fresh pong, then compares, then writes. A [`Cancel`] flag, or dropping the call,
+//! takes the command back until that moment.
+//!
+//! For these two calls an error always means the command was not sent, and `Ok` that a write
+//! was begun. The check is of the receiver's reports, in order. It is not atomic: the receiver
+//! has no compare-and-load, so it can still move after the check. How often it does has not
+//! been measured, and none of this has run against a real receiver.
 //!
 //! # Errors
 //!
@@ -173,7 +192,9 @@
 //!   Windows apps, for discovery, enrollment, attaching, state, pause and starting a track; one
 //!   live pass (2026-11-28) also ran `play`, `set_volume` and `set_mute`. `seek`, `next`,
 //!   `previous` and `play_tracks` as released are tested against the simulator only. Other
-//!   receivers are untested.
+//!   receivers are untested. `prepare_tracks`, `load_prepared`, `send_if` and
+//!   `Options::load_spacing` are tested against the simulator only; no guarded command has been
+//!   sent to a real receiver.
 //! * [`Session::play_tracks`] starts a list of at most [`MAX_TRACKS`] tracks, measured with
 //!   lists of three and five. This crate offers no way to edit a loaded queue: the official
 //!   apps' edit requests were never captured whole. What a track that cannot be played does to a list is
@@ -190,7 +211,8 @@
 //! `Debug` and `Display` output of this crate's types leaves out user ids, session ids and
 //! access tokens. One dependency does not: `tungstenite` logs complete WebSocket frames at
 //! `TRACE` level (and close frames at `DEBUG`) through the `log` crate, and those frames carry
-//! the user id and, for `play_track` and `play_tracks`, the access token.
+//! the user id and, for every load (`play_track`, `play_tracks`, `load_prepared`), the access
+//! token.
 //!
 //! <div class="warning">
 //!
@@ -252,7 +274,7 @@ use std::{fmt, str::FromStr};
 /// | `SessionError` | [`Session::attach`] | the receiver refused the admission |
 /// | `Closed` | [`Session::attach`], every command | the connection is closed |
 /// | `InvalidArgument` | most calls | an argument was rejected before anything was sent |
-/// | `Cloud` | [`Session::play_track`] | TIDAL's queue service failed |
+/// | `Cloud` | [`Session::play_track`], [`Session::play_tracks`], [`Session::prepare_tracks`] | TIDAL's queue service failed |
 /// | `GuardFailed` | [`Session::load_prepared`], [`Session::send_if`] | the receiver's latest report did not satisfy the guard; the command was not sent |
 /// | `NoBarrier` | [`Session::load_prepared`], [`Session::send_if`] | the receiver did not echo the ping; the command was not sent |
 /// | `Cancelled` | [`Session::load_prepared`], [`Session::send_if`] | the [`Cancel`] flag was set, or time ran out before the write; the command was not sent |
@@ -298,7 +320,7 @@ pub enum Error {
     #[error("the connection is closed")] Closed,
     /// An argument was rejected before anything was sent. Each function documents its rules.
     #[error("invalid argument")] InvalidArgument,
-    /// TIDAL's queue service failed during [`Session::play_track`]. Nothing was sent to the
+    /// TIDAL's queue service failed while a queue was being created. Nothing was sent to the
     /// receiver.
     #[error("the queue service request failed")] Cloud {
         /// The HTTP status, if the service answered with a non-success status. `None` for a

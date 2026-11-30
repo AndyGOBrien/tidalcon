@@ -107,6 +107,8 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// | [`set_mute`](Session::set_mute) | mute flag as requested, read after the command was registered and **before** its own result |
 /// | [`play_track`](Session::play_track) | the track's entry is current and **then** the player is playing |
 /// | [`play_tracks`](Session::play_tracks) | the start entry is current and **then** the player is playing |
+/// | [`send_if`](Session::send_if) with `Pause` / `Seek` | as `pause` / as `seek` |
+/// | [`load_prepared`](Session::load_prepared) | the start entry is current and **then** the player is playing |
 /// | [`seek`](Session::seek), [`next`](Session::next), [`previous`](Session::previous) | none: never better than `Acknowledged` |
 ///
 /// Only state reported after the command was issued counts; what the mirror already showed
@@ -439,7 +441,9 @@ impl Tracker {
 /// [`State::connection`] and attach again if you need to.
 ///
 /// Dropping the future of a command does not take the command back. Once issued it may still
-/// be sent and take effect, so check the state before trying again.
+/// be sent and take effect, so check the state before trying again. The exceptions are
+/// [`send_if`](Session::send_if) and [`load_prepared`](Session::load_prepared): dropping one of
+/// those before its write takes it back.
 ///
 /// `Debug` output shows only whether the session was joined.
 ///
@@ -642,7 +646,8 @@ impl Session {
     /// or it was still on its way. To make sure of the second, the pause is not sent at once:
     ///
     /// 1. a WebSocket Ping carrying eight fresh random bytes is written;
-    /// 2. the session waits for a Pong carrying those bytes (or a later pause's). Everything
+    /// 2. the session waits for a Pong carrying those bytes (or those of a later command
+    ///    waiting the same way). Everything
     ///    the receiver sent before that Pong has then been read, and is not counted. A Pong
     ///    carrying anything else releases nothing;
     /// 3. only then is the pause registered and written.
@@ -819,7 +824,9 @@ impl Session {
 
     /// Starts playing `track`, replacing whatever the receiver was playing.
     ///
-    /// This is the only command that involves TIDAL's servers. It works in two steps:
+    /// This command, [`play_tracks`](Session::play_tracks) and
+    /// [`prepare_tracks`](Session::prepare_tracks) are the ones that contact TIDAL's servers. It
+    /// works in two steps:
     ///
     /// 1. it creates a queue holding just this track at TIDAL's queue service
     ///    ([`Options::queue_url`]), authenticated with `account`;
@@ -912,7 +919,9 @@ impl Session {
     ///   gives). An unanswered load may still have started: read the [`State`] before loading again.
     /// * **An error, and no ids**, if the write of the load was never begun: see Errors. With
     ///   [`Error::Cloud`] or [`Error::Closed`] a queue may already exist at the queue service.
-    ///   It is never loaded and this crate cannot delete it.
+    ///   It is never loaded and this crate cannot delete it. With [`Options::load_spacing`] set
+    ///   there is one more case: a load that ran out of time waiting its turn returns a receipt
+    ///   with [`Outcome::Unconfirmed`], and was not written.
     /// * **Nothing, if you drop the future.** The queue may have been created, and a load already
     ///   handed to the connection may still play. Nothing is ever retried for you.
     ///
@@ -1090,7 +1099,8 @@ impl Session {
     /// connection. When this returns, [`State::connection`] is [`Connection::Closed`], with
     /// [`CloseReason::Detached`] unless the session had already ended for another reason.
     /// Commands already sent settle, normally as [`Outcome::Unconfirmed`]; commands not yet
-    /// sent return [`Error::Closed`].
+    /// sent return [`Error::Closed`] (a `pause`, or with `load_spacing` a `play_track` or
+    /// `play_tracks`, that was already out of time settles [`Outcome::Unconfirmed`]).
     ///
     /// Dropping a `Session` without calling this also detaches, in the background and without
     /// the 3 second bound: a write in progress is allowed to finish or time out first.
