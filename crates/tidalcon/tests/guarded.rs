@@ -265,3 +265,112 @@ async fn a_load_with_no_echo_or_a_set_flag_submits_nothing() {
     let receipt = bounded(s.load_prepared(&account(), &prepared, Start::default(), None, &Cancel::default())).await.unwrap();
     assert_eq!((receipt.outcome, names(&sim)), (Outcome::Confirmed, vec!["loadCloudQueue".to_owned()]));
 }
+
+const SPACING: Duration = Duration::from_secs(1);
+/// No keepalive ping inside a test: `held_pings` then counts barrier pings only.
+fn spaced() -> Options { Options { load_spacing: SPACING, command_timeout: Duration::from_secs(3), ping_interval: Duration::from_secs(60), ..Options::default() } }
+
+/// When the simulator has received `n` commands (observed, so never earlier than the write).
+async fn seen(sim: &SimReceiver, n: usize) -> Instant { until(|| commands(sim).len() >= n).await; Instant::now() }
+fn second() -> Start { Start { index: 1, position: Duration::ZERO } }
+
+/// Two loads issued together: the second is written `load_spacing` after the first.
+#[tokio::test]
+async fn two_loads_are_written_load_spacing_apart() {
+    let (_q, sim, s) = with_queue(spaced()).await;
+    let prepared = bounded(s.prepare_tracks(&account(), &tracks())).await.unwrap();
+    let (account, cancel) = (account(), Cancel::default());
+    let before = Instant::now();
+    let (a, b, both) = bounded(async { tokio::join!(
+        s.load_prepared(&account, &prepared, Start::default(), None, &cancel),
+        s.load_prepared(&account, &prepared, second(), None, &cancel),
+        seen(&sim, 2)) }).await;
+    assert_eq!((a.unwrap().outcome, b.unwrap().outcome), (Outcome::Confirmed, Outcome::Confirmed));
+    assert!(both.duration_since(before) >= SPACING, "{:?}", both.duration_since(before));
+    assert_eq!(commands(&sim).iter().map(|m| m["currentMediaInfo"]["itemId"].as_str().unwrap().to_owned()).collect::<Vec<_>>(), ["e-1", "e-2"], "in the order issued");
+}
+
+/// Two guarded loads released by one pong: the first is written, the second waits out the
+/// spacing and is then checked behind a pong of its own. Its guard names the queue the first
+/// load brings in, so it fails if read at the shared pong and holds only if read after the wait.
+#[tokio::test]
+async fn two_loads_released_by_one_pong_are_spaced_and_the_second_guard_is_read_after_the_wait() {
+    // `takeover`: another controller's queue is reported just ahead of the second load's own pong.
+    for takeover in [false, true] {
+        let (_q, sim, s) = with_queue(spaced()).await;
+        let prepared = bounded(s.prepare_tracks(&account(), &tracks())).await.unwrap();
+        let (account, cancel) = (account(), Cancel::default());
+        let (old, new) = (Guard { queue_id: "sim-queue-1".into(), item_id: None }, Guard { queue_id: "q-1".into(), item_id: None });
+        sim.hold_pings(true);
+        let drive = async {
+            until(|| sim.held_pings() == 2).await;
+            assert!(commands(&sim).is_empty(), "both wait for a pong");
+            let released = Instant::now();
+            sim.release_ping(1); // the pong for the second ping releases both
+            seen(&sim, 1).await;
+            // The first load's ping was never answered and is still held; the second load pings again.
+            until(|| sim.held_pings() == 2).await;
+            let pinged_again = Instant::now();
+            assert_eq!(commands(&sim).len(), 1, "the second load is not written before its own pong");
+            if takeover { sim.before_pong(queue("theirs")); }
+            sim.release_ping(1);
+            pinged_again.duration_since(released)
+        };
+        let (a, b, waited) = bounded(async { tokio::join!(
+            s.load_prepared(&account, &prepared, Start::default(), Some(&old), &cancel),
+            s.load_prepared(&account, &prepared, second(), Some(&new), &cancel),
+            drive) }).await;
+        assert_eq!(a.unwrap().outcome, Outcome::Confirmed);
+        assert!(waited >= SPACING, "{waited:?}");
+        if takeover { assert_eq!(b.unwrap_err(), Error::GuardFailed); } else { assert_eq!(b.unwrap().outcome, Outcome::Confirmed); }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(commands(&sim).len(), if takeover { 1 } else { 2 });
+    }
+}
+
+/// A waiting load holds nothing up: a pause issued meanwhile is written and settles first.
+#[tokio::test]
+async fn a_pause_is_serviced_while_a_load_waits_for_its_spacing() {
+    let (_q, sim, s) = with_queue(spaced()).await;
+    let prepared = bounded(s.prepare_tracks(&account(), &tracks())).await.unwrap();
+    let (account, cancel) = (account(), Cancel::default());
+    let pause = async { seen(&sim, 1).await; (s.pause().await, names(&sim)) };
+    let (a, b, (paused, at_the_pause)) = bounded(async { tokio::join!(
+        s.load_prepared(&account, &prepared, Start::default(), None, &cancel),
+        s.load_prepared(&account, &prepared, second(), None, &cancel),
+        pause) }).await;
+    assert_eq!((paused, at_the_pause), (Ok(Outcome::Confirmed), vec!["loadCloudQueue".to_owned(), "pause".to_owned()]), "settled while the second load still waited");
+    assert!(a.is_ok() && b.is_ok());
+    assert_eq!(names(&sim), ["loadCloudQueue", "pause", "loadCloudQueue"]);
+}
+
+/// A load still waiting for its spacing when the connection closes was never written: `Closed`.
+/// The one that was written keeps its receipt.
+#[tokio::test]
+async fn a_load_waiting_for_its_spacing_when_the_connection_closes_is_an_error() {
+    // A spacing the test never reaches: the second load cannot have been written at the close.
+    let (_q, sim, s) = with_queue(Options { load_spacing: Duration::from_secs(60), ..spaced() }).await;
+    let prepared = bounded(s.prepare_tracks(&account(), &tracks())).await.unwrap();
+    let (account, cancel) = (account(), Cancel::default());
+    let closer = async { seen(&sim, 1).await; sim.drop_connections(); };
+    let (a, b, ()) = bounded(async { tokio::join!(
+        s.load_prepared(&account, &prepared, Start::default(), None, &cancel),
+        s.load_prepared(&account, &prepared, second(), None, &cancel),
+        closer) }).await;
+    assert_eq!(a.unwrap().entry_ids.len(), 3, "written: a receipt, whatever its outcome");
+    assert_eq!(b.unwrap_err(), Error::Closed);
+    assert_eq!(commands(&sim).len(), 1);
+}
+
+/// The timeout starts when the spacing wait ends: a wait longer than the timeout does not use
+/// it up. The released methods are spaced too.
+#[tokio::test]
+async fn a_load_keeps_its_whole_timeout_after_its_spacing_wait() {
+    let (_q, sim, s) = with_queue(Options { load_spacing: Duration::from_millis(600), command_timeout: TIMEOUT, ..Options::default() }).await;
+    let (account, tracks) = (account(), tracks());
+    let before = Instant::now();
+    let (a, b) = bounded(async { tokio::join!(s.play_tracks(&account, &tracks, Start::default()), s.play_tracks(&account, &tracks, second())) }).await;
+    assert_eq!((a.unwrap().outcome, b.unwrap().outcome), (Outcome::Confirmed, Outcome::Confirmed));
+    assert!(before.elapsed() >= Duration::from_millis(600));
+    assert_eq!(commands(&sim).len(), 2);
+}

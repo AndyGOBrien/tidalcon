@@ -1465,7 +1465,7 @@ mod tests {
         assert!(!guard("other", Some("e-1")).holds(&state));
     }
 
-    fn ending() -> Ending { Ending { state: watch::channel(State::new()).0, pending: Tracker::default(), held: vec![] } }
+    fn ending(spacing: Duration) -> Ending { Ending { state: watch::channel(State::new()).0, pending: Tracker::default(), held: vec![], deferred: vec![], last_load: None, spacing } }
 
     /// A job with no targets, and its reply.
     fn job(id: u64, command: Command, barrier: bool, guard: Option<Guard>, cancel: Option<Cancel>, deadline: Instant) -> (Job, oneshot::Receiver<Result<Outcome, Error>>) {
@@ -1481,7 +1481,7 @@ mod tests {
     #[test]
     fn the_release_refuses_a_failed_guard_or_a_set_flag_and_registers_nothing() {
         let t0 = Instant::now();
-        let mut e = ending();
+        let mut e = ending(Duration::ZERO);
         let guard = |queue: &str| Some(Guard { queue_id: queue.into(), item_id: None });
         let (j, mut rx) = job(1, pause(1), true, guard("q"), Some(Cancel::default()), t0 + D);
         assert!(e.release(j, t0).is_none());
@@ -1528,7 +1528,7 @@ mod tests {
     #[test]
     fn admission_holds_a_barrier_job_behind_a_ping() {
         let t0 = Instant::now();
-        let mut e = ending();
+        let mut e = ending(Duration::ZERO);
         let (j, _rx) = job(1, pause(1), true, None, None, t0 + D);
         let Some((Message::Ping(payload), deadline)) = e.admit(j, t0) else { panic!("a ping") };
         assert_eq!((e.held.len(), &e.held[0].0[..], deadline), (1, &payload[..], t0 + D));
@@ -1544,7 +1544,7 @@ mod tests {
     #[test]
     fn a_job_out_of_time_before_its_write_lapses() {
         let (t0, s) = (Instant::now(), Duration::from_secs);
-        let mut e = ending();
+        let mut e = ending(Duration::ZERO);
         let (j, mut rx) = job(1, pause(1), true, None, Some(Cancel::default()), t0 + D);
         assert!(e.release(j, t0 + D).is_none());
         assert_eq!(rx.try_recv(), Ok(Err(Error::Cancelled)), "released at its deadline: never written late");
@@ -1572,7 +1572,7 @@ mod tests {
     #[test]
     fn the_close_answers_the_jobs_never_written() {
         let t0 = Instant::now();
-        let mut e = ending();
+        let mut e = ending(Duration::ZERO);
         let (overdue_new, mut a) = job(1, pause(1), true, None, Some(Cancel::default()), t0);
         let (overdue_plain, mut b) = job(2, pause(2), true, None, None, t0);
         let (live, mut c) = job(3, pause(3), true, None, Some(Cancel::default()), t0 + D);
@@ -1582,5 +1582,122 @@ mod tests {
         assert_eq!(b.try_recv(), Ok(Ok(Outcome::Unconfirmed)));
         assert!(matches!(c.try_recv(), Err(oneshot::error::TryRecvError::Closed)), "dropped: its caller returns Closed");
         assert!(e.held.is_empty());
+    }
+
+    fn load(id: u64) -> Command {
+        let track = Track { id: "42".into(), title: "T".into(), artists: vec![], album: "A".into(), duration: Duration::ZERO };
+        Command::LoadCloudQueue { access_token: format!("fake-token-{}", 4711), queue_url: "http://127.0.0.1:1/v1/queues".into(), queue_id: "q".into(), item_id: "e-1".into(), track: Box::new(track), position_ms: 0, request_id: id }
+    }
+
+    #[test]
+    fn load_spacing_defaults_to_zero_and_must_fit_the_clock() {
+        assert!(Options::default().load_spacing.is_zero() && Options::default().valid());
+        assert!(!Options { load_spacing: Duration::MAX, ..Options::default() }.valid());
+    }
+
+    /// Only loads are spaced, and only from the latest load written.
+    #[test]
+    fn a_load_inside_the_spacing_waits_and_nothing_else_does() {
+        let (t0, s) = (Instant::now(), Duration::from_secs);
+        let mut e = ending(s(10));
+        let flag = || Some(Cancel::default());
+        let (first, _r1) = job(1, load(1), false, None, flag(), t0 + D);
+        assert!(matches!(e.admit(first, t0), Some((Message::Text(_), _))), "the first load is not spaced");
+        let (second, mut r2) = job(2, load(2), false, None, flag(), t0 + s(25));
+        assert_eq!(e.spaced(&second, t0 + s(1)), Some(t0 + s(10)));
+        assert_eq!(e.deadline(&second, t0 + s(1), D), t0 + s(25), "the whole timeout, from the end of the wait");
+        assert!(e.admit(second, t0 + s(1)).is_none());
+        let (play, _r3) = job(3, Command::Play { request_id: 3 }, false, None, None, t0 + s(16));
+        assert_eq!(e.spaced(&play, t0 + s(1)), None);
+        assert!(e.admit(play, t0 + s(1)).is_some(), "a command that is not a load is written at once");
+        assert_eq!(e.next_wake(), Some(t0 + s(10)), "the end of the wait, before any deadline");
+        assert!(e.due(t0 + s(10) - Duration::from_millis(1)).is_none());
+        let due = e.due(t0 + s(10)).expect("its wait is over");
+        assert!(due.id == 2 && e.due(t0 + s(10)).is_none() && waiting(&mut r2));
+        assert!(matches!(e.admit(due, t0 + s(10)), Some((Message::Text(_), _))));
+        assert_eq!(e.last_load, Some(t0 + s(10)), "the write just begun is what the next load is spaced from");
+    }
+
+    /// Design §1.7, "Deadline order": a load sent back to its spacing wait ends up held behind
+    /// a newer pause, with the earlier deadline. It expires at its own, and the pause does not.
+    #[test]
+    fn a_respaced_load_expires_at_its_own_deadline_behind_a_newer_pause() {
+        let (t0, s) = (Instant::now(), Duration::from_secs);
+        let mut e = ending(s(10));
+        e.state.send_modify(|st| { apply(st, &queue("q")); });
+        let flag = || Some(Cancel::default());
+        // L1, unguarded, is written at t0.
+        let (l1, _r1) = job(1, load(1), false, None, flag(), t0 + D);
+        assert!(e.admit(l1, t0).is_some());
+        // L2, guarded, arrives at 1 s: it waits until 10 s, so its deadline is 10 s + 15 s.
+        let (l2, mut r2) = job(2, load(2), true, Some(Guard { queue_id: "q".into(), item_id: None }), flag(), t0 + s(25));
+        assert!(e.admit(l2, t0 + s(1)).is_none());
+        let l2 = e.due(t0 + s(10)).expect("L2's wait is over");
+        assert!(matches!(e.admit(l2, t0 + s(10)), Some((Message::Ping(_), _))), "now its ping");
+        // L3, unguarded, is written at 11 s: outside L1's spacing.
+        let (l3, _r3) = job(3, load(3), false, None, flag(), t0 + s(26));
+        assert!(matches!(e.admit(l3, t0 + s(11)), Some((Message::Text(_), _))));
+        // L2's pong at 12 s is inside L3's spacing: back to wait, unwritten, its guard not yet read.
+        let (_, l2) = e.held.remove(0);
+        assert!(e.release(l2, t0 + s(12)).is_none());
+        assert!(waiting(&mut r2));
+        // A pause arrives at 13 s and is held: deadline 28 s.
+        let (p, mut rp) = job(4, pause(4), true, None, None, t0 + s(28));
+        assert!(e.admit(p, t0 + s(13)).is_some());
+        // L2's second wait ends at 21 s: a new ping, held behind the pause, its deadline unchanged.
+        let l2 = e.due(t0 + s(21)).expect("L2's second wait is over");
+        assert!(matches!(e.admit(l2, t0 + s(21)), Some((Message::Ping(_), deadline)) if deadline == t0 + s(25)));
+        assert_eq!(e.held.iter().map(|(_, j)| j.id).collect::<Vec<_>>(), [4, 2]);
+        e.pending.settle(t0 + s(21));
+        assert_eq!(e.next_wake(), Some(t0 + s(25)), "L2's deadline, though it is held second");
+        e.expire(t0 + s(25));
+        assert_eq!(r2.try_recv(), Ok(Err(Error::NoBarrier)));
+        assert!(waiting(&mut rp), "the pause has three seconds left");
+        assert_eq!(e.held.iter().map(|(_, j)| j.id).collect::<Vec<_>>(), [4]);
+    }
+
+    /// A load whose guard stops holding during its spacing wait is refused behind its new ping,
+    /// and an unwritten load does not move the spacing.
+    #[test]
+    fn a_respaced_load_reads_its_guard_after_the_wait() {
+        let (t0, s) = (Instant::now(), Duration::from_secs);
+        let mut e = ending(s(10));
+        e.state.send_modify(|st| { apply(st, &queue("q")); });
+        let (l1, _r1) = job(1, load(1), false, None, Some(Cancel::default()), t0 + D);
+        assert!(e.admit(l1, t0).is_some());
+        let (l2, mut r2) = job(2, load(2), true, Some(Guard { queue_id: "q".into(), item_id: None }), Some(Cancel::default()), t0 + s(25));
+        assert!(e.admit(l2, t0 + s(1)).is_none());
+        e.state.send_modify(|st| { apply(st, &queue("theirs")); });
+        let l2 = e.due(t0 + s(10)).expect("its wait is over");
+        assert!(matches!(e.admit(l2, t0 + s(10)), Some((Message::Ping(_), _))));
+        let (_, l2) = e.held.remove(0);
+        assert!(e.release(l2, t0 + s(11)).is_none());
+        assert_eq!(r2.try_recv(), Ok(Err(Error::GuardFailed)));
+        assert_eq!(e.last_load, Some(t0));
+    }
+
+    /// A load whose deadline passes during a second spacing wait was never written: `Cancelled`
+    /// for a new call, `Unconfirmed` for a released one. At the close both follow the close rule.
+    #[test]
+    fn a_load_out_of_time_in_its_spacing_wait_lapses() {
+        let (t0, s) = (Instant::now(), Duration::from_secs);
+        let mut e = ending(s(10));
+        let (l1, _r1) = job(1, load(1), false, None, Some(Cancel::default()), t0 + D);
+        assert!(e.admit(l1, t0).is_some());
+        let (l2, mut r2) = job(2, load(2), false, None, Some(Cancel::default()), t0 + s(5));
+        let (l3, mut r3) = job(3, load(3), false, None, None, t0 + s(5));
+        assert!(e.release(l2, t0 + s(1)).is_none() && e.release(l3, t0 + s(1)).is_none(), "inside the spacing: deferred");
+        assert_eq!(e.next_wake(), Some(t0 + s(5)), "their deadline comes before the end of their wait");
+        e.expire(t0 + s(5));
+        assert_eq!((r2.try_recv(), r3.try_recv()), (Ok(Err(Error::Cancelled)), Ok(Ok(Outcome::Unconfirmed))));
+        assert!(e.deferred.is_empty());
+        // Deferred at the close: an overdue new call is `Closed`; a live one is dropped.
+        let (l4, mut r4) = job(4, load(4), false, None, Some(Cancel::default()), t0);
+        let (l5, mut r5) = job(5, load(5), false, None, Some(Cancel::default()), t0 + D);
+        e.deferred.extend([(t0 + s(10), l4), (t0 + s(10), l5)]);
+        e.end(CloseReason::Transport);
+        assert_eq!(r4.try_recv(), Ok(Err(Error::Closed)));
+        assert!(matches!(r5.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+        assert!(e.deferred.is_empty());
     }
 }
