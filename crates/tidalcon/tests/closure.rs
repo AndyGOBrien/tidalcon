@@ -28,15 +28,15 @@ async fn attach(sim: &SimReceiver) -> Session {
     session
 }
 
-/// With a pause pending (the sim sends no result), `close` ends the connection: the mirror shows
-/// `reason`, the pause settles `Unconfirmed` through the close, a later command is `Err(Closed)`,
+/// With a play pending (the sim sends no result), `close` ends the connection: the mirror shows
+/// `reason`, the play settles `Unconfirmed` through the close, a later command is `Err(Closed)`,
 /// nothing reconnects, and `detach` returns promptly.
 async fn close_while_pending(close: impl FnOnce(&SimReceiver), reason: CloseReason) -> SimReceiver {
     let sim = SimReceiver::start(SimConfig::default()).await;
     let session = attach(&sim).await;
     sim.fault(Fault::NoResult);
     let started = Instant::now();
-    let (outcome, ()) = bounded(async { tokio::join!(session.pause(), async { tokio::time::sleep(Duration::from_millis(50)).await; close(&sim) }) }).await;
+    let (outcome, ()) = bounded(async { tokio::join!(session.play(), async { tokio::time::sleep(Duration::from_millis(50)).await; close(&sim) }) }).await;
     assert_eq!(outcome.unwrap(), Outcome::Unconfirmed);
     assert!(started.elapsed() < COMMAND_TIMEOUT / 2, "settled by the close, not the timeout: {:?}", started.elapsed());
     assert_eq!(session.state().borrow().connection, Connection::Closed(reason));
@@ -55,6 +55,10 @@ async fn answered_pings_keep_the_session_attached() {
     let sim = SimReceiver::start(SimConfig::default()).await;
     let session = attach(&sim).await;
     tokio::time::sleep(Duration::from_millis(600)).await; // three ping timeouts
+    assert_eq!(session.state().borrow().connection, Connection::Attached);
+    // A pause's barrier ping and the keepalive pings share the connection without harm.
+    assert_eq!(bounded(session.pause()).await.unwrap(), Outcome::Confirmed);
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(session.state().borrow().connection, Connection::Attached);
 }
 
@@ -111,4 +115,21 @@ async fn a_blocked_write_does_not_outlast_the_ping_timeout() {
     assert_eq!(closed, Connection::Closed(CloseReason::PingTimeout), "after {elapsed:?}");
     assert!(elapsed < Duration::from_millis(1800), "{elapsed:?}");
     while let Some(outcome) = bounded(flood.join_next()).await { assert!(matches!(outcome.unwrap(), Ok(Outcome::Unconfirmed) | Err(Error::Closed))); }
+}
+
+/// A keepalive ping sent while a pause waits at the barrier carries the pause's payload, so a
+/// receiver that answers only its latest ping (RFC 6455 §5.5.3) still releases the pause.
+#[tokio::test]
+async fn a_keepalive_pong_releases_a_pause_waiting_at_the_barrier() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let session = attach(&sim).await;
+    sim.hold_pings(true);
+    let answer_the_latest = async {
+        until(|| sim.held_pings() >= 3).await; // one barrier ping among them, so the last is a keepalive sent after it
+        sim.hold_pings(false);
+        sim.release_ping(sim.held_pings() - 1);
+    };
+    let (outcome, ()) = bounded(async { tokio::join!(session.pause(), answer_the_latest) }).await;
+    assert_eq!(outcome.unwrap(), Outcome::Confirmed);
+    assert_eq!(session.state().borrow().connection, Connection::Attached);
 }

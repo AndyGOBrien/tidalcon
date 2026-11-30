@@ -13,6 +13,8 @@ const TIMEOUT: Duration = Duration::from_millis(300);
 /// Any wait in this file: at most 5 s, so a broken settle rule cannot hang the suite.
 async fn bounded<T>(f: impl Future<Output = T>) -> T { tokio::time::timeout(WAIT, f).await.expect("settled within 5 s") }
 
+async fn until(done: impl Fn() -> bool) { bounded(async { while !done() { tokio::time::sleep(Duration::from_millis(2)).await } }).await }
+
 async fn wait_for(session: &Session, done: impl Fn(&State) -> bool) -> State {
     let mut rx = session.state();
     let reached = tokio::time::timeout(WAIT, rx.wait_for(|s| done(s))).await.ok().and_then(|r| r.ok()).map(|s| s.clone());
@@ -221,16 +223,16 @@ async fn invalid_volume_sends_nothing() {
 #[tokio::test]
 async fn concurrent_commands_settle_independently() {
     let (sim, s) = setup().await;
-    sim.fault(Fault::NoResult); // the first command sent (pause) only
+    sim.fault(Fault::NoResult); // the first command sent (play) only
     let started = Instant::now();
-    let (pause, volume) = bounded(async { tokio::join!(s.pause(), async {
+    let (play, volume) = bounded(async { tokio::join!(s.play(), async {
         let outcome = s.set_volume(0.6).await;
         (outcome, started.elapsed())
     }) }).await;
-    assert_eq!(pause.unwrap(), Outcome::Unconfirmed);
+    assert_eq!(play.unwrap(), Outcome::Unconfirmed);
     assert_eq!(volume.0.unwrap(), Outcome::Confirmed);
-    assert!(volume.1 < TIMEOUT, "the volume command did not wait for the pause");
-    assert_eq!(commands(&sim).iter().map(|m| m["command"].as_str().unwrap()).collect::<Vec<_>>(), ["pause", "setVolume"]);
+    assert!(volume.1 < TIMEOUT, "the volume command did not wait for the play");
+    assert_eq!(commands(&sim).iter().map(|m| m["command"].as_str().unwrap()).collect::<Vec<_>>(), ["play", "setVolume"]);
 }
 
 #[tokio::test]
@@ -239,7 +241,7 @@ async fn close_settles_pending_and_refuses_later_commands() {
     sim.fault(Fault::NoResult);
     let started = Instant::now();
     let end = async {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        until(|| commands(&sim).len() == 1).await; // the pause itself has been written
         sim.broadcast(json!({"command": "notifySessionEnded"}));
     };
     let (outcome, ()) = bounded(async { tokio::join!(s.pause(), end) }).await;
@@ -248,4 +250,100 @@ async fn close_settles_pending_and_refuses_later_commands() {
     assert_eq!(s.state().borrow().connection, Connection::Closed(CloseReason::SessionEnded));
     assert!(matches!(bounded(s.play()).await, Err(Error::Closed)));
     assert_eq!(commands(&sim).len(), 1);
+}
+
+fn paused_report() -> Value { json!({"command": "notifyPlayerStatusChanged", "duration": 200000, "playerState": "PAUSED", "progress": 1000}) }
+
+/// The barrier: `pause` first sends a Ping of its own and writes the pause only once the Pong
+/// carrying that Ping's payload is read. With no Pong the pause is never written.
+#[tokio::test]
+async fn a_pause_is_not_written_until_its_ping_is_answered() {
+    let (sim, s) = setup().await;
+    sim.ignore_pings(true);
+    let started = Instant::now();
+    assert_eq!(bounded(s.pause()).await.unwrap(), Outcome::Unconfirmed);
+    assert!(started.elapsed() >= TIMEOUT, "the barrier waits out the command's one deadline");
+    assert_eq!(sim.ignored_pings(), 1, "one barrier ping");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(commands(&sim), Vec::<Value>::new(), "the pause was never written");
+    // The session is still usable: the next pause goes through.
+    sim.ignore_pings(false);
+    assert_eq!(bounded(s.pause()).await.unwrap(), Outcome::Confirmed);
+    assert_eq!(commands(&sim).len(), 1);
+}
+
+/// The gap the barrier closes: a paused report the receiver sent before it read this call's
+/// Ping is read before the pause is registered, so it cannot confirm it. Then: result 0 and no
+/// player report → not `Confirmed`.
+#[tokio::test]
+async fn a_paused_report_sent_before_the_barrier_pong_does_not_confirm() {
+    let (sim, s) = setup().await;
+    assert_eq!(bounded(s.play()).await.unwrap(), Outcome::Confirmed);
+    sim.before_pong(paused_report());
+    sim.fault(Fault::NoState);
+    assert_eq!(bounded(s.pause()).await.unwrap(), Outcome::Acknowledged, "the stale paused report does not count");
+    assert!(!playing(&s.state().borrow()), "the stale report was delivered ahead of the Pong, and mirrored");
+    assert_eq!(commands(&sim).last().unwrap()["command"], "pause");
+}
+
+/// A receiver may answer only the latest of several Pings (RFC 6455 §5.5.3): the Pong for the
+/// newest pause's Ping releases every pause held before it.
+#[tokio::test]
+async fn a_pong_for_the_latest_ping_releases_every_earlier_pause() {
+    let (sim, s) = setup().await;
+    sim.hold_pings(true);
+    let release = async { until(|| sim.held_pings() == 3).await; assert!(commands(&sim).is_empty()); sim.release_ping(2); };
+    let (a, b, c, ()) = bounded(async { tokio::join!(s.pause(), s.pause(), s.pause(), release) }).await;
+    assert_eq!([a.unwrap(), b.unwrap(), c.unwrap()], [Outcome::Confirmed; 3]);
+    assert_eq!(commands(&sim).len(), 3);
+    assert_eq!(sim.held_pings(), 2, "the two older Pings were never answered");
+}
+
+/// Only the echo of a waiting pause's own Ping opens the barrier: not an unsolicited Pong, not
+/// one carrying a guessable number, and not the late echo of a pause that has already expired.
+#[tokio::test]
+async fn a_pong_that_echoes_no_waiting_pause_releases_nothing() {
+    let (sim, s) = setup().await;
+    sim.hold_pings(true);
+    assert_eq!(bounded(s.pause()).await.unwrap(), Outcome::Unconfirmed, "expired at the barrier");
+    let mut second = std::pin::pin!(s.pause());
+    let others = async {
+        until(|| sim.held_pings() == 2).await;
+        for payload in [&[][..], &[0; 4], &1u64.to_be_bytes(), &2u64.to_be_bytes(), &[0xff; 8]] { sim.pong(payload); }
+        sim.release_ping(0); // the expired pause's Ping, answered late
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(commands(&sim).is_empty(), "nothing was written");
+    };
+    bounded(async { tokio::select! { outcome = &mut second => panic!("settled without its Pong: {outcome:?}"), () = others => {} } }).await;
+    sim.release_ping(0);
+    assert_eq!(bounded(second).await.unwrap(), Outcome::Confirmed);
+    assert_eq!(commands(&sim).len(), 1);
+}
+
+/// A pause waiting at the barrier when the connection closes was never written: `Err(Closed)`.
+#[tokio::test]
+async fn a_pause_held_at_the_barrier_when_the_connection_closes_is_an_error() {
+    let (sim, s) = setup().await;
+    sim.hold_pings(true);
+    let closer = async { until(|| sim.held_pings() == 1).await; sim.drop_connections(); };
+    let (outcome, ()) = bounded(async { tokio::join!(s.pause(), closer) }).await;
+    assert!(matches!(outcome, Err(Error::Closed)), "{outcome:?}");
+    assert_eq!(commands(&sim), Vec::<Value>::new());
+}
+
+/// A pause waits for its Pong; a command issued meanwhile does not wait with it, and reaches the
+/// receiver first.
+#[tokio::test]
+async fn a_command_issued_during_the_barrier_overtakes_the_pause() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let s = attach(&sim, WAIT).await;
+    sim.hold_pings(true);
+    let volume = async {
+        until(|| sim.held_pings() == 1).await;
+        assert_eq!(s.set_volume(0.6).await.unwrap(), Outcome::Confirmed, "settled while the pause is still held");
+        sim.release_ping(0);
+    };
+    let (pause, ()) = bounded(async { tokio::join!(s.pause(), volume) }).await;
+    assert_eq!(pause.unwrap(), Outcome::Confirmed);
+    assert_eq!(commands(&sim).iter().map(|m| m["command"].as_str().unwrap()).collect::<Vec<_>>(), ["setVolume", "pause"]);
 }

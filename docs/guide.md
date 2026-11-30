@@ -590,6 +590,13 @@ measured on 2026-11-11 with one receiver, the Android app (2.212.0) and the Wind
   `QueueRef`.
 - **The Android app joins without taking over.** When the receiver was selected in the Android
   app, it showed the track this library had started and left it playing.
+- **When the app starts other music, nobody tells you.** Measured 2026-11-28: the app loaded a
+  playlist while this library's queue was playing. The session stayed open and this library kept
+  receiving reports of the app's queue, track and player state. No message said that the queue
+  had been replaced or by whom: `State::queue` naming a queue that is not in your `LoadReceipt`
+  is how you tell. Compare the queue id before treating playback as yours.
+  When the app merely joined, the receiver re-sent its current device, queue and media reports
+  to this library, unchanged.
 - **The Windows app takes over when the receiver is selected in it.** It loaded its own queue,
   replacing what was playing (two times out of two). Once connected, it followed tracks started
   by this library.
@@ -800,7 +807,8 @@ It implements only what was measured.
 **Measured live with an instrumented build** (the same receiver, 2026-11-28, volume 0; protocol
 reference, section 24): queues of three and five tracks created with the requests `play_tracks`
 sends, a start index, a start position, `next`, `previous`, `seek`, `pause`, and the receiver
-advancing with no controller attached. The released `play_tracks` function itself has only run
+advancing with no controller attached. Also the Ping echo that `pause` relies on, and a pause sent
+behind it (protocol reference, section 25). The released `play_tracks` function itself has only run
 against the simulator.
 
 **Tested only against the simulator:** `play`, `set_mute`, `play_tracks` as released, every
