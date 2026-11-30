@@ -82,12 +82,12 @@ async fn the_watch_reflects_the_new_state() {
 }
 
 #[tokio::test]
-async fn result_before_state_is_still_confirmed() {
+async fn result_before_state_confirms_play_and_acknowledges_volume() {
     let (sim, s) = setup().await;
     sim.fault(Fault::ResultBeforeState);
     assert_eq!(bounded(s.play()).await.unwrap(), Outcome::Confirmed);
     sim.fault(Fault::ResultBeforeState);
-    assert_eq!(bounded(s.set_volume(0.8)).await.unwrap(), Outcome::Confirmed);
+    assert_eq!(bounded(s.set_volume(0.8)).await.unwrap(), Outcome::Acknowledged, "a device target settles at the result");
 }
 
 #[tokio::test]
@@ -106,6 +106,18 @@ async fn result_without_state_is_acknowledged_at_the_timeout() {
     let started = Instant::now();
     assert_eq!(bounded(s.pause()).await.unwrap(), Outcome::Acknowledged);
     assert!(started.elapsed() >= TIMEOUT, "waited for the target until the timeout");
+}
+
+/// The receiver measured sends no device report after these commands: result 0 settles them at once.
+#[tokio::test]
+async fn volume_and_mute_settle_at_the_result() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let s = attach(&sim, Duration::from_secs(5)).await;
+    let second = Duration::from_secs(1);
+    sim.fault(Fault::NoState);
+    assert_eq!(tokio::time::timeout(second, s.set_volume(0.3)).await.expect("volume settled within 1 s").unwrap(), Outcome::Acknowledged);
+    sim.fault(Fault::NoState);
+    assert_eq!(tokio::time::timeout(second, s.set_mute(true)).await.expect("mute settled within 1 s").unwrap(), Outcome::Acknowledged);
 }
 
 /// The consumer contract of `pause`: a paused state already in the mirror is not evidence. Only a

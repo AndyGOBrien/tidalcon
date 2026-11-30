@@ -91,9 +91,9 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// | --- | --- |
 /// | [`play`](Session::play) | player is playing |
 /// | [`pause`](Session::pause) | player is paused, by its latest report sent after the call began, when the result arrives or after |
-/// | [`set_volume`](Session::set_volume) | volume within 0.005 of the requested level |
-/// | [`set_mute`](Session::set_mute) | mute flag as requested |
-/// | [`play_track`](Session::play_track) | the requested track is current **and** the player is playing |
+/// | [`set_volume`](Session::set_volume) | volume within 0.005 of the requested level, read after the command was registered and **before** its own result |
+/// | [`set_mute`](Session::set_mute) | mute flag as requested, read after the command was registered and **before** its own result |
+/// | [`play_track`](Session::play_track) | the track's entry is current and **then** the player is playing |
 /// | [`play_tracks`](Session::play_tracks) | the start entry is current and **then** the player is playing |
 /// | [`seek`](Session::seek), [`next`](Session::next), [`previous`](Session::previous) | none: never better than `Acknowledged` |
 ///
@@ -202,10 +202,11 @@ impl fmt::Debug for LoadReceipt {
 ///   receiver sent them, so a paused report from before the command that a later one contradicts
 ///   cannot confirm a pause.
 /// * `Started`: the entry reported current in the queue loaded, and after that a playing state.
-///   `current` follows the media and queue reports, so a playing report that belongs to an earlier
-///   entry, or to a queue another controller loaded meanwhile, does not count. Once another queue
+///   `current` follows the media and queue reports, so a playing report read before the entry,
+///   or after a queue another controller loaded meanwhile, does not count. This is a guarantee
+///   about report order only: a playing report carries no item id. Once another queue
 ///   is reported (`foreign`), the entry cannot become current until the loaded queue is reported again.
-enum Target { Playing, Paused { held: bool }, Level(f64), Mute(bool), Media(String), Started { queue: String, entry: String, foreign: bool, current: bool } }
+enum Target { Playing, Paused { held: bool }, Level(f64), Mute(bool), Started { queue: String, entry: String, foreign: bool, current: bool } }
 
 impl Target {
     fn met(&mut self, msg: &Incoming, answered: bool) -> bool {
@@ -218,7 +219,6 @@ impl Target {
             (Target::Playing, Incoming::PlayerStatus(p)) => p.state == PlayerState::Playing,
             (Target::Level(level), Incoming::Device(d)) => (d.level - *level).abs() <= 0.005,
             (Target::Mute(mute), Incoming::Device(d)) => d.mute == *mute,
-            (Target::Media(id), Incoming::Media(m)) => m.media_id == *id,
             _ => false,
         }
     }
@@ -252,7 +252,8 @@ impl Pending {
             Some(code) if code != 0 => Some(Outcome::Rejected(code)),
             Some(_) if !self.targeted => Some(Outcome::Acknowledged),
             Some(_) if self.unmet.is_empty() => Some(Outcome::Confirmed),
-            Some(_) if now >= self.deadline => Some(Outcome::Acknowledged),
+            // A device target is not waited for past the result: the receiver measured never reports it.
+            Some(_) if now >= self.deadline || self.unmet.iter().any(|t| matches!(t, Target::Level(_) | Target::Mute(_))) => Some(Outcome::Acknowledged),
             None if now >= self.deadline => Some(Outcome::Unconfirmed),
             _ => None,
         }
@@ -477,6 +478,11 @@ impl Session {
     /// [`Outcome::Confirmed`] once the receiver reports that it is playing. To start something
     /// when nothing is loaded, use [`play_track`](Session::play_track).
     ///
+    /// When the receiver answers result 0 and sends no player report, as an idle receiver did in
+    /// both trials recorded (protocol reference §9.1), the call waits the full
+    /// [`Options::command_timeout`] and returns [`Outcome::Acknowledged`]. Check [`State::player`]
+    /// first.
+    ///
     /// # Errors
     ///
     /// [`Error::Closed`] if the session has already ended.
@@ -487,6 +493,10 @@ impl Session {
     /// the latest player report it sent after this call began, up to that result or later within
     /// the timeout, showed paused. Unlike the other commands, a paused report that a later report
     /// contradicts before the result arrives does not count.
+    ///
+    /// When the receiver answers result 0 and sends no player report, as an already paused WiiM
+    /// did in the one trial (2026-11-28), the call waits the full [`Options::command_timeout`]
+    /// and returns [`Outcome::Acknowledged`]. Check [`State::player`] first.
     ///
     /// # The barrier
     ///
@@ -567,8 +577,16 @@ impl Session {
     /// Sets the receiver's volume to `level`, on a scale from `0.0` (lowest) to `1.0` (highest).
     ///
     /// This asks for the device's own volume, not a per-controller one. [`Outcome::Confirmed`]
-    /// once the receiver reports a level within 0.005 of the request. How a level maps to
+    /// if the receiver reports a level within 0.005 of the request. How a level maps to
     /// loudness is up to the device.
+    ///
+    /// The call settles when its result arrives: [`Outcome::Confirmed`] is result 0 and a matching device report read after the command was registered and before its own result;
+    /// result 0 without one is [`Outcome::Acknowledged`] at once. It never waits for a report
+    /// after the result. In trials on one receiver (a WiiM, 2026-11-28: 8 commands, paused and
+    /// playing) no device report arrived within 15 s of these commands, though the change applied,
+    /// so expect `Acknowledged` there. [`State::device`]
+    /// shows the last status the receiver *reported*; a command does not update it. To show the
+    /// level you set, remember it until the next report or attach.
     ///
     /// # Errors
     ///
@@ -591,9 +609,13 @@ impl Session {
     }
     /// Asks the receiver to mute (`true`) or unmute (`false`).
     ///
-    /// [`Outcome::Confirmed`] once the receiver reports the requested mute flag. That the
+    /// [`Outcome::Confirmed`] if the receiver reports the requested mute flag. That the
     /// output actually goes silent, and that the volume level is kept, has not been verified on
     /// a real device.
+    ///
+    /// The call settles when its result arrives: [`Outcome::Confirmed`] is result 0 and a matching device report read after the command was registered and before its own result;
+    /// result 0 without one is [`Outcome::Acknowledged`] at once. See
+    /// [`set_volume`](Session::set_volume) for what was measured, and for [`State::device`].
     ///
     /// # Errors
     ///
@@ -613,10 +635,11 @@ impl Session {
     /// token expires has not been measured. The request always asks for TIDAL's highest audio
     /// quality; there is no option to choose another.
     ///
-    /// [`Outcome::Confirmed`] means that, before the timeout, the receiver returned result 0
-    /// and, at some point after the command was issued, reported this track as current and
-    /// reported a playing state, in any order. Each is remembered once seen, so the state can
-    /// already have moved on (to paused, say) when `Confirmed` is returned. Other controllers
+    /// [`Outcome::Confirmed`] means that, before the timeout, the receiver returned result 0,
+    /// reported this track's queue entry as current in the new queue and, after that, reported a
+    /// playing state. A playing report read before the matching entry does not count; that is a
+    /// guarantee about the order of reports, since a playing report names no item. Once seen, the
+    /// state can already have moved on (to paused, say) when `Confirmed` is returned. Other controllers
     /// attached to the receiver, including the official apps, see the new track too.
     ///
     /// Each HTTP request to the queue service is bounded by 15 seconds, on top of
@@ -664,8 +687,8 @@ impl Session {
         if self.closed() { return Err(Error::Closed); }
         let (queue_id, mut item_ids) = cloud::create_queue(&self.queue_url, account, std::slice::from_ref(track)).await?;
         let (access_token, queue_url, track_box, item_id) = (account.access_token.clone(), self.queue_url.clone(), Box::new(track.clone()), item_ids.remove(0));
-        self.command(|request_id| Command::LoadCloudQueue { access_token, queue_url, queue_id, item_id, track: track_box, position_ms: 0, request_id },
-            vec![Target::Media(track.id.clone()), Target::Playing], false).await
+        let started = Target::Started { queue: queue_id.clone(), entry: item_id.clone(), foreign: false, current: false };
+        self.command(|request_id| Command::LoadCloudQueue { access_token, queue_url, queue_id, item_id, track: track_box, position_ms: 0, request_id }, vec![started], false).await
     }
 
     /// Starts playing a list of tracks, replacing whatever the receiver was playing. The
@@ -978,9 +1001,12 @@ mod tests {
         t.incoming(&result(1, 0), t0 + ms(3));
         assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed), "latched");
         let (mut t, mut rx) = one(Some(Target::Level(0.3)), t0);
+        t.incoming(&Incoming::Device(DeviceStatus { level: 0.3, mute: false }), t0 + ms(1));
+        t.incoming(&result(1, 0), t0 + ms(2));
+        assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed), "device report first");
+        let (mut t, mut rx) = one(Some(Target::Level(0.3)), t0);
         t.incoming(&result(1, 0), t0 + ms(1));
-        t.incoming(&Incoming::Device(DeviceStatus { level: 0.3, mute: false }), t0 + ms(2));
-        assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed), "result first");
+        assert_eq!(rx.try_recv(), Ok(Outcome::Acknowledged), "a device target settles at the result");
         let (mut t, mut rx) = one(None, t0);
         t.incoming(&result(2, 0), t0 + ms(1));
         assert!(rx.try_recv().is_err(), "another id");
@@ -989,7 +1015,7 @@ mod tests {
         let (mut t, mut rx) = one(Some(Target::Mute(true)), t0);
         t.incoming(&result(1, 1002), t0 + ms(1));
         assert_eq!(rx.try_recv(), Ok(Outcome::Rejected(1002)));
-        let (mut t, mut rx) = one(Some(Target::Mute(true)), t0);
+        let (mut t, mut rx) = one(Some(Target::Playing), t0);
         t.incoming(&result(1, 0), t0 + ms(1));
         assert_eq!(t.next_deadline(), Some(t0 + D));
         t.settle(t0 + D - ms(1));
@@ -1061,31 +1087,6 @@ mod tests {
         assert!(rx.try_recv().is_err(), "the entry was not reported again before that playing report");
         t.incoming(&player(PlayerState::Playing), t0 + ms(10));
         assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed));
-    }
-
-    /// `play_track`: result 0 plus the requested media id and PLAYING, in any order, each latched.
-    #[test]
-    fn two_targets_need_both() {
-        let t0 = Instant::now();
-        let ms = Duration::from_millis;
-        let media = |id: &str| Incoming::Media(crate::Media { item_id: "i".into(), media_id: id.into(), title: None, artists: vec![], album: None, duration_ms: None, image_url: None });
-        let both = || vec![Target::Media("42".into()), Target::Playing];
-        let (reply, mut rx) = oneshot::channel();
-        let mut t = Tracker::default();
-        t.insert(1, both(), t0 + D, reply);
-        t.incoming(&player(PlayerState::Playing), t0 + ms(1));
-        t.incoming(&player(PlayerState::Paused), t0 + ms(2));
-        t.incoming(&result(1, 0), t0 + ms(3));
-        t.incoming(&media("7"), t0 + ms(4));
-        assert!(rx.try_recv().is_err(), "another media id");
-        t.incoming(&media("42"), t0 + ms(5));
-        assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed), "media last, PLAYING latched");
-        let (reply, mut rx) = oneshot::channel();
-        t.insert(2, both(), t0 + D, reply);
-        t.incoming(&media("42"), t0 + ms(1));
-        t.incoming(&result(2, 0), t0 + ms(2));
-        t.settle(t0 + D);
-        assert_eq!(rx.try_recv(), Ok(Outcome::Acknowledged), "media without PLAYING");
     }
 
     /// A write can stall past a deadline (the loop does not poll deadlines meanwhile): closing

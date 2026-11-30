@@ -89,7 +89,11 @@ Rules the implementation must keep (from the conformance checklist, protocol §1
 - `Confirmed` = result code 0 and a fresh state notification matching the intent
   (for play/pause: the player state; for volume/mute: the device status), in either
   order, within 15 s. Result 0 with no matching state by the deadline =
-  `Acknowledged`. No result by the deadline = `Unconfirmed`. Nonzero =
+  `Acknowledged`. Exception: volume/mute settle at their own result — `Confirmed` only if a
+  matching device status was read after registration and before that result, else
+  `Acknowledged` at once. In trials on one WiiM (2026-11-28: 8 commands, paused and playing) no
+  device report arrived within 15 s, so `Acknowledged` is expected there; `state.device` shows
+  only what the receiver reported. No result by the deadline = `Unconfirmed`. Nonzero =
   `Rejected(code)`. seek/next/previous have no single target state:
   result 0 = `Acknowledged`. Nothing is ever retried or replayed.
 - `notifySessionEnded` or socket loss sets `connection = Closed(reason)`; pending
@@ -213,9 +217,10 @@ impl Session { pub async fn play_track(&self, account: &Account, track: &Track) 
 // Options gains queue_url (default https://connectqueue.tidal.com/v1/queues); Error gains Cloud { status: Option<u16> }
 ```
 
-- `Confirmed` = result code 0 and, after the send, the mirror shows media for the requested
-  track id **and** player state PLAYING, in any order, within the command timeout. Result 0
-  without both = `Acknowledged`; no result = `Unconfirmed`; nonzero = `Rejected(code)`.
+- `Confirmed` = result code 0 and, after the send, the receiver reports the new queue entry
+  as current in the new queue **and, after that,** player state PLAYING, within the command
+  timeout (the rule `play_tracks` uses). A PLAYING report read before the matching entry does
+  not count: a report-order guarantee, as PLAYING carries no item id. Result 0 without both = `Acknowledged`; no result = `Unconfirmed`; nonzero = `Rejected(code)`.
 - A queue-service failure returns `Error::Cloud` before anything is sent to the receiver.
   The error carries only the HTTP status: never a body, URL, or token. Nothing is retried.
 - The access token never appears in `Debug`/`Display` output, errors, or logs.
@@ -293,7 +298,8 @@ impl Session { pub async fn play_tracks(&self, account: &Account, tracks: &[Trac
   report of another queue cancels it), then a playing report.
   The receipt is returned for every outcome once the queue exists. `Err(Closed)` after the
   queue was created means it was never loaded.
-- `play_track` is unchanged in what it sends and in its outcome rule.
+- `play_track` is unchanged in what it sends and, when `play_tracks` was introduced, in its
+  outcome rule (it has since taken the ordered rule above).
 - `pause` **changed**: it no longer latches. `Confirmed` = result 0 and, when the result arrives
   or later within the timeout, the latest player report read since the command is paused. A
   paused state already mirrored never confirms, and neither does a paused report that a later

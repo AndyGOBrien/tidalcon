@@ -334,8 +334,8 @@ can briefly still belong to the previous track.
 | `pause()` | pauses | `Confirmed` |
 | `seek(position)` | jumps within the current track | `Acknowledged` |
 | `next()` / `previous()` | moves in the queue | `Acknowledged` |
-| `set_volume(level)` | sets device volume, `0.0` to `1.0` | `Confirmed` |
-| `set_mute(mute)` | sets the device's mute flag | `Confirmed` |
+| `set_volume(level)` | sets device volume, `0.0` to `1.0` | `Confirmed`; `Acknowledged` on the receiver measured |
+| `set_mute(mute)` | sets the device's mute flag | `Confirmed`; `Acknowledged` on the receiver measured |
 | `play_track(account, track)` | starts a new track ([section 9](#9-starting-a-track)) | `Confirmed` |
 | `play_tracks(account, tracks, start)` | starts a list of tracks; returns a `LoadReceipt` ([section 9](#9-starting-a-track)) | `Confirmed` |
 
@@ -373,6 +373,19 @@ Three rules follow from this design:
 2. **Do not blindly repeat an `Unconfirmed` command.** Repeating `next()` could skip two
    tracks. Look at the state, then decide.
 3. **The state is the truth.** Even a `Rejected` command was seen to change things on occasion.
+
+**Volume and mute settle at the result.** `set_volume` and `set_mute` return as soon as the result
+arrives. `Confirmed` is result 0 and a matching device report read after the command was
+registered and before its own result; result 0 without one is `Acknowledged` at once. In trials on
+one receiver (a WiiM, 2026-11-28: 8 commands, paused and playing) no device report arrived within
+15 s of these commands, though the change applied, so expect `Acknowledged` there. `state().device`
+shows the last level the receiver *reported*; a command does not update it. To display the level
+you set, remember it until the next report or attach.
+
+**Pausing when already paused, or playing when idle.** When the receiver answers result 0 and sends
+no player report, the call waits the full command timeout and returns `Acknowledged`. That is what
+happened in the one already-paused `pause` measured (2026-11-28) and in both idle `play` trials
+recorded (protocol reference, section 9.1). Check `state().player` first.
    Show the user what the mirror says, not what you asked for.
 
 `Err(Error::Closed)` is different from all four outcomes: it means the session ended before
@@ -392,7 +405,8 @@ per-controller one. `0.0` is the bottom of the scale and `1.0` the top; how that
 loudness is up to the device. Values outside that range are refused with
 `Error::InvalidArgument` before anything is sent.
 
-This library's `set_volume` and `set_mute` have only been run against the simulator. The
+This library's `set_volume` and `set_mute` ran against the receiver once, in one live pass on
+2026-11-28 (three commands, all `Acknowledged`; protocol reference, section 25). The
 research behind the library did capture the official Windows app sending the same two commands
 to the tested receiver (protocol reference, section 9.3):
 
@@ -447,7 +461,9 @@ What happens:
    access token.
 2. It tells the receiver to load the queue. The receiver fetches the audio itself.
 3. `Confirmed` means that, within the timeout, the receiver returned result 0 **and** reported
-   the requested track as current **and** reported a playing state, in any order.
+   the new track as current in the new queue **and, after that,** reported a playing state. A
+   playing report read before the matching entry does not count. This is about the order of
+   reports: a playing report does not say which item it is for.
 
 Things to know:
 
@@ -688,10 +704,10 @@ player reports yourself with `sim.broadcast(...)`.
 | `Fault` | The simulator | A command such as `play()` returns |
 | --- | --- | --- |
 | `NoResult` | reports the state, sends no result | `Unconfirmed`, at the command timeout |
-| `NoState` | sends result 0, reports no state | `Acknowledged`, at the command timeout |
+| `NoState` | sends result 0, reports no state | `Acknowledged`, at the command timeout (volume/mute: at once) |
 | `ResultCode(code)` | sends only that result code | `Rejected(code)` for a nonzero code |
 | `LateResult(delay)` | reports the state, sends result 0 after `delay` | `Confirmed` if in time, else `Unconfirmed` |
-| `ResultBeforeState` | sends result 0 first, then the state | `Confirmed` |
+| `ResultBeforeState` | sends result 0 first, then the state | `Confirmed` (volume/mute: `Acknowledged`) |
 | `MalformedJson` | sends broken JSON, then the normal reply | `Confirmed` |
 | `UnknownCommand` | sends an unknown message, then the normal reply | `Confirmed` |
 | `HeldResult` | sends nothing until `sim.release()`, then result 0 only | `Acknowledged` once released and timed out; `Unconfirmed` if not released in time |
@@ -811,8 +827,16 @@ advancing with no controller attached. Also the Ping echo that `pause` relies on
 behind it (protocol reference, section 25). The released `play_tracks` function itself has only run
 against the simulator.
 
-**Tested only against the simulator:** `play`, `set_mute`, `play_tracks` as released, every
-failure path, and the aws-lc-rs crypto provider. The messages these commands
+**One live pass of this library** (the same receiver, 2026-11-28, volume 0, one fresh connection
+per command; protocol reference, section 25): `set_volume` and `set_mute` `Acknowledged` without
+waiting; `play` on a paused receiver `Confirmed`; `play_track` onto a receiver playing another item
+`Confirmed`; `pause` behind the pong barrier `Confirmed`; `pause` when already paused
+`Acknowledged` after the full timeout. The earlier eight volume and mute commands (section 25)
+were sent by an instrumented scratch build, not by this library as released.
+
+**Tested only against the simulator:** `play_tracks` as released, every failure path (including
+any nonzero result code reaching this library), two barrier pings back to back, and the aws-lc-rs
+crypto provider. The messages these commands
 send follow captures of the official apps controlling the same receiver model
 (`fixtures/observed/`). What is untested is this library sending them to a real device.
 
