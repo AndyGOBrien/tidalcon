@@ -45,8 +45,9 @@ pub struct Options {
     pub admission_timeout: Duration,
     /// How long a command waits for its result and its target state before it settles with
     /// what it has. Default: 15 s. The clock starts when the session's task picks the command
-    /// up to send it, so time spent queued behind other commands is not counted, and a stalled
-    /// network write can delay the answer further.
+    /// up to send it, so time spent queued behind other commands is not counted, nor is a load's
+    /// first wait for [`load_spacing`](Options::load_spacing), and a stalled network write can
+    /// delay the answer further.
     pub command_timeout: Duration,
     /// How often a keepalive ping is sent. Default: 5 s.
     pub ping_interval: Duration,
@@ -57,22 +58,32 @@ pub struct Options {
     /// or `https` URL. Default: the service the official clients use. Point it at a local mock
     /// server in tests.
     pub queue_url: String,
+    /// The least time between two loads written to the receiver, whichever method sent them
+    /// ([`Session::play_track`], [`Session::play_tracks`], [`Session::load_prepared`]). A load
+    /// that arrives sooner waits inside the session, without holding up other commands, and
+    /// its [`command_timeout`](Options::command_timeout) starts when that wait first ends.
+    /// Default: zero, no spacing. No least gap has been measured: the probes that measured
+    /// loads kept every command at least 1.5 s from the one before, a pacing chosen by
+    /// Perigee's probe rules, not a limit of the receiver.
+    pub load_spacing: Duration,
 }
 
 impl Default for Options {
     /// Returns the default values: 15 s admission and command timeouts, a ping every 5 s with
-    /// a 15 s pong timeout, and the queue service the official clients use.
+    /// a 15 s pong timeout, the queue service the official clients use, and no load spacing.
     fn default() -> Options {
         let s = Duration::from_secs;
-        Options { admission_timeout: s(15), command_timeout: s(15), ping_interval: s(5), ping_timeout: s(15), queue_url: "https://connectqueue.tidal.com/v1/queues".into() }
+        Options { admission_timeout: s(15), command_timeout: s(15), ping_interval: s(5), ping_timeout: s(15), queue_url: "https://connectqueue.tidal.com/v1/queues".into(), load_spacing: Duration::ZERO }
     }
 }
 
 impl Options {
-    /// Every duration nonzero and usable as an offset from now; `queue_url` an http(s) URL.
+    /// Every timeout nonzero; every duration, and `load_spacing` plus `command_timeout`, usable
+    /// as an offset from now; `queue_url` an http(s) URL.
     fn valid(&self) -> bool {
         let now = Instant::now();
         [self.admission_timeout, self.command_timeout, self.ping_interval, self.ping_timeout].into_iter().all(|d| !d.is_zero() && now.checked_add(d).is_some())
+            && self.load_spacing.checked_add(self.command_timeout).is_some_and(|d| now.checked_add(d).is_some())
             && reqwest::Url::parse(&self.queue_url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
     }
 }
@@ -333,6 +344,7 @@ type Reply = oneshot::Sender<Result<Outcome, Error>>;
 ///
 /// * `frame`: the command as JSON, serialised by its caller, so the task does no work between
 ///   the last check and the write.
+/// * `load`: a `loadCloudQueue`, subject to `load_spacing`.
 /// * `targets`: none means a result 0 is `Acknowledged` at once.
 /// * `barrier`: written only behind a pong. The task writes a Ping carrying 8 bytes, random per
 ///   ping, and holds the job until it reads a Pong carrying them, or those of a job held after
@@ -344,7 +356,7 @@ type Reply = oneshot::Sender<Result<Outcome, Error>>;
 ///   `load_prepared`); `None` for the released commands.
 /// * `deadline`: the command's one deadline. The caller's value is a placeholder: the task sets
 ///   it when it picks the job up.
-struct Job { id: u64, frame: String, targets: Vec<Target>, barrier: bool, guard: Option<Guard>, cancel: Option<Cancel>, deadline: Instant, reply: Reply }
+struct Job { id: u64, frame: String, load: bool, targets: Vec<Target>, barrier: bool, guard: Option<Guard>, cancel: Option<Cancel>, deadline: Instant, reply: Reply }
 
 impl Job {
     /// Settles a job that was never written and never will be: `why` for a call that promises
@@ -508,7 +520,8 @@ impl Session {
     /// # Errors
     ///
     /// * [`Error::InvalidArgument`], before connecting, if `user_id` is empty or not all ASCII
-    ///   digits, if any duration in `options` is zero or too large to add to the current time,
+    ///   digits, if any timeout in `options` is zero, if any duration (or `load_spacing` plus
+    ///   `command_timeout`) is too large to add to the current time,
     ///   or if [`Options::queue_url`] is not an `http` or `https` URL.
     /// * [`Error::Tls`] if the TCP connection or TLS handshake fails or times out.
     /// * [`Error::PinMismatch`] if the receiver's certificate is not `pin`. The user id was
@@ -555,7 +568,7 @@ impl Session {
         let (tx, rx) = watch::channel(state);
         let (requests, inbox) = mpsc::channel(16);
         // Built before the spawn: a task dropped before its first poll still publishes `Closed`.
-        let end = Ending { state: tx, pending: Tracker::default(), held: Vec::new() };
+        let end = Ending { state: tx, pending: Tracker::default(), held: Vec::new(), deferred: Vec::new(), last_load: None, spacing: options.load_spacing };
         let queue_url = options.queue_url.clone();
         let task = tokio::spawn(run(ws, end, inbox, options));
         Ok(Session { joined, session_id, queue_url, state: rx, requests, task })
@@ -826,7 +839,9 @@ impl Session {
     ///
     /// Each HTTP request to the queue service is bounded by 15 seconds, on top of
     /// [`Options::command_timeout`] for the receiver's answer. Nothing is retried, and
-    /// redirects are not followed.
+    /// redirects are not followed. With [`Options::load_spacing`] set, the load may first wait
+    /// its turn. If its time runs out while it waits, the outcome is [`Outcome::Unconfirmed`]
+    /// and the load was not sent.
     ///
     /// # Errors
     ///
@@ -875,7 +890,9 @@ impl Session {
     /// the access token, audio quality and time bounds), with a queue of every track in
     /// `tracks`, in order. `start` chooses the track playback starts at and the position within
     /// it; [`Start::default()`] is the first track from its beginning. Repeat and shuffle are
-    /// sent off.
+    /// sent off. With [`Options::load_spacing`] set, the load may first wait its turn. If its
+    /// time runs out while it waits, the outcome is [`Outcome::Unconfirmed`] and the load was
+    /// not sent.
     ///
     /// The [`LoadReceipt`] names the queue and its entries. The receiver reports the entry it
     /// is playing in [`Media::item_id`](crate::Media::item_id);
@@ -1058,7 +1075,8 @@ impl Session {
         if self.closed() { return Err(Error::Closed); }
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (reply, outcome) = oneshot::channel();
-        let job = Job { id, frame: make(id).to_json(), targets, barrier, guard, cancel, deadline: Instant::now(), reply };
+        let command = make(id);
+        let job = Job { id, load: matches!(command, Command::LoadCloudQueue { .. }), frame: command.to_json(), targets, barrier, guard, cancel, deadline: Instant::now(), reply };
         self.requests.send(Request::Command(Box::new(job))).await.map_err(|_| Error::Closed)?;
         outcome.await.unwrap_or(Err(Error::Closed))
     }
@@ -1126,21 +1144,29 @@ async fn write(ws: &mut Ws, message: Message, deadline: Instant, keepalive: Opti
     Some(if keepalive.is_some_and(|k| Instant::now() >= k) { CloseReason::PingTimeout } else { CloseReason::Transport })
 }
 
-/// The task's state that outlives a single pass of its loop: the mirror, the commands written
-/// and awaiting a result (`pending`), and the jobs held behind a ping, in the order their pings
-/// were written (`held`). Its gate methods are pure: each is given the time it runs at.
+/// The task's state that outlives a single pass of its loop: the mirror; the commands written
+/// and awaiting a result (`pending`); the jobs held behind a ping, in the order their pings
+/// were written (`held`); the loads waiting for `spacing` to pass since the latest load write
+/// was begun (`deferred`, each with the time its wait ends; `last_load`). Its gate methods are
+/// pure: each is given the time it runs at.
 ///
 /// It also carries the task's terminal duties, run exactly once: from `end` on a normal exit,
 /// or from `Drop` when the task is aborted (by `detach`) or otherwise dropped. It lives as long
 /// as the task, so the watch sender drops when the task ends.
-struct Ending { state: watch::Sender<State>, pending: Tracker, held: Vec<([u8; 8], Job)> }
+struct Ending { state: watch::Sender<State>, pending: Tracker, held: Vec<([u8; 8], Job)>, deferred: Vec<(Instant, Job)>, last_load: Option<Instant>, spacing: Duration }
 
 impl Ending {
-    /// A job the task has picked up: out of time already, it lapses; a barrier job gets a ping
-    /// and is held; any other goes straight to `release`. Returns the frame to write now, if
-    /// any, and the deadline of that write.
+    /// When `job` may be written, if not yet at `now`: only a load waits, until `spacing` after
+    /// the latest load write was begun.
+    fn spaced(&self, job: &Job, now: Instant) -> Option<Instant> { self.last_load.filter(|_| job.load).map(|t| t + self.spacing).filter(|at| *at > now) }
+
+    /// A job the task has picked up, or a load whose spacing wait is over: out of time already,
+    /// it lapses; a load inside the spacing waits (again); a barrier job gets a ping and is
+    /// held; any other goes straight to `release`. Returns the frame to write now, if any, and
+    /// the deadline of that write.
     fn admit(&mut self, job: Job, now: Instant) -> Option<(Message, Instant)> {
         if now >= job.deadline { job.lapse(Error::Cancelled); return None }
+        if let Some(at) = self.spaced(&job, now) { self.deferred.push((at, job)); return None }
         if !job.barrier { return self.release(job, now) }
         let (payload, deadline) = (fresh(), job.deadline);
         self.held.push((payload, job));
@@ -1148,26 +1174,42 @@ impl Ending {
     }
 
     /// The last stop before the write, in this order: the deadline (a write is never begun
-    /// late), the guard against the mirror as it is now, the cancel flag (a new call whose
+    /// late); the spacing again (another load may have been written since this one was
+    /// admitted: it goes back to wait, keeping its deadline, and a guarded one will get a new
+    /// ping); the guard against the mirror as it is now; the cancel flag (a new call whose
     /// caller dropped it counts as cancelled). A job that passes is registered and its frame
-    /// returned; one that does not is answered, and nothing of it is written.
+    /// returned; one that does not is answered or deferred, and nothing of it is written.
     fn release(&mut self, job: Job, now: Instant) -> Option<(Message, Instant)> {
         if now >= job.deadline { job.lapse(Error::Cancelled); return None }
+        if let Some(at) = self.spaced(&job, now) { self.deferred.push((at, job)); return None }
         let refused = if job.guard.as_ref().is_some_and(|g| !g.holds(&self.state.borrow())) { Some(Error::GuardFailed) } else if job.cancel.as_ref().is_some_and(|c| c.is_cancelled() || job.reply.is_closed()) { Some(Error::Cancelled) } else { None };
         if let Some(why) = refused { let _ = job.reply.send(Err(why)); return None }
+        if job.load { self.last_load = Some(now); }
         self.pending.insert(job.id, job.targets, job.deadline, job.reply);
         Some((Message::text(job.frame), job.deadline))
     }
 
-    /// When the task must next look at the clock: the earliest deadline of anything pending or
-    /// held. Held deadlines are in no particular order.
-    fn next_wake(&self) -> Option<Instant> { self.pending.next_deadline().into_iter().chain(self.held.iter().map(|(_, j)| j.deadline)).min() }
+    /// When the task must next look at the clock: the earliest deadline of anything pending,
+    /// held or deferred, or the end of a spacing wait. Neither list is ordered by deadline: a
+    /// load sent back to wait keeps the deadline it had.
+    fn next_wake(&self) -> Option<Instant> {
+        self.pending.next_deadline().into_iter().chain(self.held.iter().map(|(_, j)| j.deadline)).chain(self.deferred.iter().flat_map(|(at, j)| [*at, j.deadline])).min()
+    }
 
-    /// Settles, unwritten, every held job overdue at `now`, wherever it is in the list: its
-    /// ping was not echoed in time.
+    /// Settles, unwritten, every job overdue at `now`, wherever it is: a held one's ping was
+    /// not echoed in time; a deferred one ran out of time waiting for its turn.
     fn expire(&mut self, now: Instant) {
         for (_, job) in self.held.extract_if(.., |(_, j)| now >= j.deadline) { job.lapse(Error::NoBarrier) }
+        for (_, job) in self.deferred.extract_if(.., |(_, j)| now >= j.deadline) { job.lapse(Error::Cancelled) }
     }
+
+    /// A picked-up job's one deadline: `timeout` from now, or for a load that must wait, from
+    /// the end of that wait.
+    fn deadline(&self, job: &Job, now: Instant, timeout: Duration) -> Instant { self.spaced(job, now).unwrap_or(now) + timeout }
+
+    /// Takes out the oldest load whose spacing wait has ended at `now`. One at a time: the
+    /// others stay in `deferred`, where a close finds them.
+    fn due(&mut self, now: Instant) -> Option<Job> { let i = self.deferred.iter().position(|(at, _)| now >= *at)?; Some(self.deferred.remove(i).1) }
 
     /// How many held jobs, from the front, a pong carrying `payload` read at `now` releases.
     /// Overdue jobs are expired first, at that one reading of the clock: the echo of an expired
@@ -1178,7 +1220,7 @@ impl Ending {
 
     /// Publishes `Closed(reason)` unless already closed, settles overdue commands by the rules
     /// and every other pending command `Unconfirmed` (it may have reached the receiver). A job
-    /// still held was never written: a new call's returns `Closed` (overdue or not: its pong
+    /// still held or deferred was never written: a new call's returns `Closed` (overdue or not: its pong
     /// may have been read while an earlier write stalled); a released command's is
     /// `Unconfirmed` if overdue, else its reply is dropped and the caller returns `Closed`.
     fn end(&mut self, reason: CloseReason) {
@@ -1186,7 +1228,7 @@ impl Ending {
         let now = Instant::now();
         self.state.send_if_modified(|s| !matches!(s.connection, Connection::Closed(_)) && { s.connection = Connection::Closed(reason); true });
         self.pending.close(now);
-        for (_, job) in self.held.drain(..) { if now >= job.deadline { job.lapse(Error::Closed) } }
+        for job in self.held.drain(..).map(|(_, j)| j).chain(self.deferred.drain(..).map(|(_, j)| j)) { if now >= job.deadline { job.lapse(Error::Closed) } }
     }
 }
 
@@ -1202,7 +1244,9 @@ enum Finish { Handshake, FlushReply, Drop }
 /// answers every ping sent before it. A barrier job goes out behind a ping of its own (`Job`); that ping
 /// does not start the keepalive clock. Every write is bounded by its own deadline (a command's, or
 /// `ping_timeout` for a ping) and by that keepalive deadline: one that does not finish closes the
-/// connection as `PingTimeout` if the keepalive deadline passed, else as `Transport`.
+/// connection as `PingTimeout` if the keepalive deadline passed, else as `Transport`. A load is
+/// written no sooner than `load_spacing` after the one before it; while it waits, the loop keeps
+/// reading, writing other commands, expiring deadlines and sending keepalives.
 async fn run(mut ws: Ws, mut end: Ending, mut requests: mpsc::Receiver<Request>, options: Options) {
     let mut ping = tokio::time::interval_at(Instant::now() + options.ping_interval, options.ping_interval);
     // When the oldest ping still waiting for a pong was sent.
@@ -1242,13 +1286,22 @@ async fn run(mut ws: Ws, mut end: Ending, mut requests: mpsc::Receiver<Request>,
             request = requests.recv() => match request {
                 Some(Request::Command(job)) => {
                     let (mut job, now) = (*job, Instant::now());
-                    job.deadline = now + options.command_timeout;
+                    // From the end of its spacing wait, if it has one.
+                    job.deadline = end.deadline(&job, now, options.command_timeout);
                     // Registered before the write; a failed write leaves it to settle Unconfirmed below.
                     if let Some((message, deadline)) = end.admit(job, now) && let Some(reason) = write(&mut ws, message, deadline, keepalive).await { break (reason, Finish::Drop) }
                 }
                 Some(Request::Detach) | None => break (CloseReason::Detached, Finish::Handshake),
             },
-            _ = tokio::time::sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => { let now = Instant::now(); end.pending.settle(now); end.expire(now); }
+            _ = tokio::time::sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => {
+                let now = Instant::now();
+                end.pending.settle(now);
+                end.expire(now);
+                // One load whose wait is over per pass, so reads and keepalives get their turn: another
+                // still due leaves `next_wake` in the past, and the loop comes straight back. Admitted
+                // at a fresh reading of the clock: its deadline may have passed since `now` was read.
+                if let Some(job) = end.due(now) && let Some((message, deadline)) = end.admit(job, Instant::now()) && let Some(reason) = write(&mut ws, message, deadline, keepalive).await { break (reason, Finish::Drop) }
+            }
             _ = tokio::time::sleep_until(keepalive.unwrap_or_else(Instant::now)), if keepalive.is_some() => break (CloseReason::PingTimeout, Finish::Drop),
             _ = ping.tick() => {
                 // No later than `ping_timeout` from now: the keepalive deadline is the ping's own.
@@ -1470,7 +1523,7 @@ mod tests {
     /// A job with no targets, and its reply.
     fn job(id: u64, command: Command, barrier: bool, guard: Option<Guard>, cancel: Option<Cancel>, deadline: Instant) -> (Job, oneshot::Receiver<Result<Outcome, Error>>) {
         let (reply, rx) = oneshot::channel();
-        (Job { id, frame: command.to_json(), targets: vec![], barrier, guard, cancel, deadline, reply }, rx)
+        (Job { id, load: matches!(command, Command::LoadCloudQueue { .. }), frame: command.to_json(), targets: vec![], barrier, guard, cancel, deadline, reply }, rx)
     }
 
     fn pause(id: u64) -> Command { Command::Pause { request_id: id } }
