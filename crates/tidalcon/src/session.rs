@@ -1419,9 +1419,10 @@ mod tests {
         // The flag set after the job's pong was matched and before the write: read at the release.
         let late = Cancel::default();
         let (j, mut rx) = job(5, pause(5), true, guard("q"), Some(late.clone()), t0 + D);
-        assert!(matches!(e.admit(j, t0), Some((Message::Ping(_), _))));
+        let Some((Message::Ping(payload), _)) = e.admit(j, t0) else { panic!("a ping") };
         assert!(waiting(&mut rx));
-        let (_, j) = e.held.remove(0); // its pong has been matched
+        assert_eq!(e.answered_by(&payload, t0), 1, "its pong is matched");
+        let (_, j) = e.held.remove(0);
         late.cancel();
         assert!(e.release(j, t0).is_none());
         assert_eq!(rx.try_recv(), Ok(Err(Error::Cancelled)));
