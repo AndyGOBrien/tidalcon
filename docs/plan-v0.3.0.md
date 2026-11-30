@@ -2203,7 +2203,7 @@ revision; **not re-reviewed**.
 | `load_spacing` promised in Task 1, implemented in Task 4 | The field moved to Task 4 |
 | Doc wording: "closes most of the gap", "took over", "does not echo", scope of "nothing was written"; released docs made false | Task 5's wording rules and Step 3 |
 
- END
+
 
 Declined in the first round, with reasons: strict first-come order between waiting and newly
 arrived loads (stated as not guaranteed). Building the frame before the last check was declined
