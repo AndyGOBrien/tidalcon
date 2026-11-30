@@ -378,9 +378,11 @@ Three rules follow from this design:
 arrives. `Confirmed` is result 0 and a matching device report read after the command was
 registered and before its own result; result 0 without one is `Acknowledged` at once. In trials on
 one receiver (a WiiM, 2026-11-28: 8 commands, paused and playing) no device report arrived within
-15 s of these commands, though the change applied, so expect `Acknowledged` there. `state().device`
-shows the last level the receiver *reported*; a command does not update it. To display the level
-you set, remember it until the next report or attach.
+15 s of these commands, though the change applied, so expect `Acknowledged` there. On result 0 with no
+such report, the library writes the value you sent into `state().device` before the call returns,
+so the mirror shows what was set. That records the receiver's acceptance, not a reading of its
+output; a later report replaces it. Nothing is written on any other outcome, or if the receiver
+never reported a device status.
 
 **Pausing when already paused, or playing when idle.** When the receiver answers result 0 and sends
 no player report, the call waits the full command timeout and returns `Acknowledged`. That is what
