@@ -6,7 +6,7 @@
 
 **Goal:** let a consumer create a TIDAL queue without loading it, load it later, and send a
 load, pause or seek only if the receiver is still where the consumer last saw it, with an error
-that always means "nothing was written".
+that always means "the command was not sent to the receiver".
 
 **Architecture:** the session's socket task stops registering a command the moment it arrives.
 Every command becomes a `Job` that passes up to three gates before its write: a spacing wait
@@ -240,7 +240,7 @@ In `crates/tidalcon/src/lib.rs`, change the derive line of `Error` and add three
     /// sent.
     #[error("the receiver was not where the command expected")] GuardFailed,
     /// The receiver did not echo the ping a guarded command waits behind, within
-    /// [`Options::command_timeout`]. Nothing was sent. A receiver that never echoes can never
+    /// [`Options::command_timeout`]. The command was not sent. A receiver that never echoes can never
     /// take a guarded command.
     #[error("the receiver did not answer the ordering check")] NoBarrier,
     /// The command was taken back before it was written: its [`Cancel`] flag was set when its
@@ -253,9 +253,9 @@ In `crates/tidalcon/src/lib.rs`, change the derive line of `Error` and add three
 Add three rows to the table in `Error`'s doc comment, after the `Cloud` row:
 
 ```rust
-/// | `GuardFailed` | [`Session::load_prepared`], [`Session::send_if`] | the receiver had moved on; nothing was sent |
-/// | `NoBarrier` | [`Session::load_prepared`], [`Session::send_if`] | the receiver did not echo the ping; nothing was sent |
-/// | `Cancelled` | [`Session::load_prepared`], [`Session::send_if`] | the [`Cancel`] flag was set, or time ran out before the write; nothing was sent |
+/// | `GuardFailed` | [`Session::load_prepared`], [`Session::send_if`] | the receiver's latest report did not satisfy the guard; the command was not sent |
+/// | `NoBarrier` | [`Session::load_prepared`], [`Session::send_if`] | the receiver did not echo the ping; the command was not sent |
+/// | `Cancelled` | [`Session::load_prepared`], [`Session::send_if`] | the [`Cancel`] flag was set, or time ran out before the write; the command was not sent |
 ```
 
 Change the re-export line:
@@ -571,8 +571,8 @@ required-features = ["sim"]
 Create `crates/tidalcon/tests/guarded.rs`:
 
 ```rust
-//! The calls whose error means "nothing was written": `send_if`, `prepare_tracks` and
-//! `load_prepared`, against the simulator on loopback (every wait bounded by 5 s).
+//! `prepare_tracks`, and the two calls whose error means the command was not sent to the
+//! receiver (`send_if`, `load_prepared`), against the simulator on loopback (every wait bounded by 5 s).
 
 use serde_json::{Value, json};
 use std::future::Future;
@@ -771,7 +771,7 @@ type Reply = oneshot::Sender<Result<Outcome, Error>>;
 ///   count for the command, and the mirror the guard is compared with includes it. Each payload
 ///   is fresh, so a Pong for an earlier ping cannot match; a chance match is about 1 in 2^64.
 /// * `guard`: what the mirror must show at the write.
-/// * `cancel`: `Some` for the calls whose error promises that nothing was written (`send_if`,
+/// * `cancel`: `Some` for the calls whose error promises that the command was not sent (`send_if`,
 ///   `load_prepared`); `None` for the released commands.
 /// * `deadline`: the command's one deadline. The caller's value is a placeholder: the task sets
 ///   it when it picks the job up.
@@ -1597,7 +1597,8 @@ async fn a_pause_is_serviced_while_a_load_waits_for_its_spacing() {
 /// The one that was written keeps its receipt.
 #[tokio::test]
 async fn a_load_waiting_for_its_spacing_when_the_connection_closes_is_an_error() {
-    let (_q, sim, s) = with_queue(spaced()).await;
+    // A spacing the test never reaches: the second load cannot have been written at the close.
+    let (_q, sim, s) = with_queue(Options { load_spacing: Duration::from_secs(60), ..spaced() }).await;
     let prepared = bounded(s.prepare_tracks(&account(), &tracks())).await.unwrap();
     let (account, cancel) = (account(), Cancel::default());
     let closer = async { seen(&sim, 1).await; sim.drop_connections(); };
@@ -1655,7 +1656,8 @@ In `crates/tidalcon/src/session.rs`, add the field after `queue_url` and set it 
     /// that arrives sooner waits inside the session, without holding up other commands, and
     /// its [`command_timeout`](Options::command_timeout) starts when that wait first ends.
     /// Default: zero, no spacing. No least gap has been measured: the probes that measured
-    /// loads kept every command at least 1.5 s from the one before.
+    /// loads kept every command at least 1.5 s from the one before, a pacing chosen by
+    /// Perigee's probe rules, not a limit of the receiver.
     pub load_spacing: Duration,
 ```
 
@@ -1882,8 +1884,9 @@ hide a line from the gate. If a line cannot be reached at all, it is dead: repor
 - [ ] **Step 2: Bump the version**
 
 `Cargo.toml`: `version = "0.2.1"` becomes `version = "0.3.0"`. `README.md` line 66:
-`tag = "v0.2.1"` becomes `tag = "v0.3.0"` (the tag is created at release, by the owner; until
-then the line names the release this branch becomes). Then refresh the lock file:
+`tag = "v0.2.1"` becomes `tag = "v0.3.0"` (the tag is created at release, by the owner). Add
+above that line in the README: "`v0.3.0` is the upcoming release; until it is tagged, pin
+`v0.2.1`." The owner removes the sentence when tagging. Then refresh the lock file:
 
 Run: `/home/andyo/.local/bin/run-limited env CARGO_BUILD_JOBS=4 cargo check -j 4 --all-features`
 Expected: `Cargo.lock` shows `tidalcon` at `0.3.0` and no other change (`git diff Cargo.lock`).
@@ -2022,7 +2025,9 @@ impl Session {
   Simulator: unchanged.
 - Not tested end to end, only as rules on the gate methods: a write that stalls past a later
   job's deadline inside one pong's batch or one timer pass; a pong and a deadline becoming
-  ready in the same instant. Not guaranteed: strict first-come order between a load waiting
+  ready in the same instant; a failed write, to check that the jobs behind it are still
+  owned by the close (`held` or `deferred`) and answer `Closed`. The pause-during-spacing test
+  relies on a pause settling within a one second spacing. Not guaranteed: strict first-come order between a load waiting
   for spacing and one picked up as the slot opens.
 ````
 
@@ -2225,6 +2230,7 @@ then and accepted in the second round, as D15.
 | `is_cancelled()` said to tell the causes apart | Only a clear flag proves anything; reworded |
 | Released docs on closing and on "an error, and no ids" | Task 5 Step 3, two more rows; four more guide and README places |
 
-Not done: the pause-during-spacing and close-during-spacing tests still rely on a real one
-second window, and no test fails a write to check which list owns the jobs behind it. Both are
-listed in the spec addendum's "not tested end to end".
+Not done: the pause-during-spacing test still relies on a pause settling inside a real one
+second window (the close test now uses a 60 s spacing), and no test fails a write to check
+which list owns the jobs behind it. Both are listed in the spec addendum's "not tested end to
+end".
