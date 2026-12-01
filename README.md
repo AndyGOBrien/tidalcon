@@ -64,8 +64,6 @@ async fn main() -> Result<(), tidalcon::Error> {
 
 The crate is not on crates.io. Depend on a release tag of the git repository, and add Tokio:
 
-`v0.3.0` is the upcoming release; until it is tagged, pin `v0.2.1`.
-
 ```toml
 [dependencies]
 tidalcon = { git = "https://github.com/AndyGOBrien/tidalcon", tag = "v0.3.0" }
