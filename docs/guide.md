@@ -37,7 +37,7 @@ Three parties are involved:
        |-- commands (local network) ->|                            |
        |<- state reports -------------|                            |
        |                             |-- fetches queue and audio ->|
-       |-- creates a queue (play_track only) --------------------->|
+       |-- creates a queue (play_track, play_tracks, prepare_tracks) >|
 ```
 
 - A **receiver** is a device that plays TIDAL by itself: a network streamer, a speaker, an AV
@@ -51,8 +51,8 @@ Three parties are involved:
 Audio never passes through the controller. If your program exits, the music keeps playing.
 
 Everything between controller and receiver happens on the local network, over an encrypted
-WebSocket. The only time this library contacts TIDAL is when you ask it to start a new track
-([section 9](#9-starting-a-track)).
+WebSocket. The only time this library contacts TIDAL is when you ask it to create a queue:
+`play_track`, `play_tracks` and `prepare_tracks` ([section 9](#9-starting-a-track)).
 
 ## 2. Before you start
 
@@ -338,6 +338,8 @@ can briefly still belong to the previous track.
 | `set_mute(mute)` | sets the device's mute flag | `Confirmed`; `Acknowledged` on the receiver measured |
 | `play_track(account, track)` | starts a new track ([section 9](#9-starting-a-track)) | `Confirmed` |
 | `play_tracks(account, tracks, start)` | starts a list of tracks; returns a `LoadReceipt` ([section 9](#9-starting-a-track)) | `Confirmed` |
+| `prepare_tracks(account, tracks)` then `load_prepared(account, &prepared, start, guard, &cancel)` | the two halves of `play_tracks`: create now, load later, optionally only while the receiver still reports a given queue ([section 11](#11-sharing-a-receiver-with-the-official-apps)) | `Confirmed` |
+| `send_if(&guard, Guarded::Pause or Guarded::Seek(position), &cancel)` | a pause or seek sent only while the receiver still reports a given queue or entry | as `pause` or `seek` |
 
 ### Outcomes
 
@@ -396,9 +398,11 @@ the command could be sent.
 Two details of timing:
 
 - The command timeout starts when the session picks the command up to send it. Time spent
-  queued behind other commands is not counted.
+  queued behind other commands is not counted, nor is a load's first wait for
+  `Options::load_spacing`.
 - Dropping a command's future (for example with `tokio::time::timeout` or `select!`) does not
-  take the command back. It may still be sent and take effect.
+  take the command back. It may still be sent and take effect. The exceptions are `send_if`
+  and `load_prepared`: dropping one of those before its write takes it back.
 
 ### Volume
 
@@ -560,7 +564,9 @@ A session can also end without you asking. `State::connection` then becomes
 When that happens:
 
 - commands that were already sent settle, normally as `Ok(Outcome::Unconfirmed)`;
-- commands not yet sent, and every later command, return `Err(Error::Closed)`;
+- commands not yet sent, and every later command, return `Err(Error::Closed)` (a `pause`, or
+  with `load_spacing` a `play_track` or `play_tracks`, that was already out of time settles
+  `Ok(Outcome::Unconfirmed)`);
 - `state().changed()` returns an error, and the last state stays readable.
 
 **There is no automatic reconnect.** If you want one, attach again, and wait between attempts:
@@ -626,6 +632,57 @@ every controller connection at the moment a pause took effect. It did not happen
 your application so that a closed session is an ordinary event
 ([section 10](#10-leaving-and-losing-the-connection)).
 
+### Acting only if the receiver is still where you saw it
+
+Another controller can replace the queue between the moment you decide on a command and the
+moment the receiver reads it. A guarded command checks first:
+
+```rust,no_run
+use tidalcon::{Account, Cancel, Error, Guard, Guarded, Session, Start, Track};
+
+async fn swap_queue(session: &Session, account: &Account, next_up: &[Track], mine: &str) -> Result<(), Error> {
+    // Create the new queue ahead of time. The receiver is not told.
+    let prepared = session.prepare_tracks(account, next_up).await?;
+    // Load it, but only while the receiver still reports my queue.
+    let guard = Guard { queue_id: mine.to_owned(), item_id: None };
+    let cancel = Cancel::default();
+    match session.load_prepared(account, &prepared, Start::default(), Some(&guard), &cancel).await {
+        Ok(receipt) => println!("a load was written: {:?}", receipt.outcome),
+        Err(Error::GuardFailed) => println!("the receiver is not reporting my queue; not sent"),
+        Err(Error::NoBarrier) => println!("no echo to the ping this time; not sent"),
+        Err(e) => return Err(e),
+    }
+    // The same for a pause or a seek.
+    let _ = session.send_if(&guard, Guarded::Pause, &cancel).await;
+    Ok(())
+}
+```
+
+- **An error means the command was not sent.** `Ok`, with any outcome, means a write was begun
+  and the command may have arrived. (A ping may have been sent either way; it changes nothing.)
+- **How the check works.** The session sends a ping, waits for its echo, and by then has read
+  everything the receiver reported before it. It compares the guard with that state and writes
+  at once. It checks the latest queue and entry reports the receiver sent before the pong; the
+  receiver can move afterwards. How often that happens has not been measured.
+- **`Guard::item_id`** narrows the check to one entry: use it for a seek, which is meant for a
+  particular track.
+- **`Cancel`** takes a command back until the moment of the write. Keep a clone, call
+  `cancel()` when the command is no longer wanted, and still await the call: it returns
+  `Err(Cancelled)` when its turn comes, unless a failed guard, a missing echo or a closed
+  connection answers first. Cancelling does not end the wait early. Dropping the call instead
+  also takes it back, but tells you nothing. `Cancelled` with your flag still clear means the
+  session gave the command up because its time ran out before its turn. (A set flag proves
+  nothing: another holder may have set it afterwards.)
+- **A receiver that never echoes pings** gives `Err(NoBarrier)` after the command timeout,
+  every time. If you see that, load without a guard (`None`). `send_if` has no unguarded form:
+  use `seek`. `pause` cannot reach such a receiver at all. None is known.
+- **A failed attempt uses nothing up.** The same `PreparedQueue` can be loaded again, with a
+  newer token if you have one.
+- **`Options::load_spacing`** keeps loads apart: a load issued too soon after another waits
+  inside the session while everything else carries on. It is zero unless you set it.
+
+All of this has run against the simulator only.
+
 ## 12. Error reference
 
 Every fallible function returns `tidalcon::Error`. The messages are fixed text with no ids,
@@ -643,8 +700,11 @@ always include a wildcard arm when matching.
 | `SessionError` | `attach` | The receiver refused the admission | Check the user id. |
 | `SessionEnded` | `attach` | The receiver ended the session during admission | Attach again. |
 | `Closed` | `attach`, all commands | The connection closed during admission, or the session had already ended | Attach again. |
-| `InvalidArgument` | `Pin::from_str`, `discover`, `attach`, `seek`, `set_volume`, `play_track` | An argument was refused before anything was sent | Fix the argument; each function documents its rules. |
-| `Cloud { status }` | `play_track` | TIDAL's queue service failed | `Some(401)`: the token is expired or invalid. `None`: no connection, a timeout, an unreadable reply, or a request that could not be built (nothing was sent). |
+| `InvalidArgument` | `Pin::from_str`, `discover`, `attach`, `seek`, `set_volume`, `play_track`, `prepare_tracks`, `load_prepared`, `send_if` | An argument was refused before anything was sent | Fix the argument; each function documents its rules. |
+| `Cloud { status }` | `play_track`, `play_tracks`, `prepare_tracks` | TIDAL's queue service failed | `Some(401)`: the token is expired or invalid. `None`: no connection, a timeout, an unreadable reply, or a request that could not be built (nothing was sent). |
+| `GuardFailed` | `load_prepared`, `send_if` | The receiver was not reporting the guard's queue or entry, or had reported no queue | Read the state. The command was not sent. |
+| `NoBarrier` | `load_prepared`, `send_if` | The receiver did not echo the ping within the command timeout | Try again; if it never echoes, load unguarded. The command was not sent. |
+| `Cancelled` | `load_prepared`, `send_if` | The `Cancel` flag was set when the command's turn came, or the session gave it up because its time ran out first (a flag still clear means the latter) | Nothing, or try again if it is still wanted. The command was not sent. |
 
 Two things are *not* reported as errors:
 
@@ -793,14 +853,14 @@ agrees with that document. It does not show that your code works with every real
   | --- | --- | --- |
   | nothing | the receiver | `enroll` (TLS handshake only) |
   | user id | the receiver, after the pin check | `attach` |
-  | access token | TIDAL's queue service, and the receiver | `play_track` and `play_tracks` only |
+  | access token | TIDAL's queue service, and the receiver | `play_track`, `play_tracks`, `prepare_tracks` (to the queue service); `play_track`, `play_tracks`, `load_prepared` (to the receiver) |
   | refresh token | nobody | never |
 
 - **This crate's own output is redacted.** `Debug` and `Display` of its types and errors leave
   out user ids, session ids and access tokens.
 - **One dependency is not.** `tungstenite` logs complete WebSocket frames at `TRACE` and close
   frames at `DEBUG` through the `log` crate. Those frames contain the user id and, for
-  `play_track` and `play_tracks`, the access token. **Do not enable `TRACE` or `DEBUG` for the `tungstenite` and
+  every load (`play_track`, `play_tracks`, `load_prepared`), the access token. **Do not enable `TRACE` or `DEBUG` for the `tungstenite` and
   `tokio_tungstenite` log targets** in a build that handles real sessions.
 - **Receiver text is untrusted.** Names, titles and model strings come from the network. Escape
   them before writing to a terminal or embedding them in HTML.
@@ -836,7 +896,8 @@ waiting; `play` on a paused receiver `Confirmed`; `play_track` onto a receiver p
 `Acknowledged` after the full timeout. The earlier eight volume and mute commands (section 25)
 were sent by an instrumented scratch build, not by this library as released.
 
-**Tested only against the simulator:** `play_tracks` as released, every failure path (including
+**Tested only against the simulator:** `play_tracks` as released, `prepare_tracks`,
+`load_prepared`, `send_if`, load spacing, every failure path (including
 any nonzero result code reaching this library), two barrier pings back to back, and the aws-lc-rs
 crypto provider. The messages these commands
 send follow captures of the official apps controlling the same receiver model

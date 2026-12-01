@@ -340,3 +340,82 @@ impl Session { pub async fn play_tracks(&self, account: &Account, tracks: &[Trac
 - Simulator: `loadCloudQueue` starts at the load's `position`. Entry changes are driven by the
   test with `SimReceiver::broadcast`; the queue service is a mock HTTP server, as before.
 
+
+## Addendum 2026-11-30: prepared queues and guarded commands, v0.3.0
+
+Built for Perigee's queue-edit design (its `docs/design/connect-queue-edits.md`, revision 6,
+§1.6 and §1.7). Nothing new was measured: no wire message is added, and no guarded command has
+been sent to a real receiver.
+
+```rust
+pub struct PreparedQueue { /* private */ }                 // queue_id(), entry_ids()
+pub struct Guard { pub queue_id: String, pub item_id: Option<String> }
+pub enum Guarded { Pause, Seek(Duration) }
+pub struct Cancel(/* Arc<AtomicBool> */);                  // Clone, Default, From<Arc<AtomicBool>>; cancel(), is_cancelled()
+impl Session {
+    pub async fn prepare_tracks(&self, account: &Account, tracks: &[Track]) -> Result<PreparedQueue, Error>;
+    pub async fn load_prepared(&self, account: &Account, prepared: &PreparedQueue, start: Start,
+                               guard: Option<&Guard>, cancel: &Cancel) -> Result<LoadReceipt, Error>;
+    pub async fn send_if(&self, guard: &Guard, command: Guarded, cancel: &Cancel) -> Result<Outcome, Error>;
+}
+// Error: GuardFailed, NoBarrier, Cancelled; PartialEq + Eq.
+// Options: load_spacing: Duration, default zero.
+```
+
+- **Contract of `load_prepared` and `send_if`.** `Err`: the command was not handed to a write
+  (a barrier ping may have been written). `Ok`: a write was begun; a failed or interrupted
+  write is `Unconfirmed`.
+- **`prepare_tracks`** is steps 1 and 2 of the 2026-11-11 addendum with the 2026-11-28 listing
+  check, and sends nothing to the receiver. The `PreparedQueue` is immutable and remembers the
+  queue service it was created at. It is not consumed by a load, and the load carries the token
+  given to the load.
+- **`play_tracks`** checks its start (index and position) first, then is `prepare_tracks`
+  followed by an unguarded load. **`play_track`** is `play_tracks` of one track. Neither
+  changed in what it sends, validates or returns. They remain released commands: no flag, and
+  dropping their future takes nothing back.
+- **The path to the write**, in the socket task. Every command is a job with one deadline:
+  `command_timeout` from when the task picks it up, or for a load from the end of its first
+  spacing wait.
+  1. *Spacing* (loads only): a load waits until `load_spacing` after the latest load write was
+     begun, whatever that load's answer.
+  2. *Barrier* (guarded commands and `pause`): a Ping with 8 fresh random bytes; the job is
+     held until a Pong carrying them, or those of a job held after it, is read. Jobs already
+     overdue when a Pong is read are expired before it is matched.
+  3. *Release*, in this order: the deadline; the spacing again (a load goes back to 1, keeping
+     its deadline; a guarded one then gets a new ping); the guard against the mirror; the
+     cancel flag, or for the two new calls a dropped future. Then the job is registered and
+     written.
+- **The guard** holds when the mirror's queue id equals `queue_id` and, if `item_id` is given,
+  the mirror's current entry equals it. No queue in the mirror fails it. It is a check of
+  ordered observations, not an atomic compare: the race at the receiver remains, unmeasured.
+- **A job that is never written:**
+
+  | Why | `send_if`, `load_prepared` | A released command (`pause`, `play_track`, `play_tracks`) |
+  |---|---|---|
+  | No matching Pong by the deadline | `Err(NoBarrier)` | `Ok(Unconfirmed)`, as released |
+  | Out of time otherwise: in a spacing wait, or its turn came after its deadline | `Err(Cancelled)` | `Ok(Unconfirmed)` |
+  | Guard does not hold | `Err(GuardFailed)` | not applicable |
+  | Flag set, or the call's future dropped, at the release | `Err(Cancelled)` | not applicable |
+  | Connection closed first | `Err(Closed)`, overdue or not | `Ok(Unconfirmed)` if overdue, else `Err(Closed)`, as released |
+
+- **The cancel flag** is read once, at the release. Setting it does not end a wait early, and
+  an earlier refusal (guard, missing echo, close) is the answer if it comes first. A session
+  that gives a command up at its deadline also answers `Cancelled`, without setting the flag.
+- **Deadlines are not ordered.** A load sent back to its spacing wait keeps its deadline and can
+  end up held behind a newer job. The task wakes at the earliest of every pending, held and
+  deferred deadline and every spacing end, and expiry examines every job.
+- While a load waits, the task keeps reading, writing other commands, expiring deadlines and
+  sending keepalives. A keepalive ping sent while a job is held carries the latest held payload,
+  as before.
+- **Source-breaking:** `Options` gained a public field.
+- Tests: `tests/guarded.rs` and the gate tests in `session.rs` (`the_release_refuses_…`,
+  `admission_holds_…`, `a_job_out_of_time_…`, `the_close_answers_…`,
+  `a_load_inside_the_spacing_waits_…`, `a_respaced_load_expires_at_its_own_deadline_…`,
+  `a_respaced_load_reads_its_guard_after_the_wait`, `a_load_out_of_time_in_its_spacing_wait_lapses`).
+  Simulator: unchanged.
+- Not tested end to end, only as rules on the gate methods: a write that stalls past a later
+  job's deadline inside one pong's batch or one timer pass; a pong and a deadline becoming
+  ready in the same instant; a failed write, to check that the jobs behind it are still
+  owned by the close (`held` or `deferred`) and answer `Closed`. The pause-during-spacing test
+  relies on a pause settling within a one second spacing. Not guaranteed: strict first-come order between a load waiting
+  for spacing and one picked up as the slot opens.

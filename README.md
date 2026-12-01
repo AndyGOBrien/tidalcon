@@ -45,6 +45,9 @@ async fn main() -> Result<(), tidalcon::Error> {
 - **Control** playback: `play`, `pause`, `seek`, `next`, `previous`, `set_volume`, `set_mute`.
 - **Start a track** by TIDAL track id (`play_track`), or **a list of tracks** the receiver then
   plays through by itself (`play_tracks`), and learn which one it is on.
+- **Act only if the receiver is still where you saw it**: create a queue ahead of time
+  (`prepare_tracks`), and load, pause or seek only while the receiver still reports your queue
+  (`load_prepared`, `send_if`). Simulator-tested only.
 - **Test without hardware**: a simulated receiver for your own test suite (feature `sim`).
 
 ## Documentation
@@ -63,7 +66,7 @@ The crate is not on crates.io. Depend on a release tag of the git repository, an
 
 ```toml
 [dependencies]
-tidalcon = { git = "https://github.com/AndyGOBrien/tidalcon", tag = "v0.2.1" }
+tidalcon = { git = "https://github.com/AndyGOBrien/tidalcon", tag = "v0.3.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -110,7 +113,8 @@ Known limits:
   unknown.
 - **Other receiver models are untested.**
 - **Nothing is ever retried.** A command that gets no answer is reported as `Unconfirmed`; it
-  may still have taken effect.
+  may still have taken effect. (An error from `load_prepared` or `send_if` is different: that
+  command was not sent.)
 - **IPv6-only receivers on link-local addresses cannot be reached.**
 - The user id's length is not checked (it must be ASCII digits).
 
@@ -122,8 +126,8 @@ The guide's [section 15](docs/guide.md#15-what-is-verified-and-what-is-not) has 
 ids, access tokens or raw payloads.
 
 The `tungstenite` dependency does log complete frames at `TRACE` (and close frames at `DEBUG`)
-through the `log` crate. Those frames carry the user id and, for `play_track` and
-`play_tracks`, the access token. **Do not enable `TRACE` or `DEBUG` for the `tungstenite` and `tokio_tungstenite` targets
+through the `log` crate. Those frames carry the user id and, for every load (`play_track`,
+`play_tracks`, `load_prepared`), the access token. **Do not enable `TRACE` or `DEBUG` for the `tungstenite` and `tokio_tungstenite` targets
 in builds that handle real sessions.**
 
 `play_track` hands the access token to the receiver, as the official apps do. No refresh token

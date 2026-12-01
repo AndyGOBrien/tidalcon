@@ -8,11 +8,12 @@ use crate::transport::{self, Ws};
 use crate::{Account, Error, Pin, Track, cloud};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::hash_map::RandomState;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -44,8 +45,9 @@ pub struct Options {
     pub admission_timeout: Duration,
     /// How long a command waits for its result and its target state before it settles with
     /// what it has. Default: 15 s. The clock starts when the session's task picks the command
-    /// up to send it, so time spent queued behind other commands is not counted, and a stalled
-    /// network write can delay the answer further.
+    /// up to send it, so time spent queued behind other commands is not counted, nor is a load's
+    /// first wait for [`load_spacing`](Options::load_spacing), and a stalled network write can
+    /// delay the answer further.
     pub command_timeout: Duration,
     /// How often a keepalive ping is sent. Default: 5 s.
     pub ping_interval: Duration,
@@ -56,22 +58,32 @@ pub struct Options {
     /// or `https` URL. Default: the service the official clients use. Point it at a local mock
     /// server in tests.
     pub queue_url: String,
+    /// The least time between two loads written to the receiver, whichever method sent them
+    /// ([`Session::play_track`], [`Session::play_tracks`], [`Session::load_prepared`]). A load
+    /// that arrives sooner waits inside the session, without holding up other commands, and
+    /// its [`command_timeout`](Options::command_timeout) starts when that wait first ends.
+    /// Default: zero, no spacing. No least gap has been measured: the probes that measured
+    /// loads kept every command at least 1.5 s from the one before, a pacing chosen by
+    /// Perigee's probe rules, not a limit of the receiver.
+    pub load_spacing: Duration,
 }
 
 impl Default for Options {
     /// Returns the default values: 15 s admission and command timeouts, a ping every 5 s with
-    /// a 15 s pong timeout, and the queue service the official clients use.
+    /// a 15 s pong timeout, the queue service the official clients use, and no load spacing.
     fn default() -> Options {
         let s = Duration::from_secs;
-        Options { admission_timeout: s(15), command_timeout: s(15), ping_interval: s(5), ping_timeout: s(15), queue_url: "https://connectqueue.tidal.com/v1/queues".into() }
+        Options { admission_timeout: s(15), command_timeout: s(15), ping_interval: s(5), ping_timeout: s(15), queue_url: "https://connectqueue.tidal.com/v1/queues".into(), load_spacing: Duration::ZERO }
     }
 }
 
 impl Options {
-    /// Every duration nonzero and usable as an offset from now; `queue_url` an http(s) URL.
+    /// Every timeout nonzero; every duration, and `load_spacing` plus `command_timeout`, usable
+    /// as an offset from now; `queue_url` an http(s) URL.
     fn valid(&self) -> bool {
         let now = Instant::now();
         [self.admission_timeout, self.command_timeout, self.ping_interval, self.ping_timeout].into_iter().all(|d| !d.is_zero() && now.checked_add(d).is_some())
+            && self.load_spacing.checked_add(self.command_timeout).is_some_and(|d| now.checked_add(d).is_some())
             && reqwest::Url::parse(&self.queue_url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
     }
 }
@@ -95,6 +107,8 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// | [`set_mute`](Session::set_mute) | mute flag as requested, read after the command was registered and **before** its own result |
 /// | [`play_track`](Session::play_track) | the track's entry is current and **then** the player is playing |
 /// | [`play_tracks`](Session::play_tracks) | the start entry is current and **then** the player is playing |
+/// | [`send_if`](Session::send_if) with `Pause` / `Seek` | as `pause` / as `seek` |
+/// | [`load_prepared`](Session::load_prepared) | the start entry is current and **then** the player is playing |
 /// | [`seek`](Session::seek), [`next`](Session::next), [`previous`](Session::previous) | none: never better than `Acknowledged` |
 ///
 /// Only state reported after the command was issued counts; what the mirror already showed
@@ -194,6 +208,106 @@ impl fmt::Debug for LoadReceipt {
     }
 }
 
+/// A queue created at TIDAL's queue service and checked, but not loaded: what
+/// [`Session::prepare_tracks`] returns and [`Session::load_prepared`] takes.
+///
+/// It cannot be changed, so its entries can never be separated from the tracks they were
+/// created for. It may be loaded more than once and on another session. The ids are private to
+/// the account: `Debug` output shows only how many entries there are.
+pub struct PreparedQueue { queue_url: String, queue_id: String, entry_ids: Vec<String>, tracks: Vec<Track> }
+
+impl PreparedQueue {
+    /// The queue at the queue service. The receiver reports it in
+    /// [`QueueRef::queue_id`](crate::QueueRef::queue_id) while it plays this queue.
+    pub fn queue_id(&self) -> &str { &self.queue_id }
+    /// One entry id per track given to [`Session::prepare_tracks`], in the same order.
+    pub fn entry_ids(&self) -> &[String] { &self.entry_ids }
+}
+
+impl fmt::Debug for PreparedQueue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("PreparedQueue").field("entries", &self.entry_ids.len()).finish_non_exhaustive() }
+}
+
+/// Where the receiver must still be for a guarded command to be sent.
+///
+/// The session compares it with its mirror of the receiver's reports immediately before the
+/// write, after everything the receiver had sent up to a fresh pong has been read. The queue
+/// must be the one named. If `item_id` is set, the current entry must be that one too.
+///
+/// This is a check of what the receiver has **reported**, in order. It is not atomic: the
+/// receiver has no compare-and-load, so it can still move between the check and the moment it
+/// acts on the command. How wide that gap is has not been measured.
+///
+/// `Debug` output shows only whether an entry is named.
+///
+/// # Examples
+///
+/// ```
+/// let guard = tidalcon::Guard { queue_id: "the queue I loaded".into(), item_id: None };
+/// assert!(!format!("{guard:?}").contains("the queue"));
+/// ```
+#[derive(Clone, PartialEq, Eq)]
+pub struct Guard {
+    /// The queue the receiver must be reporting, as in [`QueueRef::queue_id`](crate::QueueRef::queue_id).
+    pub queue_id: String,
+    /// The entry that must be current, as in [`Media::item_id`](crate::Media::item_id). `None`:
+    /// any entry of that queue.
+    pub item_id: Option<String>,
+}
+
+impl Guard {
+    /// Whether `state` shows this guard's queue and, if it names one, its entry.
+    fn holds(&self, state: &State) -> bool {
+        state.queue.as_ref().is_some_and(|q| q.queue_id == self.queue_id) && self.item_id.as_ref().is_none_or(|item| state.media.as_ref().is_some_and(|m| m.item_id == *item))
+    }
+}
+
+impl fmt::Debug for Guard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("Guard").field("entry", &self.item_id.is_some()).finish_non_exhaustive() }
+}
+
+/// The commands [`Session::send_if`] can send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guarded {
+    /// As [`Session::pause`].
+    Pause,
+    /// As [`Session::seek`], to this position in the current track.
+    Seek(Duration),
+}
+
+/// A flag that takes a command back while it has not been written.
+///
+/// Clones share one flag. The session reads it once, at the last moment before the write: a
+/// command cancelled before then returns [`Error::Cancelled`] and nothing is sent. Setting it
+/// later does nothing, and setting it does not end a wait early: the call returns when its
+/// turn to be written comes, or at its deadline. If something else stops the command first (a
+/// failed guard, a missing echo, a closed connection), that is the answer.
+///
+/// An application that already has a flag of its own can share it: `Cancel::from(flag)`.
+///
+/// # Examples
+///
+/// ```
+/// let cancel = tidalcon::Cancel::default();
+/// let held_elsewhere = cancel.clone();
+/// cancel.cancel();
+/// assert!(held_elsewhere.is_cancelled());
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    /// Sets the flag, for every clone. It cannot be cleared.
+    pub fn cancel(&self) { self.0.store(true, Ordering::SeqCst); }
+    /// Whether the flag has been set.
+    pub fn is_cancelled(&self) -> bool { self.0.load(Ordering::SeqCst) }
+}
+
+impl From<Arc<AtomicBool>> for Cancel {
+    /// Shares `flag`: storing `true` in it cancels, exactly as [`Cancel::cancel`] does.
+    fn from(flag: Arc<AtomicBool>) -> Cancel { Cancel(flag) }
+}
+
 /// A state a command aims for, checked against notifications received after it was registered.
 /// Most targets latch: once seen they stay met, whatever is reported next. Two do not:
 ///
@@ -224,26 +338,42 @@ impl Target {
     }
 }
 
-/// What the owner asks the session task to do.
-/// No targets: a result 0 is `Acknowledged` at once. `barrier`: written only behind a pong (see `Held`).
-enum Request { Detach, Command { id: u64, command: Command, targets: Vec<Target>, barrier: bool, reply: oneshot::Sender<Outcome> } }
+/// The reply to a command's caller: its outcome once it was written, or why it never was.
+/// Dropped unanswered when the connection closes first: the caller returns `Err(Closed)`.
+type Reply = oneshot::Sender<Result<Outcome, Error>>;
 
-/// A command waiting at the barrier. The task has written a Ping carrying `payload` (8 bytes, random
-/// per ping) and registers and writes the command only when it reads a Pong carrying that payload, or
-/// the payload of a command held after it: everything the receiver sent before that Pong has then
-/// been read, so none of it can count for the command. This takes a Pong carrying a held payload to
-/// be an echo: each payload is fresh, so one from an earlier ping cannot match, and a chance match is
-/// about 1 in 2^64. `deadline` is the command's one deadline.
-struct Held { payload: [u8; 8], id: u64, command: Command, targets: Vec<Target>, deadline: Instant, reply: oneshot::Sender<Outcome> }
+/// A command on its way to the socket.
+///
+/// * `frame`: the command as JSON, serialised by its caller, so the task does no work between
+///   the last check and the write.
+/// * `load`: a `loadCloudQueue`, subject to `load_spacing`.
+/// * `targets`: none means a result 0 is `Acknowledged` at once.
+/// * `barrier`: written only behind a pong. The task writes a Ping carrying 8 bytes, random per
+///   ping, and holds the job until it reads a Pong carrying them, or those of a job held after
+///   it: everything the receiver sent before that Pong has then been read, so none of it can
+///   count for the command, and the mirror the guard is compared with includes it. Each payload
+///   is fresh, so a Pong for an earlier ping cannot match; a chance match is about 1 in 2^64.
+/// * `guard`: what the mirror must show at the write.
+/// * `cancel`: `Some` for the calls whose error promises that the command was not sent (`send_if`,
+///   `load_prepared`); `None` for the released commands.
+/// * `deadline`: the command's one deadline. The caller's value is a placeholder: the task sets
+///   it when it picks the job up.
+struct Job { id: u64, frame: String, load: bool, targets: Vec<Target>, barrier: bool, guard: Option<Guard>, cancel: Option<Cancel>, deadline: Instant, reply: Reply }
+
+impl Job {
+    /// Settles a job that was never written and never will be: `why` for a call that promises
+    /// an error, `Unconfirmed` (unwritten, as released) for a released command.
+    fn lapse(self, why: Error) { let _ = self.reply.send(if self.cancel.is_some() { Err(why) } else { Ok(Outcome::Unconfirmed) }); }
+}
+
+/// What the owner asks the session task to do.
+enum Request { Detach, Command(Box<Job>) }
 
 /// Eight unpredictable bytes: the standard library's per-process random hash keys, a new pair per call.
 fn fresh() -> [u8; 8] { RandomState::new().hash_one(0u8).to_be_bytes() }
 
-/// Settles `Unconfirmed`, unwritten, every held command overdue at `now`. Deadlines rise in queue order.
-fn expire(held: &mut VecDeque<Held>, now: Instant) { let overdue = held.partition_point(|h| now >= h.deadline); for h in held.drain(..overdue) { let _ = h.reply.send(Outcome::Unconfirmed); } }
-
 /// `unmet`: the targets not yet seen; one leaves once seen, so a later contrary state cannot undo it.
-struct Pending { targeted: bool, unmet: Vec<Target>, result: Option<i64>, deadline: Instant, reply: oneshot::Sender<Outcome> }
+struct Pending { targeted: bool, unmet: Vec<Target>, result: Option<i64>, deadline: Instant, reply: Reply }
 
 impl Pending {
     /// The outcome once settled at `now`.
@@ -265,13 +395,13 @@ impl Pending {
 struct Tracker(HashMap<u64, Pending>);
 
 impl Tracker {
-    fn insert(&mut self, id: u64, targets: Vec<Target>, deadline: Instant, reply: oneshot::Sender<Outcome>) { self.0.insert(id, Pending { targeted: !targets.is_empty(), unmet: targets, result: None, deadline, reply }); }
+    fn insert(&mut self, id: u64, targets: Vec<Target>, deadline: Instant, reply: Reply) { self.0.insert(id, Pending { targeted: !targets.is_empty(), unmet: targets, result: None, deadline, reply }); }
     fn next_deadline(&self) -> Option<Instant> { self.0.values().map(|p| p.deadline).min() }
 
     /// Sends and removes every entry that has settled by `now`.
     fn settle(&mut self, now: Instant) {
         let done: Vec<_> = self.0.iter().filter_map(|(&id, p)| Some((id, p.outcome(now)?))).collect();
-        for (id, outcome) in done { if let Some(p) = self.0.remove(&id) { let _ = p.reply.send(outcome); } }
+        for (id, outcome) in done { if let Some(p) = self.0.remove(&id) { let _ = p.reply.send(Ok(outcome)); } }
     }
 
     /// The level and mute flag `msg` shows the receiver took: `msg` is an in-time result 0 for a
@@ -295,7 +425,7 @@ impl Tracker {
 
     /// Settles what is overdue at `now` by the rules (a stalled write can hold the loop past a
     /// deadline), then every remaining entry `Unconfirmed` (it may have reached the receiver).
-    fn close(&mut self, now: Instant) { self.settle(now); for (_, p) in self.0.drain() { let _ = p.reply.send(Outcome::Unconfirmed); } }
+    fn close(&mut self, now: Instant) { self.settle(now); for (_, p) in self.0.drain() { let _ = p.reply.send(Ok(Outcome::Unconfirmed)); } }
 }
 
 /// A controller's connection to one receiver.
@@ -311,7 +441,9 @@ impl Tracker {
 /// [`State::connection`] and attach again if you need to.
 ///
 /// Dropping the future of a command does not take the command back. Once issued it may still
-/// be sent and take effect, so check the state before trying again.
+/// be sent and take effect, so check the state before trying again. The exceptions are
+/// [`send_if`](Session::send_if) and [`load_prepared`](Session::load_prepared): dropping one of
+/// those before its write takes it back.
 ///
 /// `Debug` output shows only whether the session was joined.
 ///
@@ -392,7 +524,8 @@ impl Session {
     /// # Errors
     ///
     /// * [`Error::InvalidArgument`], before connecting, if `user_id` is empty or not all ASCII
-    ///   digits, if any duration in `options` is zero or too large to add to the current time,
+    ///   digits, if any timeout in `options` is zero, if any duration (or `load_spacing` plus
+    ///   `command_timeout`) is too large to add to the current time,
     ///   or if [`Options::queue_url`] is not an `http` or `https` URL.
     /// * [`Error::Tls`] if the TCP connection or TLS handshake fails or times out.
     /// * [`Error::PinMismatch`] if the receiver's certificate is not `pin`. The user id was
@@ -439,7 +572,7 @@ impl Session {
         let (tx, rx) = watch::channel(state);
         let (requests, inbox) = mpsc::channel(16);
         // Built before the spawn: a task dropped before its first poll still publishes `Closed`.
-        let end = Ending { state: tx, pending: Tracker::default(), held: VecDeque::new() };
+        let end = Ending { state: tx, pending: Tracker::default(), held: Vec::new(), deferred: Vec::new(), last_load: None, spacing: options.load_spacing };
         let queue_url = options.queue_url.clone();
         let task = tokio::spawn(run(ws, end, inbox, options));
         Ok(Session { joined, session_id, queue_url, state: rx, requests, task })
@@ -495,7 +628,7 @@ impl Session {
     /// # Errors
     ///
     /// [`Error::Closed`] if the session has already ended.
-    pub async fn play(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Play { request_id }, vec![Target::Playing], false).await }
+    pub async fn play(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Play { request_id }, vec![Target::Playing], false, None, None).await }
     /// Pauses playback.
     ///
     /// [`Outcome::Confirmed`] means the receiver returned result 0 for this command, and that
@@ -513,7 +646,8 @@ impl Session {
     /// or it was still on its way. To make sure of the second, the pause is not sent at once:
     ///
     /// 1. a WebSocket Ping carrying eight fresh random bytes is written;
-    /// 2. the session waits for a Pong carrying those bytes (or a later pause's). Everything
+    /// 2. the session waits for a Pong carrying those bytes (or those of a later command
+    ///    waiting the same way). Everything
     ///    the receiver sent before that Pong has then been read, and is not counted. A Pong
     ///    carrying anything else releases nothing;
     /// 3. only then is the pause registered and written.
@@ -544,7 +678,7 @@ impl Session {
     ///
     /// [`Error::Closed`] if the session has already ended, or ends while the pause is still
     /// waiting for its Pong: the pause was not sent.
-    pub async fn pause(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Pause { request_id }, vec![Target::Paused { held: false }], true).await }
+    pub async fn pause(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Pause { request_id }, vec![Target::Paused { held: false }], true, None, None).await }
     /// Skips to the next item in the receiver's queue.
     ///
     /// The best outcome is [`Outcome::Acknowledged`]; watch [`State::media`] for the new track.
@@ -552,7 +686,7 @@ impl Session {
     /// # Errors
     ///
     /// [`Error::Closed`] if the session has already ended.
-    pub async fn next(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Next { request_id }, vec![], false).await }
+    pub async fn next(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Next { request_id }, vec![], false, None, None).await }
     /// Goes back to the previous item in the receiver's queue.
     ///
     /// The best outcome is [`Outcome::Acknowledged`]; watch [`State::media`] for the new track.
@@ -560,7 +694,7 @@ impl Session {
     /// # Errors
     ///
     /// [`Error::Closed`] if the session has already ended.
-    pub async fn previous(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Previous { request_id }, vec![], false).await }
+    pub async fn previous(&self) -> Result<Outcome, Error> { self.command(|request_id| Command::Previous { request_id }, vec![], false, None, None).await }
     /// Jumps to `position` in the current track, measured from its start.
     ///
     /// The position is sent as whole milliseconds (§9.2). The best outcome is
@@ -581,7 +715,7 @@ impl Session {
     /// ```
     pub async fn seek(&self, position: Duration) -> Result<Outcome, Error> {
         let position_ms = u64::try_from(position.as_millis()).map_err(|_| Error::InvalidArgument)?;
-        self.command(|request_id| Command::Seek { position_ms, request_id }, vec![], false).await
+        self.command(|request_id| Command::Seek { position_ms, request_id }, vec![], false, None, None).await
     }
     /// Sets the receiver's volume to `level`, on a scale from `0.0` (lowest) to `1.0` (highest).
     ///
@@ -616,7 +750,7 @@ impl Session {
         if !(0.0..=1.0).contains(&level) { return Err(Error::InvalidArgument); }
         // Via the shortest decimal, so 0.3 goes on the wire as 0.3, not 0.30000001192092896.
         let level: f64 = level.to_string().parse().map_err(|_| Error::InvalidArgument)?;
-        self.command(|request_id| Command::SetVolume { level, request_id }, vec![Target::Level(level)], false).await
+        self.command(|request_id| Command::SetVolume { level, request_id }, vec![Target::Level(level)], false, None, None).await
     }
     /// Asks the receiver to mute (`true`) or unmute (`false`).
     ///
@@ -631,11 +765,68 @@ impl Session {
     /// # Errors
     ///
     /// [`Error::Closed`] if the session has already ended.
-    pub async fn set_mute(&self, mute: bool) -> Result<Outcome, Error> { self.command(|request_id| Command::SetMute { mute, request_id }, vec![Target::Mute(mute)], false).await }
+    pub async fn set_mute(&self, mute: bool) -> Result<Outcome, Error> { self.command(|request_id| Command::SetMute { mute, request_id }, vec![Target::Mute(mute)], false, None, None).await }
+
+    /// Sends a pause or a seek only if the receiver is still where `guard` says.
+    ///
+    /// The command waits behind a pong, as [`pause`](Session::pause) does: a Ping with fresh
+    /// random bytes is written, and when the Pong carrying them is read, everything the
+    /// receiver had sent before it is in the [`State`]. Then, in this order:
+    ///
+    /// 1. `guard` is compared with that state. A different queue, a different entry when the
+    ///    guard names one, or no queue reported at all: [`Error::GuardFailed`].
+    /// 2. `cancel` is read. Set: [`Error::Cancelled`]. Dropping this call's future before
+    ///    this point takes the command back too; nobody is left to be told.
+    /// 3. The command is written. From here on the answer is an [`Outcome`], with the rules of
+    ///    [`pause`](Session::pause) or [`seek`](Session::seek).
+    ///
+    /// **An error means the command was not sent.** (The ping may have been; it changes
+    /// nothing on the receiver.) An `Ok`, whatever the outcome, means a write was begun and
+    /// the command may have reached the receiver.
+    ///
+    /// The check is of reports, in order; it is not atomic. See [`Guard`].
+    ///
+    /// Run against the simulator only: no guarded command has been sent to a real receiver.
+    ///
+    /// # Errors
+    ///
+    /// * [`Error::InvalidArgument`] if a seek position is more than `u64::MAX` milliseconds.
+    /// * [`Error::GuardFailed`] and [`Error::Cancelled`], as above. `Cancelled` also if the
+    ///   command's turn came only after its deadline, because an earlier write stalled.
+    /// * [`Error::NoBarrier`] if no matching Pong arrived within [`Options::command_timeout`].
+    ///   Unlike [`pause`](Session::pause), which reports that as [`Outcome::Unconfirmed`].
+    /// * [`Error::Closed`] if the session has ended, or ends while the command waits.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use tidalcon::{Cancel, Error, Guard, Guarded};
+    ///
+    /// # async fn run(session: tidalcon::Session, my_queue: String) -> Result<(), Error> {
+    /// let guard = Guard { queue_id: my_queue, item_id: None };
+    /// match session.send_if(&guard, Guarded::Pause, &Cancel::default()).await {
+    ///     Ok(outcome) => println!("sent: {outcome:?}"),
+    ///     Err(Error::GuardFailed) => println!("the receiver is not reporting my queue; not sent"),
+    ///     Err(e) => return Err(e),
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub async fn send_if(&self, guard: &Guard, command: Guarded, cancel: &Cancel) -> Result<Outcome, Error> {
+        let (guard, cancel) = (Some(guard.clone()), Some(cancel.clone()));
+        match command {
+            Guarded::Pause => self.command(|request_id| Command::Pause { request_id }, vec![Target::Paused { held: false }], true, guard, cancel).await,
+            Guarded::Seek(position) => {
+                let position_ms = u64::try_from(position.as_millis()).map_err(|_| Error::InvalidArgument)?;
+                self.command(|request_id| Command::Seek { position_ms, request_id }, vec![], true, guard, cancel).await
+            }
+        }
+    }
 
     /// Starts playing `track`, replacing whatever the receiver was playing.
     ///
-    /// This is the only command that involves TIDAL's servers. It works in two steps:
+    /// This command, [`play_tracks`](Session::play_tracks) and
+    /// [`prepare_tracks`](Session::prepare_tracks) are the ones that contact TIDAL's servers. It
+    /// works in two steps:
     ///
     /// 1. it creates a queue holding just this track at TIDAL's queue service
     ///    ([`Options::queue_url`]), authenticated with `account`;
@@ -655,7 +846,9 @@ impl Session {
     ///
     /// Each HTTP request to the queue service is bounded by 15 seconds, on top of
     /// [`Options::command_timeout`] for the receiver's answer. Nothing is retried, and
-    /// redirects are not followed.
+    /// redirects are not followed. With [`Options::load_spacing`] set, the load may first wait
+    /// its turn. If its time runs out while it waits, the outcome is [`Outcome::Unconfirmed`]
+    /// and the load was not sent.
     ///
     /// # Errors
     ///
@@ -694,12 +887,7 @@ impl Session {
     /// # Ok(()) }
     /// ```
     pub async fn play_track(&self, account: &Account, track: &Track) -> Result<Outcome, Error> {
-        if track.id.is_empty() || account.access_token.is_empty() { return Err(Error::InvalidArgument); }
-        if self.closed() { return Err(Error::Closed); }
-        let (queue_id, mut item_ids) = cloud::create_queue(&self.queue_url, account, std::slice::from_ref(track)).await?;
-        let (access_token, queue_url, track_box, item_id) = (account.access_token.clone(), self.queue_url.clone(), Box::new(track.clone()), item_ids.remove(0));
-        let started = Target::Started { queue: queue_id.clone(), entry: item_id.clone(), foreign: false, current: false };
-        self.command(|request_id| Command::LoadCloudQueue { access_token, queue_url, queue_id, item_id, track: track_box, position_ms: 0, request_id }, vec![started], false).await
+        Ok(self.play_tracks(account, std::slice::from_ref(track), Start::default()).await?.outcome)
     }
 
     /// Starts playing a list of tracks, replacing whatever the receiver was playing. The
@@ -709,7 +897,9 @@ impl Session {
     /// the access token, audio quality and time bounds), with a queue of every track in
     /// `tracks`, in order. `start` chooses the track playback starts at and the position within
     /// it; [`Start::default()`] is the first track from its beginning. Repeat and shuffle are
-    /// sent off.
+    /// sent off. With [`Options::load_spacing`] set, the load may first wait its turn. If its
+    /// time runs out while it waits, the outcome is [`Outcome::Unconfirmed`] and the load was
+    /// not sent.
     ///
     /// The [`LoadReceipt`] names the queue and its entries. The receiver reports the entry it
     /// is playing in [`Media::item_id`](crate::Media::item_id);
@@ -729,7 +919,9 @@ impl Session {
     ///   gives). An unanswered load may still have started: read the [`State`] before loading again.
     /// * **An error, and no ids**, if the write of the load was never begun: see Errors. With
     ///   [`Error::Cloud`] or [`Error::Closed`] a queue may already exist at the queue service.
-    ///   It is never loaded and this crate cannot delete it.
+    ///   It is never loaded and this crate cannot delete it. With [`Options::load_spacing`] set
+    ///   there is one more case: a load that ran out of time waiting its turn returns a receipt
+    ///   with [`Outcome::Unconfirmed`], and was not written.
     /// * **Nothing, if you drop the future.** The queue may have been created, and a load already
     ///   handed to the connection may still play. Nothing is ever retried for you.
     ///
@@ -785,27 +977,117 @@ impl Session {
     /// # Ok(()) }
     /// ```
     pub async fn play_tracks(&self, account: &Account, tracks: &[Track], start: Start) -> Result<LoadReceipt, Error> {
-        let position_ms = u64::try_from(start.position.as_millis()).map_err(|_| Error::InvalidArgument)?;
-        let track = tracks.get(start.index).ok_or(Error::InvalidArgument)?;
-        if tracks.len() > cloud::MAX_TRACKS || tracks.iter().any(|t| t.id.is_empty()) || account.access_token.is_empty() { return Err(Error::InvalidArgument); }
+        // The start is checked before anything is created.
+        if u64::try_from(start.position.as_millis()).is_err() || start.index >= tracks.len() { return Err(Error::InvalidArgument); }
+        let prepared = self.prepare_tracks(account, tracks).await?;
+        self.load(account, &prepared, start, None, None).await
+    }
+
+    /// Creates a queue of `tracks` at TIDAL's queue service and checks it, without loading it.
+    ///
+    /// This is the first half of [`play_tracks`](Session::play_tracks): the same two requests
+    /// to the queue service, the same checks of its reply, and nothing sent to the receiver.
+    /// Load the result with [`load_prepared`](Session::load_prepared), now or later.
+    ///
+    /// This crate cannot delete a queue it created and never loaded. How long the queue
+    /// service keeps one is unknown.
+    ///
+    /// # Errors
+    ///
+    /// * [`Error::InvalidArgument`] if `tracks` is empty or longer than
+    ///   [`MAX_TRACKS`](crate::MAX_TRACKS), or if any track id or the access token is empty.
+    ///   No request is made.
+    /// * [`Error::Closed`] if the session has already ended. No request is made.
+    /// * [`Error::Cloud`] as for [`play_tracks`](Session::play_tracks). The queue may then
+    ///   exist.
+    pub async fn prepare_tracks(&self, account: &Account, tracks: &[Track]) -> Result<PreparedQueue, Error> {
+        if tracks.is_empty() || tracks.len() > cloud::MAX_TRACKS || tracks.iter().any(|t| t.id.is_empty()) || account.access_token.is_empty() { return Err(Error::InvalidArgument); }
         if self.closed() { return Err(Error::Closed); }
         let (queue_id, entry_ids) = cloud::create_queue(&self.queue_url, account, tracks).await?;
-        let (access_token, queue_url, track_box, queue, item_id) = (account.access_token.clone(), self.queue_url.clone(), Box::new(track.clone()), queue_id.clone(), entry_ids[start.index].clone());
-        let outcome = self.command(|request_id| Command::LoadCloudQueue { access_token, queue_url, queue_id: queue, item_id, track: track_box, position_ms, request_id },
-            vec![Target::Started { queue: queue_id.clone(), entry: entry_ids[start.index].clone(), foreign: false, current: false }], false).await?;
-        Ok(LoadReceipt { queue_id, entry_ids, outcome })
+        Ok(PreparedQueue { queue_url: self.queue_url.clone(), queue_id, entry_ids, tracks: tracks.to_vec() })
+    }
+
+    /// Tells the receiver to load a queue made by [`prepare_tracks`](Session::prepare_tracks),
+    /// optionally only if the receiver is still where `guard` says.
+    ///
+    /// `start` chooses the track and position, as for [`play_tracks`](Session::play_tracks).
+    /// `account` supplies the access token handed to the receiver; it may be newer than the
+    /// one the queue was prepared with. No request is made to the queue service.
+    ///
+    /// Before the write, in this order:
+    ///
+    /// 1. **Spacing.** With [`Options::load_spacing`] set, the load waits until that long
+    ///    after the latest load was written.
+    /// 2. **The pong, if `guard` is given.** As in [`send_if`](Session::send_if). Without a
+    ///    guard there is no ping and no wait: use that for a receiver known not to echo.
+    /// 3. **The guard**, against the [`State`] as it is then: [`Error::GuardFailed`].
+    /// 4. **The cancel flag**: [`Error::Cancelled`]. It is read for an unguarded load too, and
+    ///    dropping this call's future before this point takes the load back as well.
+    ///
+    /// **An error means the load was not sent**, and the `PreparedQueue` is as good as before:
+    /// load it again if you still want it. `Ok` means a write was begun; the receipt carries
+    /// the [`Outcome`], with the rules of [`play_tracks`](Session::play_tracks).
+    ///
+    /// Run against the simulator only: no guarded load has been sent to a real receiver.
+    ///
+    /// # Errors
+    ///
+    /// * [`Error::InvalidArgument`] if `start.index` is not an index into the prepared tracks,
+    ///   if `start.position` does not fit in 64 bits of milliseconds, or if the access token
+    ///   is empty.
+    /// * [`Error::GuardFailed`] and [`Error::Cancelled`], as above. `Cancelled` also if the
+    ///   load ran out of time before its write: waiting for spacing again, or behind a stalled
+    ///   write.
+    /// * [`Error::NoBarrier`] if `guard` is given and no matching Pong arrived within
+    ///   [`Options::command_timeout`].
+    /// * [`Error::Closed`] if the session has ended, or ends while the load waits.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use tidalcon::{Account, Cancel, Error, Guard, Start, Track};
+    ///
+    /// # async fn run(session: tidalcon::Session, account: Account, next_up: Vec<Track>, playing_now: String) -> Result<(), Error> {
+    /// // Ahead of time: create the queue. The receiver is not told.
+    /// let prepared = session.prepare_tracks(&account, &next_up).await?;
+    /// // Later: load it, unless another controller has replaced the queue meanwhile.
+    /// let guard = Guard { queue_id: playing_now, item_id: None };
+    /// match session.load_prepared(&account, &prepared, Start::default(), Some(&guard), &Cancel::default()).await {
+    ///     Ok(receipt) => println!("{:?}", receipt.outcome),
+    ///     Err(Error::GuardFailed) => println!("the receiver is not reporting that queue; not sent"),
+    ///     Err(e) => return Err(e),
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub async fn load_prepared(&self, account: &Account, prepared: &PreparedQueue, start: Start, guard: Option<&Guard>, cancel: &Cancel) -> Result<LoadReceipt, Error> { self.load(account, prepared, start, guard, Some(cancel)).await }
+
+    /// The load itself. With `cancel` it is one of the new calls: an error means it was not
+    /// written. Without, it is a released command (`play_track`, `play_tracks`), with the
+    /// released answers and no cancellation.
+    async fn load(&self, account: &Account, prepared: &PreparedQueue, start: Start, guard: Option<&Guard>, cancel: Option<&Cancel>) -> Result<LoadReceipt, Error> {
+        let position_ms = u64::try_from(start.position.as_millis()).map_err(|_| Error::InvalidArgument)?;
+        let (track, entry) = prepared.tracks.get(start.index).zip(prepared.entry_ids.get(start.index)).ok_or(Error::InvalidArgument)?;
+        if account.access_token.is_empty() { return Err(Error::InvalidArgument); }
+        let (access_token, queue_url, queue_id, item_id, track_box) = (account.access_token.clone(), prepared.queue_url.clone(), prepared.queue_id.clone(), entry.clone(), Box::new(track.clone()));
+        let started = Target::Started { queue: prepared.queue_id.clone(), entry: entry.clone(), foreign: false, current: false };
+        let outcome = self.command(|request_id| Command::LoadCloudQueue { access_token, queue_url, queue_id, item_id, track: track_box, position_ms, request_id },
+            vec![started], guard.is_some(), guard.cloned(), cancel.cloned()).await?;
+        Ok(LoadReceipt { queue_id: prepared.queue_id.clone(), entry_ids: prepared.entry_ids.clone(), outcome })
     }
 
     fn closed(&self) -> bool { matches!(self.state.borrow().connection, Connection::Closed(_)) }
 
     /// Hands the command to the session task and waits for it to settle (bounded by `command_timeout`
-    /// there). `Err(Closed)` if the connection closed before the command could be sent.
-    async fn command(&self, make: impl FnOnce(u64) -> Command, targets: Vec<Target>, barrier: bool) -> Result<Outcome, Error> {
+    /// there). `Err(Closed)` if the connection closed before the command could be written; any
+    /// other error is the task's reason for not writing it.
+    async fn command(&self, make: impl FnOnce(u64) -> Command, targets: Vec<Target>, barrier: bool, guard: Option<Guard>, cancel: Option<Cancel>) -> Result<Outcome, Error> {
         if self.closed() { return Err(Error::Closed); }
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (reply, outcome) = oneshot::channel();
-        self.requests.send(Request::Command { id, command: make(id), targets, barrier, reply }).await.map_err(|_| Error::Closed)?;
-        outcome.await.map_err(|_| Error::Closed)
+        let command = make(id);
+        let job = Job { id, load: matches!(command, Command::LoadCloudQueue { .. }), frame: command.to_json(), targets, barrier, guard, cancel, deadline: Instant::now(), reply };
+        self.requests.send(Request::Command(Box::new(job))).await.map_err(|_| Error::Closed)?;
+        outcome.await.unwrap_or(Err(Error::Closed))
     }
 
     /// Leaves the session and closes the connection. Playback is not affected.
@@ -817,7 +1099,8 @@ impl Session {
     /// connection. When this returns, [`State::connection`] is [`Connection::Closed`], with
     /// [`CloseReason::Detached`] unless the session had already ended for another reason.
     /// Commands already sent settle, normally as [`Outcome::Unconfirmed`]; commands not yet
-    /// sent return [`Error::Closed`].
+    /// sent return [`Error::Closed`] (a `pause`, or with `load_spacing` a `play_track` or
+    /// `play_tracks`, that was already out of time settles [`Outcome::Unconfirmed`]).
     ///
     /// Dropping a `Session` without calling this also detaches, in the background and without
     /// the 3 second bound: a write in progress is allowed to finish or time out first.
@@ -871,23 +1154,91 @@ async fn write(ws: &mut Ws, message: Message, deadline: Instant, keepalive: Opti
     Some(if keepalive.is_some_and(|k| Instant::now() >= k) { CloseReason::PingTimeout } else { CloseReason::Transport })
 }
 
-/// The task's terminal duties, run exactly once: from `end` on a normal exit, or from `Drop` when the
-/// task is aborted (by `detach`) or otherwise dropped. Lives as long as the task, so the watch sender
-/// drops when the task ends.
-struct Ending { state: watch::Sender<State>, pending: Tracker, held: VecDeque<Held> }
+/// The task's state that outlives a single pass of its loop: the mirror; the commands written
+/// and awaiting a result (`pending`); the jobs held behind a ping, in the order their pings
+/// were written (`held`); the loads waiting for `spacing` to pass since the latest load write
+/// was begun (`deferred`, each with the time its wait ends; `last_load`). Its gate methods are
+/// pure: each is given the time it runs at.
+///
+/// It also carries the task's terminal duties, run exactly once: from `end` on a normal exit,
+/// or from `Drop` when the task is aborted (by `detach`) or otherwise dropped. It lives as long
+/// as the task, so the watch sender drops when the task ends.
+struct Ending { state: watch::Sender<State>, pending: Tracker, held: Vec<([u8; 8], Job)>, deferred: Vec<(Instant, Job)>, last_load: Option<Instant>, spacing: Duration }
 
 impl Ending {
+    /// When `job` may be written, if not yet at `now`: only a load waits, until `spacing` after
+    /// the latest load write was begun.
+    fn spaced(&self, job: &Job, now: Instant) -> Option<Instant> { self.last_load.filter(|_| job.load).map(|t| t + self.spacing).filter(|at| *at > now) }
+
+    /// A job the task has picked up, or a load whose spacing wait is over: out of time already,
+    /// it lapses; a load inside the spacing waits (again); a barrier job gets a ping and is
+    /// held; any other goes straight to `release`. Returns the frame to write now, if any, and
+    /// the deadline of that write.
+    fn admit(&mut self, job: Job, now: Instant) -> Option<(Message, Instant)> {
+        if now >= job.deadline { job.lapse(Error::Cancelled); return None }
+        if let Some(at) = self.spaced(&job, now) { self.deferred.push((at, job)); return None }
+        if !job.barrier { return self.release(job, now) }
+        let (payload, deadline) = (fresh(), job.deadline);
+        self.held.push((payload, job));
+        Some((Message::Ping(Bytes::copy_from_slice(&payload)), deadline))
+    }
+
+    /// The last stop before the write, in this order: the deadline (a write is never begun
+    /// late); the spacing again (another load may have been written since this one was
+    /// admitted: it goes back to wait, keeping its deadline, and a guarded one will get a new
+    /// ping); the guard against the mirror as it is now; the cancel flag (a new call whose
+    /// caller dropped it counts as cancelled). A job that passes is registered and its frame
+    /// returned; one that does not is answered or deferred, and nothing of it is written.
+    fn release(&mut self, job: Job, now: Instant) -> Option<(Message, Instant)> {
+        if now >= job.deadline { job.lapse(Error::Cancelled); return None }
+        if let Some(at) = self.spaced(&job, now) { self.deferred.push((at, job)); return None }
+        let refused = if job.guard.as_ref().is_some_and(|g| !g.holds(&self.state.borrow())) { Some(Error::GuardFailed) } else if job.cancel.as_ref().is_some_and(|c| c.is_cancelled() || job.reply.is_closed()) { Some(Error::Cancelled) } else { None };
+        if let Some(why) = refused { let _ = job.reply.send(Err(why)); return None }
+        if job.load { self.last_load = Some(now); }
+        self.pending.insert(job.id, job.targets, job.deadline, job.reply);
+        Some((Message::text(job.frame), job.deadline))
+    }
+
+    /// When the task must next look at the clock: the earliest deadline of anything pending,
+    /// held or deferred, or the end of a spacing wait. Neither list is ordered by deadline: a
+    /// load sent back to wait keeps the deadline it had.
+    fn next_wake(&self) -> Option<Instant> {
+        self.pending.next_deadline().into_iter().chain(self.held.iter().map(|(_, j)| j.deadline)).chain(self.deferred.iter().flat_map(|(at, j)| [*at, j.deadline])).min()
+    }
+
+    /// Settles, unwritten, every job overdue at `now`, wherever it is: a held one's ping was
+    /// not echoed in time; a deferred one ran out of time waiting for its turn.
+    fn expire(&mut self, now: Instant) {
+        for (_, job) in self.held.extract_if(.., |(_, j)| now >= j.deadline) { job.lapse(Error::NoBarrier) }
+        for (_, job) in self.deferred.extract_if(.., |(_, j)| now >= j.deadline) { job.lapse(Error::Cancelled) }
+    }
+
+    /// A picked-up job's one deadline: `timeout` from now, or for a load that must wait, from
+    /// the end of that wait.
+    fn deadline(&self, job: &Job, now: Instant, timeout: Duration) -> Instant { self.spaced(job, now).unwrap_or(now) + timeout }
+
+    /// Takes out the oldest load whose spacing wait has ended at `now`. One at a time: the
+    /// others stay in `deferred`, where a close finds them.
+    fn due(&mut self, now: Instant) -> Option<Job> { let i = self.deferred.iter().position(|(at, _)| now >= *at)?; Some(self.deferred.remove(i).1) }
+
+    /// How many held jobs, from the front, a pong carrying `payload` read at `now` releases.
+    /// Overdue jobs are expired first, at that one reading of the clock: the echo of an expired
+    /// job's ping releases nothing, whichever of timer and socket was polled first. A pong
+    /// carrying a held job's payload answers that job's ping, so also every earlier one (a
+    /// receiver may answer only its latest ping, RFC 6455 §5.5.3). Any other pong releases nothing.
+    fn answered_by(&mut self, payload: &[u8], now: Instant) -> usize { self.expire(now); self.held.iter().position(|(p, _)| p[..] == *payload).map_or(0, |i| i + 1) }
+
     /// Publishes `Closed(reason)` unless already closed, settles overdue commands by the rules
-    /// and every other pending command `Unconfirmed` (it may have reached the receiver). A pause
-    /// still at the barrier was never written: overdue it is `Unconfirmed`, else its reply is
-    /// dropped and the caller returns `Err(Closed)`.
+    /// and every other pending command `Unconfirmed` (it may have reached the receiver). A job
+    /// still held or deferred was never written: a new call's returns `Closed` (overdue or not: its pong
+    /// may have been read while an earlier write stalled); a released command's is
+    /// `Unconfirmed` if overdue, else its reply is dropped and the caller returns `Closed`.
     fn end(&mut self, reason: CloseReason) {
         // One reading of the clock, taken before anything is settled, decides what was overdue.
         let now = Instant::now();
         self.state.send_if_modified(|s| !matches!(s.connection, Connection::Closed(_)) && { s.connection = Connection::Closed(reason); true });
         self.pending.close(now);
-        expire(&mut self.held, now);
-        self.held.clear();
+        for job in self.held.drain(..).map(|(_, j)| j).chain(self.deferred.drain(..).map(|(_, j)| j)) { if now >= job.deadline { job.lapse(Error::Closed) } }
     }
 }
 
@@ -900,18 +1251,18 @@ enum Finish { Handshake, FlushReply, Drop }
 /// The session task: the only owner of the socket. Ends at the first close reason.
 /// Notifications processed after a command's entry was inserted, and before its deadline, count as fresh for it.
 /// A ping left without a pong for `ping_timeout` closes it as `PingTimeout` (§6.3, §14.2); any pong
-/// answers every ping sent before it. A pause goes out behind a ping of its own (`Held`); that ping
+/// answers every ping sent before it. A barrier job goes out behind a ping of its own (`Job`); that ping
 /// does not start the keepalive clock. Every write is bounded by its own deadline (a command's, or
 /// `ping_timeout` for a ping) and by that keepalive deadline: one that does not finish closes the
-/// connection as `PingTimeout` if the keepalive deadline passed, else as `Transport`.
+/// connection as `PingTimeout` if the keepalive deadline passed, else as `Transport`. A load is
+/// written no sooner than `load_spacing` after the one before it; while it waits, the loop keeps
+/// reading, writing other commands, expiring deadlines and sending keepalives.
 async fn run(mut ws: Ws, mut end: Ending, mut requests: mpsc::Receiver<Request>, options: Options) {
     let mut ping = tokio::time::interval_at(Instant::now() + options.ping_interval, options.ping_interval);
     // When the oldest ping still waiting for a pong was sent.
     let mut unanswered: Option<Instant> = None;
-    // `held`: the pauses waiting for their pong, oldest first.
-    let (pending, held) = (&mut end.pending, &mut end.held);
     let (reason, finish) = 'run: loop {
-        let deadline = pending.next_deadline().into_iter().chain(held.front().map(|h| h.deadline)).min();
+        let wake = end.next_wake();
         let keepalive = unanswered.map(|t| t + options.ping_timeout);
         tokio::select! {
             frame = ws.next() => match frame {
@@ -920,9 +1271,9 @@ async fn run(mut ws: Ws, mut end: Ending, mut requests: mpsc::Receiver<Request>,
                     let now = Instant::now();
                     end.state.send_if_modified(|s| apply(s, &msg));
                     // Before the command settles, so its caller already sees the value in the mirror.
-                    let (level, mute) = pending.taken(&msg, now);
+                    let (level, mute) = end.pending.taken(&msg, now);
                     end.state.send_if_modified(|s| s.device.as_mut().is_some_and(|d| { let old = d.clone(); d.level = level.unwrap_or(d.level); d.mute = mute.unwrap_or(d.mute); *d != old }));
-                    pending.incoming(&msg, now);
+                    end.pending.incoming(&msg, now);
                     if matches!(msg, Incoming::SessionEnded) { break (CloseReason::SessionEnded, Finish::Handshake) }
                 }
                 // tungstenite queued the Close reply; it still has to be flushed.
@@ -930,47 +1281,46 @@ async fn run(mut ws: Ws, mut end: Ending, mut requests: mpsc::Receiver<Request>,
                 Some(Err(_)) | None => break (CloseReason::Transport, Finish::Drop),
                 Some(Ok(Message::Pong(payload))) => {
                     unanswered = None;
-                    // A pong carrying a held pause's payload answers that pause's ping, so also every
-                    // earlier one (a receiver may answer only its latest ping, RFC 6455 §5.5.3). Any
-                    // other pong releases nothing.
-                    let answered = held.iter().position(|h| h.payload[..] == payload[..]).map_or(0, |i| i + 1);
-                    // One at a time: a pause not yet reached stays held, so a close during an earlier write settles it as held.
+                    let answered = end.answered_by(&payload, Instant::now());
+                    // One at a time, each at its own reading of the clock: a job not yet reached stays
+                    // held, so a close during an earlier write settles it as held, and a write that
+                    // outlasted a later job's deadline is seen by that job's release.
                     for _ in 0..answered {
-                        let Some(h) = held.pop_front() else { break };
-                        // An earlier write in this batch may have outlasted this one's deadline: its write is never begun late.
-                        if Instant::now() >= h.deadline { let _ = h.reply.send(Outcome::Unconfirmed); continue }
-                        pending.insert(h.id, h.targets, h.deadline, h.reply);
-                        if let Some(reason) = write(&mut ws, Message::text(h.command.to_json()), h.deadline, None).await { break 'run (reason, Finish::Drop) }
+                        let (_, job) = end.held.remove(0);
+                        if let Some((message, deadline)) = end.release(job, Instant::now()) && let Some(reason) = write(&mut ws, message, deadline, None).await { break 'run (reason, Finish::Drop) }
                     }
                 }
                 Some(Ok(_)) => {}
             },
             // A dropped `Session` detaches too.
             request = requests.recv() => match request {
-                Some(Request::Command { id, command, targets, barrier, reply }) => {
-                    let deadline = Instant::now() + options.command_timeout;
-                    let message = if barrier {
-                        // Not registered and not written yet: only the barrier ping goes out now.
-                        let payload = fresh();
-                        held.push_back(Held { payload, id, command, targets, deadline, reply });
-                        Message::Ping(Bytes::copy_from_slice(&payload))
-                    } else {
-                        // Registered before the write; a failed write leaves it to settle Unconfirmed below.
-                        pending.insert(id, targets, deadline, reply);
-                        Message::text(command.to_json())
-                    };
-                    if let Some(reason) = write(&mut ws, message, deadline, keepalive).await { break (reason, Finish::Drop) }
+                Some(Request::Command(job)) => {
+                    let (mut job, now) = (*job, Instant::now());
+                    // From the end of its spacing wait, if it has one.
+                    job.deadline = end.deadline(&job, now, options.command_timeout);
+                    // Registered before the write; a failed write leaves it to settle Unconfirmed below.
+                    if let Some((message, deadline)) = end.admit(job, now) && let Some(reason) = write(&mut ws, message, deadline, keepalive).await { break (reason, Finish::Drop) }
                 }
                 Some(Request::Detach) | None => break (CloseReason::Detached, Finish::Handshake),
             },
-            _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => { pending.settle(Instant::now()); expire(held, Instant::now()); }
+            _ = tokio::time::sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => {
+                let now = Instant::now();
+                end.pending.settle(now);
+                end.expire(now);
+                // One load whose wait is over per pass, so reads and keepalives get their turn: another
+                // still due leaves `next_wake` in the past, and the loop comes straight back. Admitted
+                // at a fresh reading of the clock: its deadline may have passed since `now` was read.
+                if let Some(job) = end.due(now) && let Some((message, deadline)) = end.admit(job, Instant::now()) && let Some(reason) = write(&mut ws, message, deadline, keepalive).await { break (reason, Finish::Drop) }
+            }
             _ = tokio::time::sleep_until(keepalive.unwrap_or_else(Instant::now)), if keepalive.is_some() => break (CloseReason::PingTimeout, Finish::Drop),
             _ = ping.tick() => {
                 // No later than `ping_timeout` from now: the keepalive deadline is the ping's own.
                 let keepalive = *unanswered.get_or_insert_with(Instant::now) + options.ping_timeout;
-                // While a pause waits at the barrier the keepalive carries the latest barrier payload: a
-                // receiver that answers only its latest ping still releases the pause.
-                let payload = held.back().map_or(Bytes::from_static(&[0; 4]), |h| Bytes::copy_from_slice(&h.payload));
+                // While a job waits at the barrier the keepalive carries the latest barrier payload: a
+                // receiver that answers only its latest ping still releases the job. Overdue jobs go
+                // first: an expired job's payload would release nothing.
+                end.expire(Instant::now());
+                let payload = end.held.last().map_or(Bytes::from_static(&[0; 4]), |(p, _)| Bytes::copy_from_slice(p));
                 if let Some(reason) = write(&mut ws, Message::Ping(payload), keepalive, Some(keepalive)).await { break (reason, Finish::Drop) }
             }
         }
@@ -997,7 +1347,7 @@ mod tests {
     fn player(state: PlayerState) -> Incoming { Incoming::PlayerStatus(PlayerStatus { state, progress_ms: 0, duration_ms: 0 }) }
 
     /// A tracker holding command 1 with `target`, registered at `t0`; and its reply.
-    fn one(target: Option<Target>, t0: Instant) -> (Tracker, oneshot::Receiver<Outcome>) {
+    fn one(target: Option<Target>, t0: Instant) -> (Tracker, oneshot::Receiver<Result<Outcome, Error>>) {
         let (reply, rx) = oneshot::channel();
         let mut tracker = Tracker::default();
         tracker.insert(1, target.into_iter().collect(), t0 + D, reply);
@@ -1013,36 +1363,36 @@ mod tests {
         assert!(rx.try_recv().is_err(), "a state alone does not settle");
         t.incoming(&player(PlayerState::Paused), t0 + ms(2));
         t.incoming(&result(1, 0), t0 + ms(3));
-        assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed), "latched");
+        assert_eq!(rx.try_recv(), Ok(Ok(Outcome::Confirmed)), "latched");
         let (mut t, mut rx) = one(Some(Target::Level(0.3)), t0);
         t.incoming(&Incoming::Device(DeviceStatus { level: 0.3, mute: false }), t0 + ms(1));
         t.incoming(&result(1, 0), t0 + ms(2));
-        assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed), "device report first");
+        assert_eq!(rx.try_recv(), Ok(Ok(Outcome::Confirmed)), "device report first");
         let (mut t, mut rx) = one(Some(Target::Level(0.3)), t0);
         t.incoming(&result(1, 0), t0 + ms(1));
-        assert_eq!(rx.try_recv(), Ok(Outcome::Acknowledged), "a device target settles at the result");
+        assert_eq!(rx.try_recv(), Ok(Ok(Outcome::Acknowledged)), "a device target settles at the result");
         let (mut t, mut rx) = one(None, t0);
         t.incoming(&result(2, 0), t0 + ms(1));
         assert!(rx.try_recv().is_err(), "another id");
         t.incoming(&result(1, 0), t0 + ms(2));
-        assert_eq!(rx.try_recv(), Ok(Outcome::Acknowledged));
+        assert_eq!(rx.try_recv(), Ok(Ok(Outcome::Acknowledged)));
         let (mut t, mut rx) = one(Some(Target::Mute(true)), t0);
         t.incoming(&result(1, 1002), t0 + ms(1));
-        assert_eq!(rx.try_recv(), Ok(Outcome::Rejected(1002)));
+        assert_eq!(rx.try_recv(), Ok(Ok(Outcome::Rejected(1002))));
         let (mut t, mut rx) = one(Some(Target::Playing), t0);
         t.incoming(&result(1, 0), t0 + ms(1));
         assert_eq!(t.next_deadline(), Some(t0 + D));
         t.settle(t0 + D - ms(1));
         assert!(rx.try_recv().is_err());
         t.settle(t0 + D);
-        assert_eq!(rx.try_recv(), Ok(Outcome::Acknowledged));
+        assert_eq!(rx.try_recv(), Ok(Ok(Outcome::Acknowledged)));
         assert_eq!(t.next_deadline(), None);
         let (mut t, mut rx) = one(Some(Target::Playing), t0);
         t.settle(t0 + D);
-        assert_eq!(rx.try_recv(), Ok(Outcome::Unconfirmed));
+        assert_eq!(rx.try_recv(), Ok(Ok(Outcome::Unconfirmed)));
         let (mut t, mut rx) = one(Some(Target::Playing), t0);
         t.close(t0 + ms(1));
-        assert_eq!(rx.try_recv(), Ok(Outcome::Unconfirmed));
+        assert_eq!(rx.try_recv(), Ok(Ok(Outcome::Unconfirmed)));
     }
 
     /// `pause` does not latch: the latest player report must be paused once the result is in.
@@ -1058,20 +1408,20 @@ mod tests {
         t.incoming(&result(1, 0), t0 + ms(3));
         assert!(rx.try_recv().is_err(), "playing was the latest word when the result came");
         t.settle(t0 + D);
-        assert_eq!(rx.try_recv(), Ok(Outcome::Acknowledged));
+        assert_eq!(rx.try_recv(), Ok(Ok(Outcome::Acknowledged)));
         // The measured order: paused, then the result.
         let (mut t, mut rx) = one(paused(), t0);
         t.incoming(&player(PlayerState::Paused), t0 + ms(1));
         assert!(rx.try_recv().is_err(), "a state alone does not settle");
         t.incoming(&result(1, 0), t0 + ms(2));
-        assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed));
+        assert_eq!(rx.try_recv(), Ok(Ok(Outcome::Confirmed)));
         // The result first, the report after; and a report that is not a player report in between.
         let (mut t, mut rx) = one(paused(), t0);
         t.incoming(&result(1, 0), t0 + ms(1));
         t.incoming(&Incoming::Device(DeviceStatus { level: 0.3, mute: false }), t0 + ms(2));
         assert!(rx.try_recv().is_err());
         t.incoming(&player(PlayerState::Paused), t0 + ms(3));
-        assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed));
+        assert_eq!(rx.try_recv(), Ok(Ok(Outcome::Confirmed)));
     }
 
     /// `play_tracks`: the entry current in the queue loaded, then PLAYING. A playing report for
@@ -1088,7 +1438,7 @@ mod tests {
         for (i, m) in [queue("q"), media("e-1"), player(PlayerState::Paused), player(PlayerState::Buffering), result(1, 0), media("e-1")].iter().enumerate() { t.incoming(m, t0 + ms(i as u64)); }
         assert!(rx.try_recv().is_err(), "not playing yet");
         t.incoming(&player(PlayerState::Playing), t0 + ms(9));
-        assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed));
+        assert_eq!(rx.try_recv(), Ok(Ok(Outcome::Confirmed)));
         // Another controller's queue arrives between the entry and the playing report.
         let (mut t, mut rx) = one(started(), t0);
         for (i, m) in [queue("q"), media("e-1"), result(1, 0), queue("theirs"), player(PlayerState::Playing)].iter().enumerate() { t.incoming(m, t0 + ms(i as u64)); }
@@ -1100,7 +1450,7 @@ mod tests {
         for (i, m) in [queue("q"), player(PlayerState::Playing), media("e-1")].iter().enumerate() { t.incoming(m, t0 + ms(7 + i as u64)); }
         assert!(rx.try_recv().is_err(), "the entry was not reported again before that playing report");
         t.incoming(&player(PlayerState::Playing), t0 + ms(10));
-        assert_eq!(rx.try_recv(), Ok(Outcome::Confirmed));
+        assert_eq!(rx.try_recv(), Ok(Ok(Outcome::Confirmed)));
     }
 
     /// A write can stall past a deadline (the loop does not poll deadlines meanwhile): closing
@@ -1114,8 +1464,8 @@ mod tests {
         t.incoming(&result(1, 0), t0 + Duration::from_millis(1));
         t.incoming(&result(2, 0), t0 + Duration::from_millis(1));
         t.close(t0 + D + Duration::from_secs(3));
-        assert_eq!(overdue.try_recv(), Ok(Outcome::Acknowledged), "result 0, no target state, past its deadline");
-        assert_eq!(fresh.try_recv(), Ok(Outcome::Unconfirmed), "not yet expired");
+        assert_eq!(overdue.try_recv(), Ok(Ok(Outcome::Acknowledged)), "result 0, no target state, past its deadline");
+        assert_eq!(fresh.try_recv(), Ok(Ok(Outcome::Unconfirmed)), "not yet expired");
     }
 
     #[test]
@@ -1126,7 +1476,7 @@ mod tests {
             let (mut t, mut rx) = one(target, t0);
             t.incoming(&player(PlayerState::Paused), t0 + Duration::from_millis(1));
             t.incoming(&result(1, code), late);
-            assert_eq!(rx.try_recv(), Ok(Outcome::Unconfirmed), "result {code} at t > deadline");
+            assert_eq!(rx.try_recv(), Ok(Ok(Outcome::Unconfirmed)), "result {code} at t > deadline");
         }
     }
 
@@ -1136,6 +1486,281 @@ mod tests {
         let (mut t, mut rx) = one(Some(Target::Paused { held: false }), t0);
         t.incoming(&result(1, 0), t0 + Duration::from_millis(1));
         t.incoming(&player(PlayerState::Paused), t0 + D + Duration::from_millis(1));
-        assert_eq!(rx.try_recv(), Ok(Outcome::Acknowledged));
+        assert_eq!(rx.try_recv(), Ok(Ok(Outcome::Acknowledged)));
+    }
+
+    fn media(item: &str) -> Incoming { Incoming::Media(crate::Media { item_id: item.into(), media_id: "42".into(), title: None, artists: vec![], album: None, duration_ms: None, image_url: None }) }
+    fn queue(id: &str) -> Incoming { Incoming::Queue(crate::QueueRef { queue_id: id.into(), repeat_mode: "OFF".into(), shuffled: false }) }
+
+    #[test]
+    fn the_new_types_hide_ids_and_clones_share_the_cancel_flag() {
+        let cancel = Cancel::default();
+        let shared = cancel.clone();
+        assert!(!shared.is_cancelled());
+        cancel.cancel();
+        assert!(shared.is_cancelled(), "clones share one flag");
+        // A flag the caller already owns: the same one, not a copy of its value.
+        let theirs = Arc::new(AtomicBool::new(false));
+        let wrapped = Cancel::from(theirs.clone());
+        theirs.store(true, Ordering::SeqCst);
+        assert!(wrapped.is_cancelled());
+        let guard = Guard { queue_id: "q-secret".into(), item_id: Some("e-secret".into()) };
+        let prepared = PreparedQueue { queue_url: "http://127.0.0.1:1/v1/queues".into(), queue_id: "q-secret".into(), entry_ids: vec!["e-secret".into()], tracks: vec![] };
+        assert_eq!((prepared.queue_id(), prepared.entry_ids()), ("q-secret", &["e-secret".to_owned()][..]));
+        for shown in [format!("{guard:?}"), format!("{prepared:?}")] { assert!(!shown.contains("secret") && !shown.contains("127.0.0.1"), "{shown}"); }
+        for e in [Error::GuardFailed, Error::NoBarrier, Error::Cancelled] { assert!(!e.to_string().is_empty() && e != Error::Closed); }
+        assert_eq!(Err::<Outcome, _>(Error::Cancelled), Err(Error::Cancelled), "errors compare");
+    }
+
+    /// The guard compares with the mirror: the queue always, the entry when it names one.
+    #[test]
+    fn a_guard_holds_only_for_the_queue_and_entry_the_mirror_shows() {
+        let guard = |queue: &str, item: Option<&str>| Guard { queue_id: queue.into(), item_id: item.map(Into::into) };
+        let mut state = State::new();
+        assert!(!guard("q", None).holds(&state), "no queue reported: nothing to compare with");
+        apply(&mut state, &queue("q"));
+        assert!(guard("q", None).holds(&state));
+        assert!(!guard("other", None).holds(&state));
+        assert!(!guard("q", Some("e-1")).holds(&state), "no entry reported");
+        apply(&mut state, &media("e-1"));
+        assert!(guard("q", Some("e-1")).holds(&state));
+        assert!(!guard("q", Some("e-2")).holds(&state));
+        assert!(!guard("other", Some("e-1")).holds(&state));
+    }
+
+    fn ending(spacing: Duration) -> Ending { Ending { state: watch::channel(State::new()).0, pending: Tracker::default(), held: vec![], deferred: vec![], last_load: None, spacing } }
+
+    /// A job with no targets, and its reply.
+    fn job(id: u64, command: Command, barrier: bool, guard: Option<Guard>, cancel: Option<Cancel>, deadline: Instant) -> (Job, oneshot::Receiver<Result<Outcome, Error>>) {
+        let (reply, rx) = oneshot::channel();
+        (Job { id, load: matches!(command, Command::LoadCloudQueue { .. }), frame: command.to_json(), targets: vec![], barrier, guard, cancel, deadline, reply }, rx)
+    }
+
+    fn pause(id: u64) -> Command { Command::Pause { request_id: id } }
+    /// Unanswered and still owned by the task: neither settled nor dropped.
+    fn waiting(rx: &mut oneshot::Receiver<Result<Outcome, Error>>) -> bool { matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) }
+
+    /// The last check before the write: guard, then cancel flag. A refusal registers nothing.
+    #[test]
+    fn the_release_refuses_a_failed_guard_or_a_set_flag_and_registers_nothing() {
+        let t0 = Instant::now();
+        let mut e = ending(Duration::ZERO);
+        let guard = |queue: &str| Some(Guard { queue_id: queue.into(), item_id: None });
+        let (j, mut rx) = job(1, pause(1), true, guard("q"), Some(Cancel::default()), t0 + D);
+        assert!(e.release(j, t0).is_none());
+        assert_eq!(rx.try_recv(), Ok(Err(Error::GuardFailed)), "no queue in the mirror");
+        e.state.send_modify(|s| { apply(s, &queue("q")); });
+        let (j, mut rx) = job(2, pause(2), true, guard("other"), Some(Cancel::default()), t0 + D);
+        assert!(e.release(j, t0).is_none());
+        assert_eq!(rx.try_recv(), Ok(Err(Error::GuardFailed)));
+        let set = Cancel::default();
+        set.cancel();
+        let (j, mut rx) = job(3, pause(3), true, guard("q"), Some(set.clone()), t0 + D);
+        assert!(e.release(j, t0).is_none());
+        assert_eq!(rx.try_recv(), Ok(Err(Error::Cancelled)));
+        let (j, mut rx) = job(4, pause(4), true, guard("other"), Some(set), t0 + D);
+        assert!(e.release(j, t0).is_none());
+        assert_eq!(rx.try_recv(), Ok(Err(Error::GuardFailed)), "the guard is read first");
+        // The flag set after the job's pong was matched and before the write: read at the release.
+        let late = Cancel::default();
+        let (j, mut rx) = job(5, pause(5), true, guard("q"), Some(late.clone()), t0 + D);
+        let Some((Message::Ping(payload), _)) = e.admit(j, t0) else { panic!("a ping") };
+        assert!(waiting(&mut rx));
+        assert_eq!(e.answered_by(&payload, t0), 1, "its pong is matched");
+        let (_, j) = e.held.remove(0);
+        late.cancel();
+        assert!(e.release(j, t0).is_none());
+        assert_eq!(rx.try_recv(), Ok(Err(Error::Cancelled)));
+        // A new call whose caller has gone is not written either.
+        let (j, rx) = job(6, pause(6), true, guard("q"), Some(Cancel::default()), t0 + D);
+        drop(rx);
+        assert!(e.release(j, t0).is_none());
+        assert_eq!(e.pending.next_deadline(), None, "nothing was registered by any of these");
+        // The guard holds and the flag is clear: registered, and the frame to write comes back.
+        let (j, mut rx) = job(7, pause(7), true, guard("q"), Some(Cancel::default()), t0 + D);
+        assert!(matches!(e.release(j, t0), Some((Message::Text(_), deadline)) if deadline == t0 + D));
+        assert_eq!(e.pending.next_deadline(), Some(t0 + D));
+        assert!(waiting(&mut rx), "written, not settled");
+        // A released command is not taken back by a dropped future.
+        let (j, rx) = job(8, pause(8), true, None, None, t0 + D);
+        drop(rx);
+        assert!(e.release(j, t0).is_some());
+    }
+
+    /// A barrier job is held behind a ping; any other is released at once.
+    #[test]
+    fn admission_holds_a_barrier_job_behind_a_ping() {
+        let t0 = Instant::now();
+        let mut e = ending(Duration::ZERO);
+        let (j, _rx) = job(1, pause(1), true, None, None, t0 + D);
+        let Some((Message::Ping(payload), deadline)) = e.admit(j, t0) else { panic!("a ping") };
+        assert_eq!((e.held.len(), &e.held[0].0[..], deadline), (1, &payload[..], t0 + D));
+        assert_eq!(e.pending.next_deadline(), None, "not registered while held");
+        let (j, _rx) = job(2, Command::Play { request_id: 2 }, false, None, None, t0 + D);
+        assert!(matches!(e.admit(j, t0), Some((Message::Text(_), _))));
+        assert_eq!((e.held.len(), e.pending.next_deadline()), (1, Some(t0 + D)));
+    }
+
+    /// Out of time before the write: an error for a call that promises one, `Unconfirmed` for a
+    /// released command. No ping is begun for a job already out of time. Held jobs expire in
+    /// any order, not as a prefix.
+    #[test]
+    fn a_job_out_of_time_before_its_write_lapses() {
+        let (t0, s) = (Instant::now(), Duration::from_secs);
+        let mut e = ending(Duration::ZERO);
+        let (j, mut rx) = job(1, pause(1), true, None, Some(Cancel::default()), t0 + D);
+        assert!(e.release(j, t0 + D).is_none());
+        assert_eq!(rx.try_recv(), Ok(Err(Error::Cancelled)), "released at its deadline: never written late");
+        let (j, mut rx) = job(2, pause(2), true, None, None, t0 + D);
+        assert!(e.release(j, t0 + D).is_none());
+        assert_eq!(rx.try_recv(), Ok(Ok(Outcome::Unconfirmed)), "the plain pause keeps its released answer");
+        let (j, mut rx) = job(3, pause(3), true, None, Some(Cancel::default()), t0 + D);
+        assert!(e.admit(j, t0 + D).is_none(), "no ping for a job already out of time");
+        assert_eq!((rx.try_recv(), e.held.len()), (Ok(Err(Error::Cancelled)), 0));
+        // Held: a later deadline in front of an earlier one.
+        let (later, mut later_rx) = job(4, pause(4), true, None, None, t0 + s(28));
+        let (earlier, mut earlier_rx) = job(5, pause(5), true, None, Some(Cancel::default()), t0 + s(25));
+        let (plain, mut plain_rx) = job(6, pause(6), true, None, None, t0 + s(25));
+        for j in [later, earlier, plain] { assert!(e.admit(j, t0).is_some()); }
+        assert_eq!(e.next_wake(), Some(t0 + s(25)), "the earliest deadline, wherever it is held");
+        e.expire(t0 + s(25));
+        assert_eq!(earlier_rx.try_recv(), Ok(Err(Error::NoBarrier)));
+        assert_eq!(plain_rx.try_recv(), Ok(Ok(Outcome::Unconfirmed)));
+        assert!(waiting(&mut later_rx), "three seconds left");
+        assert_eq!(e.held.iter().map(|(_, j)| j.id).collect::<Vec<_>>(), [4]);
+    }
+
+    /// At the close, a job that was never written: `Closed` for a new call, overdue or not (its
+    /// pong may have been read); for a released command `Unconfirmed` if overdue, else `Closed`.
+    #[test]
+    fn the_close_answers_the_jobs_never_written() {
+        let t0 = Instant::now();
+        let mut e = ending(Duration::ZERO);
+        let (overdue_new, mut a) = job(1, pause(1), true, None, Some(Cancel::default()), t0);
+        let (overdue_plain, mut b) = job(2, pause(2), true, None, None, t0);
+        let (live, mut c) = job(3, pause(3), true, None, Some(Cancel::default()), t0 + D);
+        for j in [overdue_new, overdue_plain, live] { e.held.push((fresh(), j)); }
+        e.end(CloseReason::Transport);
+        assert_eq!(a.try_recv(), Ok(Err(Error::Closed)));
+        assert_eq!(b.try_recv(), Ok(Ok(Outcome::Unconfirmed)));
+        assert!(matches!(c.try_recv(), Err(oneshot::error::TryRecvError::Closed)), "dropped: its caller returns Closed");
+        assert!(e.held.is_empty());
+    }
+
+    fn load(id: u64) -> Command {
+        let track = Track { id: "42".into(), title: "T".into(), artists: vec![], album: "A".into(), duration: Duration::ZERO };
+        Command::LoadCloudQueue { access_token: format!("fake-token-{}", 4711), queue_url: "http://127.0.0.1:1/v1/queues".into(), queue_id: "q".into(), item_id: "e-1".into(), track: Box::new(track), position_ms: 0, request_id: id }
+    }
+
+    #[test]
+    fn load_spacing_defaults_to_zero_and_must_fit_the_clock() {
+        assert!(Options::default().load_spacing.is_zero() && Options::default().valid());
+        assert!(!Options { load_spacing: Duration::MAX, ..Options::default() }.valid());
+    }
+
+    /// Only loads are spaced, and only from the latest load written.
+    #[test]
+    fn a_load_inside_the_spacing_waits_and_nothing_else_does() {
+        let (t0, s) = (Instant::now(), Duration::from_secs);
+        let mut e = ending(s(10));
+        let flag = || Some(Cancel::default());
+        let (first, _r1) = job(1, load(1), false, None, flag(), t0 + D);
+        assert!(matches!(e.admit(first, t0), Some((Message::Text(_), _))), "the first load is not spaced");
+        let (second, mut r2) = job(2, load(2), false, None, flag(), t0 + s(25));
+        assert_eq!(e.spaced(&second, t0 + s(1)), Some(t0 + s(10)));
+        assert_eq!(e.deadline(&second, t0 + s(1), D), t0 + s(25), "the whole timeout, from the end of the wait");
+        assert!(e.admit(second, t0 + s(1)).is_none());
+        let (play, _r3) = job(3, Command::Play { request_id: 3 }, false, None, None, t0 + s(16));
+        assert_eq!(e.spaced(&play, t0 + s(1)), None);
+        assert!(e.admit(play, t0 + s(1)).is_some(), "a command that is not a load is written at once");
+        assert_eq!(e.next_wake(), Some(t0 + s(10)), "the end of the wait, before any deadline");
+        assert!(e.due(t0 + s(10) - Duration::from_millis(1)).is_none());
+        let due = e.due(t0 + s(10)).expect("its wait is over");
+        assert!(due.id == 2 && e.due(t0 + s(10)).is_none() && waiting(&mut r2));
+        assert!(matches!(e.admit(due, t0 + s(10)), Some((Message::Text(_), _))));
+        assert_eq!(e.last_load, Some(t0 + s(10)), "the write just begun is what the next load is spaced from");
+    }
+
+    /// Design §1.7, "Deadline order": a load sent back to its spacing wait ends up held behind
+    /// a newer pause, with the earlier deadline. It expires at its own, and the pause does not.
+    #[test]
+    fn a_respaced_load_expires_at_its_own_deadline_behind_a_newer_pause() {
+        let (t0, s) = (Instant::now(), Duration::from_secs);
+        let mut e = ending(s(10));
+        e.state.send_modify(|st| { apply(st, &queue("q")); });
+        let flag = || Some(Cancel::default());
+        // L1, unguarded, is written at t0.
+        let (l1, _r1) = job(1, load(1), false, None, flag(), t0 + D);
+        assert!(e.admit(l1, t0).is_some());
+        // L2, guarded, arrives at 1 s: it waits until 10 s, so its deadline is 10 s + 15 s.
+        let (l2, mut r2) = job(2, load(2), true, Some(Guard { queue_id: "q".into(), item_id: None }), flag(), t0 + s(25));
+        assert!(e.admit(l2, t0 + s(1)).is_none());
+        let l2 = e.due(t0 + s(10)).expect("L2's wait is over");
+        assert!(matches!(e.admit(l2, t0 + s(10)), Some((Message::Ping(_), _))), "now its ping");
+        // L3, unguarded, is written at 11 s: outside L1's spacing.
+        let (l3, _r3) = job(3, load(3), false, None, flag(), t0 + s(26));
+        assert!(matches!(e.admit(l3, t0 + s(11)), Some((Message::Text(_), _))));
+        // L2's pong at 12 s is inside L3's spacing: back to wait, unwritten, its guard not yet read.
+        let (_, l2) = e.held.remove(0);
+        assert!(e.release(l2, t0 + s(12)).is_none());
+        assert!(waiting(&mut r2));
+        // A pause arrives at 13 s and is held: deadline 28 s.
+        let (p, mut rp) = job(4, pause(4), true, None, None, t0 + s(28));
+        assert!(e.admit(p, t0 + s(13)).is_some());
+        // L2's second wait ends at 21 s: a new ping, held behind the pause, its deadline unchanged.
+        let l2 = e.due(t0 + s(21)).expect("L2's second wait is over");
+        assert!(matches!(e.admit(l2, t0 + s(21)), Some((Message::Ping(_), deadline)) if deadline == t0 + s(25)));
+        assert_eq!(e.held.iter().map(|(_, j)| j.id).collect::<Vec<_>>(), [4, 2]);
+        e.pending.settle(t0 + s(21));
+        assert_eq!(e.next_wake(), Some(t0 + s(25)), "L2's deadline, though it is held second");
+        e.expire(t0 + s(25));
+        assert_eq!(r2.try_recv(), Ok(Err(Error::NoBarrier)));
+        assert!(waiting(&mut rp), "the pause has three seconds left");
+        assert_eq!(e.held.iter().map(|(_, j)| j.id).collect::<Vec<_>>(), [4]);
+    }
+
+    /// A load whose guard stops holding during its spacing wait is refused behind its new ping,
+    /// and an unwritten load does not move the spacing.
+    #[test]
+    fn a_respaced_load_reads_its_guard_after_the_wait() {
+        let (t0, s) = (Instant::now(), Duration::from_secs);
+        let mut e = ending(s(10));
+        e.state.send_modify(|st| { apply(st, &queue("q")); });
+        let (l1, _r1) = job(1, load(1), false, None, Some(Cancel::default()), t0 + D);
+        assert!(e.admit(l1, t0).is_some());
+        let (l2, mut r2) = job(2, load(2), true, Some(Guard { queue_id: "q".into(), item_id: None }), Some(Cancel::default()), t0 + s(25));
+        assert!(e.admit(l2, t0 + s(1)).is_none());
+        e.state.send_modify(|st| { apply(st, &queue("theirs")); });
+        let l2 = e.due(t0 + s(10)).expect("its wait is over");
+        assert!(matches!(e.admit(l2, t0 + s(10)), Some((Message::Ping(_), _))));
+        let (_, l2) = e.held.remove(0);
+        assert!(e.release(l2, t0 + s(11)).is_none());
+        assert_eq!(r2.try_recv(), Ok(Err(Error::GuardFailed)));
+        assert_eq!(e.last_load, Some(t0));
+    }
+
+    /// A load whose deadline passes during a second spacing wait was never written: `Cancelled`
+    /// for a new call, `Unconfirmed` for a released one. At the close both follow the close rule.
+    #[test]
+    fn a_load_out_of_time_in_its_spacing_wait_lapses() {
+        let (t0, s) = (Instant::now(), Duration::from_secs);
+        let mut e = ending(s(10));
+        let (l1, _r1) = job(1, load(1), false, None, Some(Cancel::default()), t0 + D);
+        assert!(e.admit(l1, t0).is_some());
+        let (l2, mut r2) = job(2, load(2), false, None, Some(Cancel::default()), t0 + s(5));
+        let (l3, mut r3) = job(3, load(3), false, None, None, t0 + s(5));
+        assert!(e.release(l2, t0 + s(1)).is_none() && e.release(l3, t0 + s(1)).is_none(), "inside the spacing: deferred");
+        assert_eq!(e.next_wake(), Some(t0 + s(5)), "their deadline comes before the end of their wait");
+        e.expire(t0 + s(5));
+        assert_eq!((r2.try_recv(), r3.try_recv()), (Ok(Err(Error::Cancelled)), Ok(Ok(Outcome::Unconfirmed))));
+        assert!(e.deferred.is_empty());
+        // Deferred at the close: an overdue new call is `Closed`; a live one is dropped.
+        let (l4, mut r4) = job(4, load(4), false, None, Some(Cancel::default()), t0);
+        let (l5, mut r5) = job(5, load(5), false, None, Some(Cancel::default()), t0 + D);
+        e.deferred.extend([(t0 + s(10), l4), (t0 + s(10), l5)]);
+        e.end(CloseReason::Transport);
+        assert_eq!(r4.try_recv(), Ok(Err(Error::Closed)));
+        assert!(matches!(r5.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+        assert!(e.deferred.is_empty());
     }
 }
