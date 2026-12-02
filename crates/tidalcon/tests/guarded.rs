@@ -427,8 +427,8 @@ async fn commands_after_close_are_closed() {
 ///
 /// The stall is observed, not waited for: a load whose cancel flag is already set is refused by a
 /// responsive task as soon as it picks it up (microseconds), without a write. The task awaits
-/// nothing but writes in its loop, so such a probe left unanswered for `STALLED` means it is
-/// inside one; that probe is then the queued, unwritten command.
+/// nothing but writes in its loop, so a probe left unanswered for `STALLED` is strong evidence, not proof, that it is
+/// inside one (scheduling or the request channel can also delay it); that probe is then the queued, unwritten command.
 #[tokio::test]
 async fn close_falls_back_to_abort_and_settles_by_the_written_rule() {
     const STALLED: Duration = Duration::from_millis(500);

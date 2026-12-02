@@ -604,7 +604,7 @@ impl Session {
     /// When the session ends, the final state (with [`Connection::Closed`]) stays readable.
     /// `Closed` is published before the session finishes closing the connection; a receiver that
     /// has not yet seen it gets `Ok(())` from its next `changed`, and an error from `changed`
-    /// only after that, once the session's task has ended.
+    /// only after that, once its terminal duties have run and the watch sender has dropped.
     ///
     /// # Examples
     ///

@@ -544,8 +544,8 @@ Adding to the queue, shuffle, repeat and choosing the audio quality are not impl
 
 ## 10. Leaving, and losing the connection
 
-`session.detach().await` leaves politely: it closes the connection and returns within about
-three seconds. **Playback continues**, and other controllers stay attached. Dropping the
+`session.detach().await` leaves politely: it closes the connection and normally returns within about
+three seconds (the bound is qualified below). **Playback continues**, and other controllers stay attached. Dropping the
 `Session` also leaves, in the background and without that time bound. `session.close().await`
 leaves the same way through `&self`: use it for a session shared in an `Arc` while commands are
 in flight. When it returns, the state shows `Closed`, every command in flight has settled as under
@@ -579,7 +579,7 @@ When that happens:
   `Err(Error::InvalidArgument)` first);
 - the last state stays readable. `Closed` is published before the connection has finished
   closing: a `state()` receiver that has not yet seen it gets `Ok(())` from its next `changed()`,
-  and an error only from the call after that, once the session's task has ended.
+  and an error only from the call after that, once its terminal duties have run and the watch sender has dropped.
 
 **There is no automatic reconnect.** If you want one, attach again, and wait between attempts:
 
