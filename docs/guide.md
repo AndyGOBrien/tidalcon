@@ -227,7 +227,7 @@ returns when it does. It does not change anything on the receiver.
 
 A `Session` is `Send + Sync`, and its commands and `state()` take `&self`. Put it in an `Arc` to
 use it from several tasks; commands may be awaited concurrently. Only `detach` needs ownership
-of the session.
+of the session; `close()` does the same through `&self`, while other tasks still hold it.
 
 ## 7. Reading state
 
@@ -544,9 +544,18 @@ Adding to the queue, shuffle, repeat and choosing the audio quality are not impl
 
 ## 10. Leaving, and losing the connection
 
-`session.detach().await` leaves politely: it closes the connection and returns within about
-three seconds. **Playback continues**, and other controllers stay attached. Dropping the
-`Session` also leaves, in the background and without that time bound.
+`session.detach().await` leaves politely: it closes the connection and normally returns within about
+three seconds (the bound is qualified below). **Playback continues**, and other controllers stay attached. Dropping the
+`Session` also leaves, in the background and without that time bound. `session.close().await`
+leaves the same way through `&self`: use it for a session shared in an `Arc` while commands are
+in flight. When it returns, the state shows `Closed`, every command in flight has settled as under
+`detach`, and the close handshake has finished or been abandoned; the session's task releases the
+socket immediately afterwards (`close` does not wait for that; `detach` does). A later command
+returns `Error::Closed`, unless it refuses its arguments first (`InvalidArgument`).
+
+Both `detach` and `close` wait up to three seconds, then abort the task and wait for its cleanup.
+That last wait has no bound of its own: the runtime running the session's task must be making
+progress, and you must not hold a `state().borrow()` guard across the `.await`.
 
 The library never ends the receiver's session for everyone, and has no command to stop playback
 other than `pause()`.
@@ -556,7 +565,7 @@ A session can also end without you asking. `State::connection` then becomes
 
 | `CloseReason` | Cause |
 | --- | --- |
-| `Detached` | You called `detach()` or dropped the session. |
+| `Detached` | You called `detach()` or `close()`, or dropped the session. |
 | `SessionEnded` | The receiver announced that the session is over for everyone. Another controller ending the session was observed to cause this; a timeout on the receiver is a possible cause that was not verified. |
 | `PingTimeout` | The receiver stopped answering keepalive pings (15 s by default). It probably lost power or network. |
 | `Transport` | The connection broke, or the receiver closed it. |
@@ -566,8 +575,11 @@ When that happens:
 - commands that were already sent settle, normally as `Ok(Outcome::Unconfirmed)`;
 - commands not yet sent, and every later command, return `Err(Error::Closed)` (a `pause`, or
   with `load_spacing` a `play_track` or `play_tracks`, that was already out of time settles
-  `Ok(Outcome::Unconfirmed)`);
-- `state().changed()` returns an error, and the last state stays readable.
+  `Ok(Outcome::Unconfirmed)`; a later command that refuses its arguments returns
+  `Err(Error::InvalidArgument)` first);
+- the last state stays readable. `Closed` is published before the connection has finished
+  closing: a `state()` receiver that has not yet seen it gets `Ok(())` from its next `changed()`,
+  and an error only from the call after that, once its terminal duties have run and the watch sender has dropped.
 
 **There is no automatic reconnect.** If you want one, attach again, and wait between attempts:
 

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tidalcon::sim::{Fault, SimConfig, SimReceiver};
-use tidalcon::{Account, Cancel, Error, Guard, Guarded, MAX_TRACKS, Options, Outcome, Session, Start, State, Track};
+use tidalcon::{Account, Cancel, CloseReason, Connection, Error, Guard, Guarded, MAX_TRACKS, Options, Outcome, Session, Start, State, Track};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -373,4 +373,95 @@ async fn a_load_keeps_its_whole_timeout_after_its_spacing_wait() {
     assert_eq!((a.unwrap().outcome, b.unwrap().outcome), (Outcome::Confirmed, Outcome::Confirmed));
     assert!(before.elapsed() >= Duration::from_millis(600));
     assert_eq!(commands(&sim).len(), 2);
+}
+
+/// A guarded load still waiting for its pong when `close` is called was never written: `Closed`.
+#[tokio::test]
+async fn close_settles_an_unwritten_guarded_load_as_closed_and_writes_nothing() {
+    let (_q, sim, s) = with_queue(quick()).await;
+    let prepared = bounded(s.prepare_tracks(&account(), &tracks())).await.unwrap();
+    let (account, guard, cancel) = (account(), here(), Cancel::default());
+    sim.hold_pings(true);
+    let closer = async { until(|| sim.held_pings() >= 1).await; s.close().await; };
+    let (outcome, ()) = bounded(async { tokio::join!(s.load_prepared(&account, &prepared, Start::default(), Some(&guard), &cancel), closer) }).await;
+    assert_eq!(outcome.unwrap_err(), Error::Closed);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(commands(&sim).is_empty());
+}
+
+/// A guarded load written and not yet answered when `close` is called keeps its receipt.
+#[tokio::test]
+async fn close_after_the_write_keeps_the_receipt() {
+    let long = Duration::from_secs(3);
+    let (_q, sim, s) = with_queue(Options { command_timeout: long, ..Options::default() }).await;
+    let prepared = bounded(s.prepare_tracks(&account(), &tracks())).await.unwrap();
+    let (account, guard, cancel) = (account(), here(), Cancel::default());
+    sim.fault(Fault::NoResult);
+    let started = Instant::now();
+    let closer = async { until(|| commands(&sim).len() == 1).await; s.close().await; };
+    let (outcome, ()) = bounded(async { tokio::join!(s.load_prepared(&account, &prepared, Start::default(), Some(&guard), &cancel), closer) }).await;
+    let receipt = outcome.unwrap();
+    assert_eq!((receipt.queue_id.as_str(), receipt.entry_ids.as_slice(), receipt.outcome), ("q-1", prepared.entry_ids(), Outcome::Unconfirmed));
+    assert!(started.elapsed() < long / 2, "settled by the close, not the timeout: {:?}", started.elapsed());
+    assert_eq!(names(&sim), ["loadCloudQueue"]);
+}
+
+/// After `close`, every command is `Closed` and nothing is written.
+#[tokio::test]
+async fn commands_after_close_are_closed() {
+    let (_q, sim, s) = with_queue(quick()).await;
+    let prepared = bounded(s.prepare_tracks(&account(), &tracks())).await.unwrap();
+    bounded(s.close()).await;
+    let cancel = Cancel::default();
+    assert_eq!(bounded(s.play()).await, Err(Error::Closed));
+    assert_eq!(bounded(s.pause()).await, Err(Error::Closed));
+    assert_eq!(bounded(s.seek(Duration::ZERO)).await, Err(Error::Closed));
+    assert_eq!(bounded(s.send_if(&here(), Guarded::Pause, &cancel)).await, Err(Error::Closed));
+    assert_eq!(bounded(s.load_prepared(&account(), &prepared, Start::default(), None, &cancel)).await.unwrap_err(), Error::Closed);
+    assert!(commands(&sim).is_empty());
+}
+
+/// A write that stalls (the sim stopped reading and the socket buffers are full) keeps the task
+/// from reading `Detach`: `close` aborts it at the bound. Written commands settle `Unconfirmed`;
+/// a queued one, never written, returns `Err(Closed)`.
+///
+/// The stall is observed, not waited for: a load whose cancel flag is already set is refused by a
+/// responsive task as soon as it picks it up (microseconds), without a write. The task awaits
+/// nothing but writes in its loop, so a probe left unanswered for `STALLED` is strong evidence, not proof, that it is
+/// inside one (scheduling or the request channel can also delay it); that probe is then the queued, unwritten command.
+#[tokio::test]
+async fn close_falls_back_to_abort_and_settles_by_the_written_rule() {
+    const STALLED: Duration = Duration::from_millis(500);
+    let long = Duration::from_secs(20);
+    let (_q, sim, s) = with_queue(Options { command_timeout: long, ping_interval: Duration::from_micros(1), ping_timeout: long, ..Options::default() }).await;
+    let s = Arc::new(s);
+    let prepared = Arc::new(bounded(s.prepare_tracks(&account(), &tracks())).await.unwrap());
+    let set = Cancel::default();
+    set.cancel();
+    sim.stop_reading();
+    let mut flood = tokio::task::JoinSet::new();
+    for _ in 0..200 { let s = s.clone(); flood.spawn(async move { s.set_mute(true).await }); }
+    let mut probe = None;
+    for _ in 0..200 {
+        let (s, prepared, set) = (s.clone(), prepared.clone(), set.clone());
+        let mut p = tokio::spawn(async move { s.load_prepared(&account(), &prepared, Start::default(), None, &set).await.map(|r| r.outcome) });
+        match tokio::time::timeout(STALLED, &mut p).await {
+            Ok(answered) => { assert_eq!(answered.unwrap(), Err(Error::Cancelled), "a responsive task refuses it"); tokio::time::sleep(Duration::from_millis(50)).await; }
+            Err(_) => { probe = Some(p); break }
+        }
+    }
+    let late = probe.expect("the task stalled in a write");
+    assert_eq!(s.state().borrow().connection, Connection::Attached);
+    let started = Instant::now();
+    bounded(s.close()).await;
+    let took = started.elapsed();
+    assert_eq!(bounded(late).await.unwrap(), Err(Error::Closed), "queued behind the stalled write, never written");
+    assert!(took >= Duration::from_secs(3) && took < Duration::from_millis(3500), "aborted at the bound: {took:?}");
+    assert!(s.state().has_changed().is_err(), "the terminal duties have run");
+    assert_eq!(s.state().borrow().connection, Connection::Closed(CloseReason::Detached));
+    let mut unconfirmed = 0;
+    while let Some(outcome) = bounded(flood.join_next()).await {
+        match outcome.unwrap() { Ok(Outcome::Unconfirmed) => unconfirmed += 1, Err(Error::Closed) => {}, other => panic!("{other:?}") }
+    }
+    assert!(unconfirmed > 0, "a written command settles Unconfirmed");
 }

@@ -59,6 +59,7 @@ impl Session {
     pub async fn set_volume(&self, level: f32) -> Result<Outcome, Error>;   // 0.0..=1.0
     pub async fn set_mute(&self, mute: bool) -> Result<Outcome, Error>;
     pub async fn detach(self);           // close handshake, bounded; never sends endSession
+    pub async fn close(&self);           // detach through &self, while commands still borrow it (v0.3.1)
 }
 
 pub struct State {                       // every part is None until the receiver reports it

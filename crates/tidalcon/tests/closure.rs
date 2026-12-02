@@ -133,3 +133,78 @@ async fn a_keepalive_pong_releases_a_pause_waiting_at_the_barrier() {
     assert_eq!(outcome.unwrap(), Outcome::Confirmed);
     assert_eq!(session.state().borrow().connection, Connection::Attached);
 }
+
+/// Within the 3 second bound `close` shares with `detach`.
+const CLOSE_BOUND: Duration = Duration::from_secs(3);
+
+/// `close` through `&session` while a play borrows it: the written play settles `Unconfirmed`
+/// through the close, as under `detach`.
+#[tokio::test]
+async fn close_through_a_shared_reference_while_a_command_is_pending() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let session = attach(&sim).await;
+    sim.fault(Fault::NoResult);
+    let s = &session;
+    let started = Instant::now();
+    let closer = async { until(|| sim.received().iter().any(|m| m["command"] == "play")).await; let at = Instant::now(); s.close().await; at.elapsed() };
+    let (outcome, took) = bounded(async { tokio::join!(s.play(), closer) }).await;
+    assert_eq!(outcome.unwrap(), Outcome::Unconfirmed);
+    assert!(started.elapsed() < COMMAND_TIMEOUT / 2, "settled by the close, not the timeout: {:?}", started.elapsed());
+    assert!(took < CLOSE_BOUND, "{took:?}");
+    assert_eq!(session.state().borrow().connection, Connection::Closed(CloseReason::Detached));
+}
+
+#[tokio::test]
+async fn close_is_idempotent_and_safe_after_another_end() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let session = attach(&sim).await;
+    for bound in [CLOSE_BOUND, Duration::from_millis(100)] {
+        let started = Instant::now();
+        bounded(session.close()).await;
+        assert!(started.elapsed() < bound, "{:?}", started.elapsed());
+        assert_eq!(session.state().borrow().connection, Connection::Closed(CloseReason::Detached));
+    }
+    // Ended by the receiver first: the reason stays the receiver's.
+    let session = attach(&sim).await;
+    sim.end_session();
+    wait_for(&session, |s| s.connection == Connection::Closed(CloseReason::SessionEnded)).await;
+    let started = Instant::now();
+    bounded(session.close()).await;
+    assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+    assert_eq!(session.state().borrow().connection, Connection::Closed(CloseReason::SessionEnded));
+}
+
+#[tokio::test]
+async fn detach_after_close_returns() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let session = attach(&sim).await;
+    bounded(session.close()).await;
+    assert_eq!(session.state().borrow().connection, Connection::Closed(CloseReason::Detached));
+    let started = Instant::now();
+    bounded(session.detach()).await;
+    assert!(started.elapsed() < CLOSE_BOUND, "{:?}", started.elapsed());
+}
+
+/// The terminal duties have run once the task's `Ending`, the state watch's only sender, is gone.
+fn ended(session: &Session) -> bool { session.state().has_changed().is_err() }
+
+/// Room for scheduling on top of the 3 second bound.
+const SLACK: Duration = Duration::from_millis(500);
+
+/// No keepalive ping fires inside the test, so a sim that stops reading cannot time it out first.
+fn quiet() -> Options { Options { command_timeout: COMMAND_TIMEOUT, ping_interval: Duration::from_secs(60), ping_timeout: Duration::from_secs(60), ..Options::default() } }
+
+/// The sim never reads the Close frame, so the handshake is never answered: `close` returns
+/// only once the terminal duties have run, the handshake abandoned, within the bound.
+#[tokio::test]
+async fn close_returns_only_after_the_terminal_duties_have_run() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let session = Session::attach_with(sim.addr(), sim.pin(), USER, quiet()).await.unwrap();
+    sim.stop_reading();
+    let started = Instant::now();
+    bounded(session.close()).await;
+    let took = started.elapsed();
+    assert!(ended(&session), "the terminal duties have run when close returns (after {took:?})");
+    assert!(took < CLOSE_BOUND + SLACK, "{took:?}");
+    assert_eq!(session.state().borrow().connection, Connection::Closed(CloseReason::Detached));
+}

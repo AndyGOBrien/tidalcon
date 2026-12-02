@@ -434,10 +434,11 @@ impl Tracker {
 /// connection: it keeps the [`State`] current, sends keepalive pings, and matches results to
 /// commands. The commands and [`state`](Session::state) take `&self`, and a `Session` is
 /// `Send + Sync`, so it can be shared between tasks (in an [`Arc`](std::sync::Arc), say) and
-/// commands can be awaited concurrently. Only [`detach`](Session::detach) needs ownership.
+/// commands can be awaited concurrently. Only [`detach`](Session::detach) needs ownership;
+/// [`close`](Session::close) does the same through `&self`.
 ///
-/// A session ends when you call [`detach`](Session::detach) or drop it, when the receiver ends
-/// it, or when the connection is lost. It never reconnects: watch
+/// A session ends when you call [`detach`](Session::detach) or [`close`](Session::close) or drop
+/// it, when the receiver ends it, or when the connection is lost. It never reconnects: watch
 /// [`State::connection`] and attach again if you need to.
 ///
 /// Dropping the future of a command does not take the command back. Once issued it may still
@@ -600,8 +601,10 @@ impl Session {
     /// only the latest value, so a slow reader skips intermediate states rather than falling
     /// behind.
     ///
-    /// When the session ends, the final state (with [`Connection::Closed`]) stays readable and
-    /// `changed` returns an error.
+    /// When the session ends, the final state (with [`Connection::Closed`]) stays readable.
+    /// `Closed` is published before the session finishes closing the connection; a receiver that
+    /// has not yet seen it gets `Ok(())` from its next `changed`, and an error from `changed`
+    /// only after that, once its terminal duties have run and the watch sender has dropped.
     ///
     /// # Examples
     ///
@@ -1123,6 +1126,39 @@ impl Session {
     pub async fn detach(mut self) {
         let detach = async { let _ = self.requests.send(Request::Detach).await; let _ = (&mut self.task).await; };
         if timeout(CLOSE_TIMEOUT, detach).await.is_err() { self.task.abort(); let _ = (&mut self.task).await; }
+    }
+
+    /// Leaves the session as [`detach`](Session::detach) does, without consuming it: it can be
+    /// called while other futures still borrow the session (through an
+    /// [`Arc`](std::sync::Arc), say).
+    ///
+    /// When it returns, the session's terminal duties have run: [`State::connection`] is
+    /// [`Connection::Closed`], with [`CloseReason::Detached`] unless the session had already
+    /// ended for another reason; every command in flight has settled as `detach` describes; and
+    /// the WebSocket close handshake has finished or been abandoned. The background task releases
+    /// the socket immediately afterwards; `close` does not wait for that (`detach`, which joins
+    /// the task, does). A later command returns [`Error::Closed`], unless it refuses its
+    /// arguments first (an [`Error::InvalidArgument`], say).
+    ///
+    /// It waits up to 3 seconds, then aborts the task and waits for its cleanup. That last wait
+    /// has no bound of its own: it needs the runtime that runs the session's task to make
+    /// progress, and the caller must not hold a read guard of the [`state`](Session::state)
+    /// watch ([`borrow`](watch::Receiver::borrow)) across the `.await`. The same holds for
+    /// `detach`, which also waits for the aborted task, and whose task also writes to that watch.
+    ///
+    /// Calling it again changes nothing and returns at once. After the session ended for another
+    /// reason it changes nothing, and returns once the task has run its terminal duties.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside a Tokio runtime with the time driver enabled.
+    pub async fn close(&self) {
+        // The task's `Ending` holds the only sender of the state watch. It is dropped as the task
+        // ends, after its terminal duties and the close handshake (or by the abort, which runs
+        // them from `Drop`); the task's socket is released just after, which this does not await.
+        let ended = || { let mut state = self.state.clone(); async move { while state.changed().await.is_ok() {} } };
+        let close = async { let _ = self.requests.send(Request::Detach).await; ended().await };
+        if timeout(CLOSE_TIMEOUT, close).await.is_err() { self.task.abort(); ended().await }
     }
 }
 
