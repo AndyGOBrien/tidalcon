@@ -66,7 +66,7 @@ The crate is not on crates.io. Depend on a release tag of the git repository, an
 
 ```toml
 [dependencies]
-tidalcon = { git = "https://github.com/AndyGOBrien/tidalcon", tag = "v0.3.0" }
+tidalcon = { git = "https://github.com/AndyGOBrien/tidalcon", tag = "v0.3.1" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

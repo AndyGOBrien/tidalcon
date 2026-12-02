@@ -133,3 +133,54 @@ async fn a_keepalive_pong_releases_a_pause_waiting_at_the_barrier() {
     assert_eq!(outcome.unwrap(), Outcome::Confirmed);
     assert_eq!(session.state().borrow().connection, Connection::Attached);
 }
+
+/// Within the 3 second bound `close` shares with `detach`.
+const CLOSE_BOUND: Duration = Duration::from_secs(3);
+
+/// `close` through `&session` while a play borrows it: the written play settles `Unconfirmed`
+/// through the close, as under `detach`.
+#[tokio::test]
+async fn close_through_a_shared_reference_while_a_command_is_pending() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let session = attach(&sim).await;
+    sim.fault(Fault::NoResult);
+    let s = &session;
+    let started = Instant::now();
+    let closer = async { until(|| sim.received().iter().any(|m| m["command"] == "play")).await; let at = Instant::now(); s.close().await; at.elapsed() };
+    let (outcome, took) = bounded(async { tokio::join!(s.play(), closer) }).await;
+    assert_eq!(outcome.unwrap(), Outcome::Unconfirmed);
+    assert!(started.elapsed() < COMMAND_TIMEOUT / 2, "settled by the close, not the timeout: {:?}", started.elapsed());
+    assert!(took < CLOSE_BOUND, "{took:?}");
+    assert_eq!(session.state().borrow().connection, Connection::Closed(CloseReason::Detached));
+}
+
+#[tokio::test]
+async fn close_is_idempotent_and_safe_after_another_end() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let session = attach(&sim).await;
+    for _ in 0..2 {
+        let started = Instant::now();
+        bounded(session.close()).await;
+        assert!(started.elapsed() < CLOSE_BOUND, "{:?}", started.elapsed());
+        assert_eq!(session.state().borrow().connection, Connection::Closed(CloseReason::Detached));
+    }
+    // Ended by the receiver first: the reason stays the receiver's.
+    let session = attach(&sim).await;
+    sim.end_session();
+    wait_for(&session, |s| s.connection == Connection::Closed(CloseReason::SessionEnded)).await;
+    let started = Instant::now();
+    bounded(session.close()).await;
+    assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+    assert_eq!(session.state().borrow().connection, Connection::Closed(CloseReason::SessionEnded));
+}
+
+#[tokio::test]
+async fn detach_after_close_returns() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let session = attach(&sim).await;
+    bounded(session.close()).await;
+    assert_eq!(session.state().borrow().connection, Connection::Closed(CloseReason::Detached));
+    let started = Instant::now();
+    bounded(session.detach()).await;
+    assert!(started.elapsed() < CLOSE_BOUND, "{:?}", started.elapsed());
+}

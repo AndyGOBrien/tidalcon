@@ -374,3 +374,49 @@ async fn a_load_keeps_its_whole_timeout_after_its_spacing_wait() {
     assert!(before.elapsed() >= Duration::from_millis(600));
     assert_eq!(commands(&sim).len(), 2);
 }
+
+/// A guarded load still waiting for its pong when `close` is called was never written: `Closed`.
+#[tokio::test]
+async fn close_settles_an_unwritten_guarded_load_as_closed_and_writes_nothing() {
+    let (_q, sim, s) = with_queue(quick()).await;
+    let prepared = bounded(s.prepare_tracks(&account(), &tracks())).await.unwrap();
+    let (account, guard, cancel) = (account(), here(), Cancel::default());
+    sim.hold_pings(true);
+    let closer = async { until(|| sim.held_pings() >= 1).await; s.close().await; };
+    let (outcome, ()) = bounded(async { tokio::join!(s.load_prepared(&account, &prepared, Start::default(), Some(&guard), &cancel), closer) }).await;
+    assert_eq!(outcome.unwrap_err(), Error::Closed);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(commands(&sim).is_empty());
+}
+
+/// A guarded load written and not yet answered when `close` is called keeps its receipt.
+#[tokio::test]
+async fn close_after_the_write_keeps_the_receipt() {
+    let long = Duration::from_secs(3);
+    let (_q, sim, s) = with_queue(Options { command_timeout: long, ..Options::default() }).await;
+    let prepared = bounded(s.prepare_tracks(&account(), &tracks())).await.unwrap();
+    let (account, guard, cancel) = (account(), here(), Cancel::default());
+    sim.fault(Fault::NoResult);
+    let started = Instant::now();
+    let closer = async { until(|| commands(&sim).len() == 1).await; s.close().await; };
+    let (outcome, ()) = bounded(async { tokio::join!(s.load_prepared(&account, &prepared, Start::default(), Some(&guard), &cancel), closer) }).await;
+    let receipt = outcome.unwrap();
+    assert_eq!((receipt.queue_id.as_str(), receipt.outcome), ("q-1", Outcome::Unconfirmed));
+    assert!(started.elapsed() < long / 2, "settled by the close, not the timeout: {:?}", started.elapsed());
+    assert_eq!(names(&sim), ["loadCloudQueue"]);
+}
+
+/// After `close`, every command is `Closed` and nothing is written.
+#[tokio::test]
+async fn commands_after_close_are_closed() {
+    let (_q, sim, s) = with_queue(quick()).await;
+    let prepared = bounded(s.prepare_tracks(&account(), &tracks())).await.unwrap();
+    bounded(s.close()).await;
+    let cancel = Cancel::default();
+    assert_eq!(bounded(s.play()).await, Err(Error::Closed));
+    assert_eq!(bounded(s.pause()).await, Err(Error::Closed));
+    assert_eq!(bounded(s.seek(Duration::ZERO)).await, Err(Error::Closed));
+    assert_eq!(bounded(s.send_if(&here(), Guarded::Pause, &cancel)).await, Err(Error::Closed));
+    assert_eq!(bounded(s.load_prepared(&account(), &prepared, Start::default(), None, &cancel)).await.unwrap_err(), Error::Closed);
+    assert!(commands(&sim).is_empty());
+}

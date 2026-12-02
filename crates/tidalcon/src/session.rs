@@ -434,10 +434,11 @@ impl Tracker {
 /// connection: it keeps the [`State`] current, sends keepalive pings, and matches results to
 /// commands. The commands and [`state`](Session::state) take `&self`, and a `Session` is
 /// `Send + Sync`, so it can be shared between tasks (in an [`Arc`](std::sync::Arc), say) and
-/// commands can be awaited concurrently. Only [`detach`](Session::detach) needs ownership.
+/// commands can be awaited concurrently. Only [`detach`](Session::detach) needs ownership;
+/// [`close`](Session::close) does the same through `&self`.
 ///
-/// A session ends when you call [`detach`](Session::detach) or drop it, when the receiver ends
-/// it, or when the connection is lost. It never reconnects: watch
+/// A session ends when you call [`detach`](Session::detach) or [`close`](Session::close) or drop
+/// it, when the receiver ends it, or when the connection is lost. It never reconnects: watch
 /// [`State::connection`] and attach again if you need to.
 ///
 /// Dropping the future of a command does not take the command back. Once issued it may still
@@ -1123,6 +1124,25 @@ impl Session {
     pub async fn detach(mut self) {
         let detach = async { let _ = self.requests.send(Request::Detach).await; let _ = (&mut self.task).await; };
         if timeout(CLOSE_TIMEOUT, detach).await.is_err() { self.task.abort(); let _ = (&mut self.task).await; }
+    }
+
+    /// Closes the connection without consuming the session: what [`detach`](Session::detach)
+    /// does, callable while other futures still borrow the session (through an
+    /// [`Arc`](std::sync::Arc), say). Returns when the connection has closed, within the same
+    /// 3 second bound; [`State::connection`] is then [`Connection::Closed`], with
+    /// [`CloseReason::Detached`] unless the session had already ended for another reason.
+    /// Commands in flight settle as under `detach`. Every later command returns [`Error::Closed`].
+    ///
+    /// Calling it again, or after the session ended, returns at once and changes nothing.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside a Tokio runtime with the time driver enabled.
+    pub async fn close(&self) {
+        let closed = |s: &State| matches!(s.connection, Connection::Closed(_));
+        // An error from either means the task is gone: its `Ending` has published the close.
+        let close = async { let _ = self.requests.send(Request::Detach).await; let _ = self.state.clone().wait_for(closed).await; };
+        if timeout(CLOSE_TIMEOUT, close).await.is_err() { self.task.abort(); let _ = self.state.clone().wait_for(closed).await; }
     }
 }
 

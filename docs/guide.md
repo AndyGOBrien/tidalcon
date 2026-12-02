@@ -227,7 +227,7 @@ returns when it does. It does not change anything on the receiver.
 
 A `Session` is `Send + Sync`, and its commands and `state()` take `&self`. Put it in an `Arc` to
 use it from several tasks; commands may be awaited concurrently. Only `detach` needs ownership
-of the session.
+of the session; `close()` does the same through `&self`, while other tasks still hold it.
 
 ## 7. Reading state
 
@@ -546,7 +546,9 @@ Adding to the queue, shuffle, repeat and choosing the audio quality are not impl
 
 `session.detach().await` leaves politely: it closes the connection and returns within about
 three seconds. **Playback continues**, and other controllers stay attached. Dropping the
-`Session` also leaves, in the background and without that time bound.
+`Session` also leaves, in the background and without that time bound. `session.close().await`
+leaves the same way through `&self`, for a session shared in an `Arc` while commands are in
+flight; they settle as under `detach`, and every later command returns `Error::Closed`.
 
 The library never ends the receiver's session for everyone, and has no command to stop playback
 other than `pause()`.
@@ -556,7 +558,7 @@ A session can also end without you asking. `State::connection` then becomes
 
 | `CloseReason` | Cause |
 | --- | --- |
-| `Detached` | You called `detach()` or dropped the session. |
+| `Detached` | You called `detach()` or `close()`, or dropped the session. |
 | `SessionEnded` | The receiver announced that the session is over for everyone. Another controller ending the session was observed to cause this; a timeout on the receiver is a possible cause that was not verified. |
 | `PingTimeout` | The receiver stopped answering keepalive pings (15 s by default). It probably lost power or network. |
 | `Transport` | The connection broke, or the receiver closed it. |
