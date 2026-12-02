@@ -547,8 +547,9 @@ Adding to the queue, shuffle, repeat and choosing the audio quality are not impl
 `session.detach().await` leaves politely: it closes the connection and returns within about
 three seconds. **Playback continues**, and other controllers stay attached. Dropping the
 `Session` also leaves, in the background and without that time bound. `session.close().await`
-leaves the same way through `&self`, for a session shared in an `Arc` while commands are in
-flight; they settle as under `detach`, and every later command returns `Error::Closed`.
+does exactly what `detach` does, within the same bound, but through `&self`: use it for a session
+shared in an `Arc` while commands are in flight. They settle as under `detach`, and a later
+command returns `Error::Closed` (unless it refuses its arguments first, as `InvalidArgument`).
 
 The library never ends the receiver's session for everyone, and has no command to stop playback
 other than `pause()`.

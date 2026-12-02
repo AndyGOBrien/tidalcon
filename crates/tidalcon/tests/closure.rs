@@ -158,10 +158,10 @@ async fn close_through_a_shared_reference_while_a_command_is_pending() {
 async fn close_is_idempotent_and_safe_after_another_end() {
     let sim = SimReceiver::start(SimConfig::default()).await;
     let session = attach(&sim).await;
-    for _ in 0..2 {
+    for bound in [CLOSE_BOUND, Duration::from_millis(100)] {
         let started = Instant::now();
         bounded(session.close()).await;
-        assert!(started.elapsed() < CLOSE_BOUND, "{:?}", started.elapsed());
+        assert!(started.elapsed() < bound, "{:?}", started.elapsed());
         assert_eq!(session.state().borrow().connection, Connection::Closed(CloseReason::Detached));
     }
     // Ended by the receiver first: the reason stays the receiver's.
@@ -183,4 +183,58 @@ async fn detach_after_close_returns() {
     let started = Instant::now();
     bounded(session.detach()).await;
     assert!(started.elapsed() < CLOSE_BOUND, "{:?}", started.elapsed());
+}
+
+/// The task has ended once its `Ending`, the state watch's only sender, is gone.
+fn ended(session: &Session) -> bool { session.state().has_changed().is_err() }
+
+/// Room for scheduling on top of the 3 second bound.
+const SLACK: Duration = Duration::from_millis(500);
+
+/// No keepalive ping fires inside the test, so a sim that stops reading cannot time it out first.
+fn quiet() -> Options { Options { command_timeout: COMMAND_TIMEOUT, ping_interval: Duration::from_secs(60), ping_timeout: Duration::from_secs(60), ..Options::default() } }
+
+/// The sim never reads the Close frame, so the handshake is never answered: `close` returns
+/// only once the task is over, the handshake abandoned, within the bound.
+#[tokio::test]
+async fn close_returns_only_after_the_task_has_ended() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let session = Session::attach_with(sim.addr(), sim.pin(), USER, quiet()).await.unwrap();
+    sim.stop_reading();
+    let started = Instant::now();
+    bounded(session.close()).await;
+    let took = started.elapsed();
+    assert!(ended(&session), "the task is over when close returns (after {took:?})");
+    assert!(took < CLOSE_BOUND + SLACK, "{took:?}");
+    assert_eq!(session.state().borrow().connection, Connection::Closed(CloseReason::Detached));
+}
+
+/// A write that stalls (the sim stopped reading and the socket buffers are full) keeps the task
+/// from reading `Detach`: `close` aborts it at the bound. Written commands settle `Unconfirmed`;
+/// queued ones, never written, return `Err(Closed)`.
+#[tokio::test]
+async fn close_falls_back_to_abort_and_settles_by_the_written_rule() {
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let long = Duration::from_secs(20);
+    let options = Options { command_timeout: long, ping_interval: Duration::from_micros(1), ping_timeout: long, ..Options::default() };
+    let session = std::sync::Arc::new(Session::attach_with(sim.addr(), sim.pin(), USER, options).await.unwrap());
+    sim.stop_reading();
+    let mut flood = tokio::task::JoinSet::new();
+    for _ in 0..200 { let s = session.clone(); flood.spawn(async move { s.set_mute(true).await }); }
+    tokio::time::sleep(Duration::from_millis(1500)).await; // the buffers fill in about 0.7 s
+    assert_eq!(session.state().borrow().connection, Connection::Attached);
+    // Issued behind the stalled write: it stays in the queue, never written.
+    let late = { let s = session.clone(); tokio::spawn(async move { s.set_mute(false).await }) };
+    let started = Instant::now();
+    bounded(session.close()).await;
+    let took = started.elapsed();
+    assert_eq!(bounded(late).await.unwrap(), Err(Error::Closed));
+    assert!(took >= CLOSE_BOUND && took < CLOSE_BOUND + SLACK, "aborted at the bound: {took:?}");
+    assert!(ended(&session));
+    assert_eq!(session.state().borrow().connection, Connection::Closed(CloseReason::Detached));
+    let mut unconfirmed = 0;
+    while let Some(outcome) = bounded(flood.join_next()).await {
+        match outcome.unwrap() { Ok(Outcome::Unconfirmed) => unconfirmed += 1, Err(Error::Closed) => {}, other => panic!("{other:?}") }
+    }
+    assert!(unconfirmed > 0, "a written command settles Unconfirmed");
 }

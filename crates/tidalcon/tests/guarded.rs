@@ -401,7 +401,7 @@ async fn close_after_the_write_keeps_the_receipt() {
     let closer = async { until(|| commands(&sim).len() == 1).await; s.close().await; };
     let (outcome, ()) = bounded(async { tokio::join!(s.load_prepared(&account, &prepared, Start::default(), Some(&guard), &cancel), closer) }).await;
     let receipt = outcome.unwrap();
-    assert_eq!((receipt.queue_id.as_str(), receipt.outcome), ("q-1", Outcome::Unconfirmed));
+    assert_eq!((receipt.queue_id.as_str(), receipt.entry_ids.as_slice(), receipt.outcome), ("q-1", prepared.entry_ids(), Outcome::Unconfirmed));
     assert!(started.elapsed() < long / 2, "settled by the close, not the timeout: {:?}", started.elapsed());
     assert_eq!(names(&sim), ["loadCloudQueue"]);
 }
