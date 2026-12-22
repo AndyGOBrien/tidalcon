@@ -44,22 +44,23 @@ pub struct Options {
     /// the controller. Default: 15 s.
     pub admission_timeout: Duration,
     /// How long a command waits for its result and its target state before it settles with
-    /// what it has. Default: 15 s. The clock starts when the session's task picks the command
-    /// up to send it, so time spent queued behind other commands is not counted, nor is a load's
-    /// first wait for [`load_spacing`](Options::load_spacing), and a stalled network write can
-    /// delay the answer further.
+    /// what it has. Default: 15 s. Only a load that is buffering goes on past it, to
+    /// [`start_timeout`](Options::start_timeout). The clock starts when the session's task picks
+    /// the command up to send it, so time spent queued behind other commands is not counted, nor
+    /// is a load's first wait for [`load_spacing`](Options::load_spacing), and a stalled network
+    /// write can delay the answer further.
     pub command_timeout: Duration,
     /// How long a load ([`Session::play_track`], [`Session::play_tracks`],
     /// [`Session::load_prepared`]) may take to start playing while the receiver reports that it
     /// is buffering the entry loaded. Default: 30 s. The clock is
     /// [`command_timeout`](Options::command_timeout)'s own, started at the same moment.
     ///
-    /// A receiver in standby needs this: one measured (a Denon AVR-X1800H, 2026-12-22) reported
-    /// `Buffering` within 0.4 s of the load and `Playing` 12.4 to 13.0 s after it. This is a
-    /// second, later limit, not a replacement: a load whose entry is not reported as buffering
-    /// when `command_timeout` runs out settles then, and one that stops buffering after that
-    /// without playing settles at that report. A value no longer than `command_timeout` adds
-    /// nothing.
+    /// It is there for a receiver in standby, which has to wake first: one measured (a Denon
+    /// AVR-X1800H, 2026-12-22) reported `Buffering` within 0.4 s of the load and `Playing` 12.4 to
+    /// 13.0 s after it, close to the default `command_timeout`. This is a second, later limit, not
+    /// a replacement: a load whose entry is not reported as buffering when `command_timeout` runs
+    /// out settles then, and one that stops buffering after that without playing settles at that
+    /// report. A value no longer than `command_timeout` adds nothing.
     pub start_timeout: Duration,
     /// How often a keepalive ping is sent. Default: 5 s.
     pub ping_interval: Duration,
@@ -108,7 +109,8 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 ///
 /// A receiver answers a command twice over: with a result code addressed to the sender, and
 /// with a state report sent to every controller. `Outcome` records which of the two arrived
-/// before [`Options::command_timeout`] ran out.
+/// before [`Options::command_timeout`] ran out, or [`Options::start_timeout`] for a load whose
+/// entry the receiver was still reporting as buffering then.
 ///
 /// Each command aims for a particular state:
 ///
@@ -816,7 +818,7 @@ impl Session {
     ///
     /// The check is of reports, in order; it is not atomic. See [`Guard`].
     ///
-    /// Run against the simulator only: no guarded command has been sent to a real receiver.
+    /// Run against the simulator only: this call has not been sent to a real receiver.
     ///
     /// # Errors
     ///
@@ -875,10 +877,13 @@ impl Session {
     /// attached to the receiver, including the official apps, see the new track too.
     ///
     /// Each HTTP request to the queue service is bounded by 15 seconds, on top of
-    /// [`Options::command_timeout`] for the receiver's answer. Nothing is retried, and
-    /// redirects are not followed. With [`Options::load_spacing`] set, the load may first wait
-    /// its turn. If its time runs out while it waits, the outcome is [`Outcome::Unconfirmed`]
-    /// and the load was not sent.
+    /// [`Options::command_timeout`] for the receiver's answer, or [`Options::start_timeout`]
+    /// while the receiver reports this track as buffering: a receiver in standby has to wake
+    /// first, and one measured played 12.4 to 13.0 s after the load. Nothing is retried, and
+    /// redirects are not followed. Do not call this again because a start is slow: a second load
+    /// restarts it and creates a second queue, and was measured to play no sooner. With
+    /// [`Options::load_spacing`] set, the load may first wait its turn. If its time runs out while
+    /// it waits, the outcome is [`Outcome::Unconfirmed`] and the load was not sent.
     ///
     /// # Errors
     ///
@@ -1058,7 +1063,8 @@ impl Session {
     /// load it again if you still want it. `Ok` means a write was begun; the receipt carries
     /// the [`Outcome`], with the rules of [`play_tracks`](Session::play_tracks).
     ///
-    /// Run against the simulator only: no guarded load has been sent to a real receiver.
+    /// Guarded loads have run against one real receiver, a Denon AVR-X1800H, from standby and
+    /// awake (2026-12-22, eight loads; protocol reference, section 26).
     ///
     /// # Errors
     ///

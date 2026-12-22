@@ -420,3 +420,36 @@ impl Session {
   owned by the close (`held` or `deferred`) and answer `Closed`. The pause-during-spacing test
   relies on a pause settling within a one second spacing. Not guaranteed: strict first-come order between a load waiting
   for spacing and one picked up as the slot opens.
+
+## Addendum 2026-12-22: a start on a receiver in standby, v0.4.0
+
+Measured first (protocol reference, section 26): a Denon in standby is admitted in 0.15 s, reports
+the loaded entry as BUFFERING within 0.4 s and PLAYING 12.4 to 13.0 s after the load.
+
+```rust
+// Options: start_timeout: Duration, default 30 s.
+// sim::Fault: SlowStart(Duration).
+```
+
+- **One rule.** A load (`play_track`, `play_tracks`, `load_prepared`) settles at its deadline
+  (`command_timeout`) as before, unless the receiver's latest report is BUFFERING on the entry
+  loaded, in the queue loaded. Then it settles at its limit: `start_timeout` from the same moment,
+  or the deadline if that is later.
+  - BUFFERING counts only if read after the entry was reported current, as PLAYING does.
+  - Leaving BUFFERING before the deadline: settled at the deadline. After it: at that report.
+  - PLAYING after the deadline with no result code yet: the result is waited for, to the limit.
+  - A nonzero result settles the call at once, as before.
+- **What it does not extend:** the wait for a pong, for spacing or for a write. Those stay inside
+  `command_timeout`.
+- **No retry.** No second attach and no second load: attaching did not fail, and a repeated load
+  made a second queue without starting sooner.
+- `start_timeout` must be nonzero and, with `load_spacing`, fit the clock: `InvalidArgument`.
+- **Simulator.** `Fault::SlowStart(delay)` answers a load with the queue, the entry, BUFFERING and
+  result 0, then PLAYING after `delay`, unless the queue, entry or player state was reported anew.
+- **Source-breaking:** `Options` gained a public field, and `sim::Fault` a variant. Hence 0.4.0.
+  Code that writes `..Options::default()` compiles unchanged, and its loads can now take up to 30 s
+  to settle.
+- Tests: `a_start_that_is_buffering_…` and `a_start_that_is_not_buffering_…` in `session.rs`;
+  `a_start_slower_than_…`, `a_start_that_never_plays_…`, `a_receiver_that_reports_nothing_…` and
+  `a_slow_start_gives_way_to_a_pause` in `tests/play_track.rs`; `a_guarded_load_waits_for_a_slow_start`
+  in `tests/guarded.rs`. The released rule has not run against a receiver.

@@ -30,8 +30,8 @@ async fn main() -> Result<(), tidalcon::Error> {
 ```
 
 > **Status: proof of concept.** Built from measurements of real devices, not from an official
-> specification, and verified live against one receiver model. Not published to crates.io. See
-> [Status and limits](#status-and-limits).
+> specification, and verified live on two receiver models, most of it on one. Not published to
+> crates.io. See [Status and limits](#status-and-limits).
 
 ## What it does
 
@@ -47,7 +47,9 @@ async fn main() -> Result<(), tidalcon::Error> {
   plays through by itself (`play_tracks`), and learn which one it is on.
 - **Act only if the receiver is still where you saw it**: create a queue ahead of time
   (`prepare_tracks`), and load, pause or seek only while the receiver still reports your queue
-  (`load_prepared`, `send_if`). Simulator-tested only.
+  (`load_prepared`, `send_if`).
+- **Wait for a receiver in standby**: a start may take up to 30 seconds while the receiver reports
+  that it is loading the track (`Options::start_timeout`).
 - **Test without hardware**: a simulated receiver for your own test suite (feature `sim`).
 
 ## Documentation
@@ -66,7 +68,7 @@ The crate is not on crates.io. Depend on a release tag of the git repository, an
 
 ```toml
 [dependencies]
-tidalcon = { git = "https://github.com/AndyGOBrien/tidalcon", tag = "v0.3.1" }
+tidalcon = { git = "https://github.com/AndyGOBrien/tidalcon", tag = "v0.4.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -111,9 +113,11 @@ Known limits:
   track does to a list is unknown. No shuffle or repeat, and no choice of audio quality (it
   always asks for the highest). Whether playback continues after the access token expires is
   unknown.
-- **Other receiver models are untested.**
+- **Other receiver models are untested**, except a Denon AVR-X1800H: attaching, guarded loads and
+  `pause`, from standby and awake (2026-12-22; protocol reference, section 26).
 - **Nothing is ever retried.** A command that gets no answer is reported as `Unconfirmed`; it
-  may still have taken effect. (An error from `load_prepared` or `send_if` is different: that
+  may still have taken effect. A slow start is waited for, not repeated: a second load was measured
+  to start no sooner. (An error from `load_prepared` or `send_if` is different: that
   command was not sent.)
 - **IPv6-only receivers on link-local addresses cannot be reached.**
 - The user id's length is not checked (it must be ASCII digits).

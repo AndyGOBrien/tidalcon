@@ -221,9 +221,12 @@ returns when it does. It does not change anything on the receiver.
   never reports stay `None`.
   [Section 7](#7-reading-state) shows how to wait for the parts you need.
 - Connecting is bounded by 10 seconds and admission by 15 seconds. `Session::attach_with` takes
-  an `Options` value to change the admission, command and keepalive timings. The default ping
-  interval (5 s) is the one the official Android app uses; the 15 second timeouts are this
-  library's own choices.
+  an `Options` value to change the admission, command, start and keepalive timings. The default
+  ping interval (5 s) is the one the official Android app uses; the 15 second timeouts and the
+  30 second start limit are this library's own choices.
+- A receiver in standby can accept the connection as fast as one that is awake, and attaching does
+  not wake it. The first track does: see
+  [Starting a receiver that is in standby](#starting-a-receiver-that-is-in-standby).
 
 A `Session` is `Send + Sync`, and its commands and `state()` take `&self`. Put it in an `Arc` to
 use it from several tasks; commands may be awaited concurrently. Only `detach` needs ownership
@@ -399,7 +402,8 @@ Two details of timing:
 
 - The command timeout starts when the session picks the command up to send it. Time spent
   queued behind other commands is not counted, nor is a load's first wait for
-  `Options::load_spacing`.
+  `Options::load_spacing`. A load that is still buffering when it runs out is given until
+  `Options::start_timeout`, counted from the same moment ([section 9](#9-starting-a-track)).
 - Dropping a command's future (for example with `tokio::time::timeout` or `select!`) does not
   take the command back. It may still be sent and take effect. The exceptions are `send_if`
   and `load_prepared`: dropping one of those before its write takes it back.
@@ -466,10 +470,10 @@ What happens:
 1. The library creates a queue holding that one track at TIDAL's queue service, using your
    access token.
 2. It tells the receiver to load the queue. The receiver fetches the audio itself.
-3. `Confirmed` means that, within the timeout, the receiver returned result 0 **and** reported
-   the new track as current in the new queue **and, after that,** reported a playing state. A
-   playing report read before the matching entry does not count. This is about the order of
-   reports: a playing report does not say which item it is for.
+3. `Confirmed` means that, within the timeout (or the start limit, below), the receiver returned
+   result 0 **and** reported the new track as current in the new queue **and, after that,**
+   reported a playing state. A playing report read before the matching entry does not count. This
+   is about the order of reports: a playing report does not say which item it is for.
 
 Things to know:
 
@@ -487,6 +491,47 @@ Things to know:
 - **The audio quality is fixed.** The request always asks for TIDAL's highest quality.
 - Each request to the queue service is bounded by 15 seconds, is never retried, and does not
   follow redirects.
+
+### Starting a receiver that is in standby
+
+A receiver in standby has to wake before it can play. It says so, in the ordinary status reports:
+it takes the queue, reports the new track as `Buffering`, and reports `Playing` when it is ready.
+So `play_track`, `play_tracks` and `load_prepared` have a limit of their own,
+`Options::start_timeout` (30 seconds by default), next to the command timeout (15 seconds):
+
+| When the command timeout runs out, the receiver | The call |
+| --- | --- |
+| reports your track as `Buffering` | goes on waiting, to the start limit at most. `Playing` in time and result 0: `Confirmed`. |
+| stops reporting `Buffering` after that, without playing | settles at that report |
+| reports anything else, another track or nothing | settles there, as every other command does |
+
+Measured on a Denon AVR-X1800H, 2026-12-22, five first tracks sent after about 1 to 15 minutes in
+standby and two sent while it was awake (protocol reference, section 26):
+
+| | In standby | Awake |
+| --- | --- | --- |
+| Connected and admitted after | 0.15 s | 0.15 s |
+| `Buffering` on the new track after | 0.05–0.4 s | 0.05–0.1 s |
+| `Playing` after | 12.4–13.0 s | 0.1–1.4 s |
+
+Times in the last two rows count from the load. The 30 seconds are a choice, a little over twice the
+slowest start measured. Show the user that the track is loading: `state().player` is `Buffering`
+all along.
+
+**Why a slow start is not repeated.** This library never attaches again or loads again for you, and
+your program should not do it because a start is slow:
+
+- **There is nothing to reconnect.** Attaching to the receiver in standby never failed, including 12
+  times while it powered up. A connection was not what it was short of.
+- **A second load does not help.** Sent 5 seconds after the first, it made the receiver begin again
+  and left a second queue on the TIDAL account, which this library cannot delete. The music came
+  12.4 seconds after the *first* load, as without it.
+- **An unanswered load may still play.** Leaving or loading something else in the meantime does not
+  take it back.
+
+If the call returns without `Confirmed`, read the state before doing anything else. To wait less
+than 30 seconds, set `start_timeout`; a value no longer than `command_timeout` turns the extra wait
+off.
 
 ### Starting a list of tracks
 
@@ -693,7 +738,8 @@ async fn swap_queue(session: &Session, account: &Account, next_up: &[Track], min
 - **`Options::load_spacing`** keeps loads apart: a load issued too soon after another waits
   inside the session while everything else carries on. It is zero unless you set it.
 
-All of this has run against the simulator only.
+Guarded loads have run against one real receiver ([section 15](#15-what-is-verified-and-what-is-not));
+`send_if` and load spacing against the simulator only.
 
 ## 12. Error reference
 
@@ -785,6 +831,10 @@ player reports yourself with `sim.broadcast(...)`.
 | `MalformedJson` | sends broken JSON, then the normal reply | `Confirmed` |
 | `UnknownCommand` | sends an unknown message, then the normal reply | `Confirmed` |
 | `HeldResult` | sends nothing until `sim.release()`, then result 0 only | `Acknowledged` once released and timed out; `Unconfirmed` if not released in time |
+| `SlowStart(delay)` | for a load: the track as buffering and result 0 at once, playing after `delay`. Any other command: the normal reply | `play_track()`: `Confirmed` if `delay` is within the start limit, else `Acknowledged` at that limit |
+
+`SlowStart` is a receiver in standby. If the track is paused or replaced before the delay is over, it
+never reports playing.
 
 Use a short command timeout so that the timeout cases do not take 15 seconds:
 
@@ -908,8 +958,13 @@ waiting; `play` on a paused receiver `Confirmed`; `play_track` onto a receiver p
 `Acknowledged` after the full timeout. The earlier eight volume and mute commands (section 25)
 were sent by an instrumented scratch build, not by this library as released.
 
-**Tested only against the simulator:** `play_tracks` as released, `prepare_tracks`,
-`load_prepared`, `send_if`, load spacing, every failure path (including
+**A second receiver, in standby and awake** (a Denon AVR-X1800H, 2026-12-22; version 0.3.1 of this
+library, driven through Perigee; protocol reference, section 26): attaching, `prepare_tracks`, eight
+guarded `load_prepared` calls and `pause`. Discovery there was the application's own.
+
+**Tested only against the simulator:** a start that takes longer than the command timeout (the
+slowest one measured was within it), `play_tracks` as released, `send_if`, load spacing, every
+failure path (including
 any nonzero result code reaching this library), two barrier pings back to back, and the aws-lc-rs
 crypto provider. The messages these commands
 send follow captures of the official apps controlling the same receiver model
@@ -917,9 +972,8 @@ send follow captures of the official apps controlling the same receiver model
 
 **Not verified:**
 
-- any other receiver model. The research used a separate probe program, not this library, on
-  one AV receiver from another vendor: it was admitted and paused loaded playback once
-  (protocol reference, section 23). This library has never contacted that device;
+- any other receiver model;
+- a receiver left in standby for longer than 15 minutes, or one whose network is off in standby;
 - whether playback started by `play_track` continues after the access token expires;
 - what `joined() == false` means exactly (the interpretation in section 6 is inferred).
 
@@ -980,8 +1034,13 @@ The access token has expired or is not valid for the queue service. Refresh it i
 application and try again.
 
 **`play_track` returns `Acknowledged`.**
-The receiver accepted the request but did not report the track playing within the timeout.
+The receiver accepted the request but did not report the track playing within the timeout: 15
+seconds, or 30 if it kept reporting the track as buffering.
 Check the state after a few seconds; the receiver does not explain why a track fails to start.
+
+**`play_track` takes 10 seconds or more to return, and then plays.**
+The receiver was in standby. See
+[Starting a receiver that is in standby](#starting-a-receiver-that-is-in-standby).
 
 **The session closes with `PingTimeout`.**
 The receiver stopped answering. It usually lost power or its network connection.

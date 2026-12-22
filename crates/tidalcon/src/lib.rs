@@ -94,7 +94,7 @@
 //!
 //! A command is not simply "ok" or "failed". The receiver answers with a result code and,
 //! separately, reports its new state. [`Outcome`] says which of those arrived within the command
-//! timeout (15 s by default):
+//! timeout (15 s by default; longer for a track that is [still buffering](#starting-a-track)):
 //!
 //! | Outcome | The receiver sent | Treat it as |
 //! | --- | --- | --- |
@@ -120,6 +120,10 @@
 //! through it by itself, attached or not. Its [`LoadReceipt`] tells you which entry of the
 //! list the receiver later reports as playing.
 //!
+//! A receiver in standby accepts the load at once and plays much later: one measured took 12.4
+//! to 13.0 s. While the receiver reports the track as buffering these calls wait for it, up to
+//! [`Options::start_timeout`] (30 s by default). Do not load again meanwhile.
+//!
 //! <div class="warning">
 //!
 //! `play_track` gives the access token to the receiver, as the official apps do, and sends it
@@ -139,7 +143,7 @@
 //! For these two calls an error always means the command was not sent, and `Ok` that a write
 //! was begun. The check is of the receiver's reports, in order. It is not atomic: the receiver
 //! has no compare-and-load, so it can still move after the check. How often it does has not
-//! been measured, and none of this has run against a real receiver.
+//! been measured. Guarded loads have run against one real receiver; `send_if` has not.
 //!
 //! # Errors
 //!
@@ -191,10 +195,11 @@
 //! * Verified against one receiver model (a WiiM streamer), alongside the official Android and
 //!   Windows apps, for discovery, enrollment, attaching, state, pause and starting a track; one
 //!   live pass (2026-11-28) also ran `play`, `set_volume` and `set_mute`. `seek`, `next`,
-//!   `previous` and `play_tracks` as released are tested against the simulator only. Other
-//!   receivers are untested. `prepare_tracks`, `load_prepared`, `send_if` and
-//!   `Options::load_spacing` are tested against the simulator only; no guarded command has been
-//!   sent to a real receiver.
+//!   `previous`, `play_tracks` as released, `send_if`, `Options::load_spacing` and a start that
+//!   takes longer than `Options::command_timeout` are tested against the simulator only.
+//! * One other model, a Denon AVR-X1800H, was attached to, loaded with `prepare_tracks` and
+//!   `load_prepared`, and paused, from standby and awake (2026-12-22). Other receivers are
+//!   untested.
 //! * [`Session::play_tracks`] starts a list of at most [`MAX_TRACKS`] tracks, measured with
 //!   lists of three and five. This crate offers no way to edit a loaded queue: the official
 //!   apps' edit requests were never captured whole. What a track that cannot be played does to a list is
