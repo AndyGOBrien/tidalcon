@@ -12,6 +12,8 @@
 //!   session and what state the receiver reports first.
 //! * **Break one reply.** [`SimReceiver::fault`] makes the next command go wrong in a chosen
 //!   way ([`Fault`]): no result, a refusal, a late result, garbage.
+//! * **Start slowly.** [`Fault::SlowStart`] is a receiver in standby: it reports the track it
+//!   was given as buffering at once, and plays it after a delay you choose.
 //! * **Break the connection.** [`drop_connections`](SimReceiver::drop_connections),
 //!   [`end_session`](SimReceiver::end_session), [`ignore_pings`](SimReceiver::ignore_pings)
 //!   and friends produce each [`CloseReason`](crate::CloseReason).
@@ -136,7 +138,7 @@ impl fmt::Debug for SimConfig {
     }
 }
 
-/// A way for the simulator to answer one command wrongly. Set with [`SimReceiver::fault`].
+/// A way for the simulator to answer one command wrongly, or slowly. Set with [`SimReceiver::fault`].
 ///
 /// A fault applies to the next command only; after that the simulator behaves normally again.
 /// The outcomes below are what a [`Session`](crate::Session) command with a target state
@@ -500,7 +502,7 @@ async fn handle(acceptor: TlsAcceptor, tcp: TcpStream, shared: &Arc<Shared>) {
 
 /// The receiver's reply to one controller message. `me` is the sender's outgoing channel.
 /// State notifications go to every controller, results only to the requester (§7.2).
-fn on_message(shared: &Shared, me: &Outgoing, value: &Value) {
+fn on_message(shared: &Arc<Shared>, me: &Outgoing, value: &Value) {
     if value["command"] == "startSession" {
         if !shared.admit.load(Ordering::SeqCst) { return; }
         let config = &shared.config;
@@ -516,7 +518,7 @@ fn on_message(shared: &Shared, me: &Outgoing, value: &Value) {
     // Held while replying, so concurrent commands from several controllers stay coherent.
     let mut playback = shared.playback.lock().unwrap();
     let mut next = playback.clone();
-    let Some((state, at)) = next.command(value) else { return };
+    let Some((mut state, at)) = next.command(value) else { return };
     let fault = shared.fault.lock().unwrap().take();
     let result = |code: i64| json!({"command": "notifyRequestResult", "requestId": id, "resultCode": code});
     let all = |messages: &[Value]| shared.send(|_| true, messages);
@@ -535,6 +537,19 @@ fn on_message(shared: &Shared, me: &Outgoing, value: &Value) {
             tokio::spawn(async move { tokio::time::sleep(delay).await; let _ = me.send(Out::Send(late)); });
         }
         Some(Fault::ResultBeforeState) => { mine(&[result(0)]); all(&state); }
+        Some(Fault::SlowStart(delay)) if value["command"] == "loadCloudQueue" => {
+            // The queue, the entry and BUFFERING now; PLAYING, the last report of a load, later.
+            let playing = state.split_off(3);
+            playback.record(&state[2]);
+            all(&state);
+            mine(&[result(0)]);
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                let mut playback = shared.playback.lock().unwrap();
+                if state.iter().all(|m| playback.snapshot.contains(m)) { playback.record(&playing[0]); shared.send(|_| true, &playing); }
+            });
+        }
         fault => {
             if matches!(fault, Some(Fault::MalformedJson)) { let _ = me.send(Out::Send(Message::text("{not json"))); }
             if matches!(fault, Some(Fault::UnknownCommand)) { mine(&[json!({"command": "notifySomethingNew"})]); }
