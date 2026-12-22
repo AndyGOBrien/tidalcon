@@ -266,6 +266,20 @@ async fn a_load_with_no_echo_or_a_set_flag_submits_nothing() {
     assert_eq!((receipt.outcome, names(&sim)), (Outcome::Confirmed, vec!["loadCloudQueue".to_owned()]));
 }
 
+/// A receiver in standby (protocol reference, section 26), through the guarded path: the load
+/// goes out behind its pong, once, and is waited for past the command timeout.
+#[tokio::test]
+async fn a_guarded_load_waits_for_a_slow_start() {
+    let (_q, sim, s) = with_queue(quick()).await;
+    let prepared = bounded(s.prepare_tracks(&account(), &tracks())).await.unwrap();
+    sim.fault(Fault::SlowStart(TIMEOUT * 3));
+    let started = Instant::now();
+    let receipt = bounded(s.load_prepared(&account(), &prepared, Start::default(), Some(&here()), &Cancel::default())).await.unwrap();
+    assert_eq!(receipt.outcome, Outcome::Confirmed);
+    assert!(started.elapsed() >= TIMEOUT * 3, "not before it played");
+    assert_eq!(names(&sim), ["loadCloudQueue"]);
+}
+
 const SPACING: Duration = Duration::from_secs(1);
 /// No keepalive ping inside a test: `held_pings` then counts barrier pings only.
 fn spaced() -> Options { Options { load_spacing: SPACING, command_timeout: Duration::from_secs(3), ping_interval: Duration::from_secs(60), ..Options::default() } }

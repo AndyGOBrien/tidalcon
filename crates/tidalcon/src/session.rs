@@ -49,6 +49,18 @@ pub struct Options {
     /// first wait for [`load_spacing`](Options::load_spacing), and a stalled network write can
     /// delay the answer further.
     pub command_timeout: Duration,
+    /// How long a load ([`Session::play_track`], [`Session::play_tracks`],
+    /// [`Session::load_prepared`]) may take to start playing while the receiver reports that it
+    /// is buffering the entry loaded. Default: 30 s. The clock is
+    /// [`command_timeout`](Options::command_timeout)'s own, started at the same moment.
+    ///
+    /// A receiver in standby needs this: one measured (a Denon AVR-X1800H, 2026-12-22) reported
+    /// `Buffering` within 0.4 s of the load and `Playing` 12.4 to 13.0 s after it. This is a
+    /// second, later limit, not a replacement: a load whose entry is not reported as buffering
+    /// when `command_timeout` runs out settles then, and one that stops buffering after that
+    /// without playing settles at that report. A value no longer than `command_timeout` adds
+    /// nothing.
+    pub start_timeout: Duration,
     /// How often a keepalive ping is sent. Default: 5 s.
     pub ping_interval: Duration,
     /// How long a ping may go unanswered before the session closes with
@@ -69,11 +81,12 @@ pub struct Options {
 }
 
 impl Default for Options {
-    /// Returns the default values: 15 s admission and command timeouts, a ping every 5 s with
-    /// a 15 s pong timeout, the queue service the official clients use, and no load spacing.
+    /// Returns the default values: 15 s admission and command timeouts, 30 s for a start that is
+    /// buffering, a ping every 5 s with a 15 s pong timeout, the queue service the official
+    /// clients use, and no load spacing.
     fn default() -> Options {
         let s = Duration::from_secs;
-        Options { admission_timeout: s(15), command_timeout: s(15), ping_interval: s(5), ping_timeout: s(15), queue_url: "https://connectqueue.tidal.com/v1/queues".into(), load_spacing: Duration::ZERO }
+        Options { admission_timeout: s(15), command_timeout: s(15), start_timeout: s(30), ping_interval: s(5), ping_timeout: s(15), queue_url: "https://connectqueue.tidal.com/v1/queues".into(), load_spacing: Duration::ZERO }
     }
 }
 
@@ -320,7 +333,7 @@ impl From<Arc<AtomicBool>> for Cancel {
 ///   or after a queue another controller loaded meanwhile, does not count. This is a guarantee
 ///   about report order only: a playing report carries no item id. Once another queue
 ///   is reported (`foreign`), the entry cannot become current until the loaded queue is reported again.
-enum Target { Playing, Paused { held: bool }, Level(f64), Mute(bool), Started { queue: String, entry: String, foreign: bool, current: bool } }
+enum Target { Playing, Paused { held: bool }, Level(f64), Mute(bool), Started { queue: String, entry: String, foreign: bool, current: bool, buffering: bool } }
 
 impl Target {
     fn met(&mut self, msg: &Incoming, answered: bool) -> bool {
@@ -358,7 +371,7 @@ type Reply = oneshot::Sender<Result<Outcome, Error>>;
 ///   `load_prepared`); `None` for the released commands.
 /// * `deadline`: the command's one deadline. The caller's value is a placeholder: the task sets
 ///   it when it picks the job up.
-struct Job { id: u64, frame: String, load: bool, targets: Vec<Target>, barrier: bool, guard: Option<Guard>, cancel: Option<Cancel>, deadline: Instant, reply: Reply }
+struct Job { id: u64, frame: String, load: bool, targets: Vec<Target>, barrier: bool, guard: Option<Guard>, cancel: Option<Cancel>, deadline: Instant, limit: Instant, reply: Reply }
 
 impl Job {
     /// Settles a job that was never written and never will be: `why` for a call that promises
@@ -373,7 +386,7 @@ enum Request { Detach, Command(Box<Job>) }
 fn fresh() -> [u8; 8] { RandomState::new().hash_one(0u8).to_be_bytes() }
 
 /// `unmet`: the targets not yet seen; one leaves once seen, so a later contrary state cannot undo it.
-struct Pending { targeted: bool, unmet: Vec<Target>, result: Option<i64>, deadline: Instant, reply: Reply }
+struct Pending { targeted: bool, unmet: Vec<Target>, result: Option<i64>, deadline: Instant, limit: Instant, reply: Reply }
 
 impl Pending {
     /// The outcome once settled at `now`.
@@ -395,7 +408,7 @@ impl Pending {
 struct Tracker(HashMap<u64, Pending>);
 
 impl Tracker {
-    fn insert(&mut self, id: u64, targets: Vec<Target>, deadline: Instant, reply: Reply) { self.0.insert(id, Pending { targeted: !targets.is_empty(), unmet: targets, result: None, deadline, reply }); }
+    fn insert(&mut self, id: u64, targets: Vec<Target>, deadline: Instant, limit: Instant, reply: Reply) { self.0.insert(id, Pending { targeted: !targets.is_empty(), unmet: targets, result: None, deadline, limit, reply }); }
     fn next_deadline(&self) -> Option<Instant> { self.0.values().map(|p| p.deadline).min() }
 
     /// Sends and removes every entry that has settled by `now`.
@@ -1072,7 +1085,7 @@ impl Session {
         let (track, entry) = prepared.tracks.get(start.index).zip(prepared.entry_ids.get(start.index)).ok_or(Error::InvalidArgument)?;
         if account.access_token.is_empty() { return Err(Error::InvalidArgument); }
         let (access_token, queue_url, queue_id, item_id, track_box) = (account.access_token.clone(), prepared.queue_url.clone(), prepared.queue_id.clone(), entry.clone(), Box::new(track.clone()));
-        let started = Target::Started { queue: prepared.queue_id.clone(), entry: entry.clone(), foreign: false, current: false };
+        let started = Target::Started { queue: prepared.queue_id.clone(), entry: entry.clone(), foreign: false, current: false, buffering: false };
         let outcome = self.command(|request_id| Command::LoadCloudQueue { access_token, queue_url, queue_id, item_id, track: track_box, position_ms, request_id },
             vec![started], guard.is_some(), guard.cloned(), cancel.cloned()).await?;
         Ok(LoadReceipt { queue_id: prepared.queue_id.clone(), entry_ids: prepared.entry_ids.clone(), outcome })
@@ -1088,7 +1101,7 @@ impl Session {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (reply, outcome) = oneshot::channel();
         let command = make(id);
-        let job = Job { id, load: matches!(command, Command::LoadCloudQueue { .. }), frame: command.to_json(), targets, barrier, guard, cancel, deadline: Instant::now(), reply };
+        let job = Job { id, load: matches!(command, Command::LoadCloudQueue { .. }), frame: command.to_json(), targets, barrier, guard, cancel, deadline: Instant::now(), limit: Instant::now(), reply };
         self.requests.send(Request::Command(Box::new(job))).await.map_err(|_| Error::Closed)?;
         outcome.await.unwrap_or(Err(Error::Closed))
     }
@@ -1231,7 +1244,7 @@ impl Ending {
         let refused = if job.guard.as_ref().is_some_and(|g| !g.holds(&self.state.borrow())) { Some(Error::GuardFailed) } else if job.cancel.as_ref().is_some_and(|c| c.is_cancelled() || job.reply.is_closed()) { Some(Error::Cancelled) } else { None };
         if let Some(why) = refused { let _ = job.reply.send(Err(why)); return None }
         if job.load { self.last_load = Some(now); }
-        self.pending.insert(job.id, job.targets, job.deadline, job.reply);
+        self.pending.insert(job.id, job.targets, job.deadline, job.limit, job.reply);
         Some((Message::text(job.frame), job.deadline))
     }
 
@@ -1378,6 +1391,8 @@ mod tests {
     use crate::protocol::{DeviceStatus, PlayerStatus};
 
     const D: Duration = Duration::from_secs(15);
+    /// How long a start may take while its entry is reported as buffering.
+    const LIMIT: Duration = Duration::from_secs(30);
 
     fn result(request_id: u64, result_code: i64) -> Incoming { Incoming::RequestResult { request_id, result_code } }
     fn player(state: PlayerState) -> Incoming { Incoming::PlayerStatus(PlayerStatus { state, progress_ms: 0, duration_ms: 0 }) }
@@ -1386,7 +1401,7 @@ mod tests {
     fn one(target: Option<Target>, t0: Instant) -> (Tracker, oneshot::Receiver<Result<Outcome, Error>>) {
         let (reply, rx) = oneshot::channel();
         let mut tracker = Tracker::default();
-        tracker.insert(1, target.into_iter().collect(), t0 + D, reply);
+        tracker.insert(1, target.into_iter().collect(), t0 + D, t0 + LIMIT, reply);
         (tracker, rx)
     }
 
@@ -1468,7 +1483,7 @@ mod tests {
         let ms = Duration::from_millis;
         let media = |item: &str| Incoming::Media(crate::Media { item_id: item.into(), media_id: "42".into(), title: None, artists: vec![], album: None, duration_ms: None, image_url: None });
         let queue = |id: &str| Incoming::Queue(crate::QueueRef { queue_id: id.into(), repeat_mode: "OFF".into(), shuffled: false });
-        let started = || Some(Target::Started { queue: "q".into(), entry: "e-1".into(), foreign: false, current: false });
+        let started = || Some(Target::Started { queue: "q".into(), entry: "e-1".into(), foreign: false, current: false, buffering: false });
         // The measured order: queue, entry, paused, buffering, result, entry again, playing.
         let (mut t, mut rx) = one(started(), t0);
         for (i, m) in [queue("q"), media("e-1"), player(PlayerState::Paused), player(PlayerState::Buffering), result(1, 0), media("e-1")].iter().enumerate() { t.incoming(m, t0 + ms(i as u64)); }
@@ -1489,6 +1504,79 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(Ok(Outcome::Confirmed)));
     }
 
+    /// A tracker holding command 1, a load whose entry a receiver in standby has reported as
+    /// buffering, in the order and at the times measured (protocol §26): nothing plays yet.
+    fn waking(t0: Instant) -> (Tracker, oneshot::Receiver<Result<Outcome, Error>>) {
+        let (mut t, rx) = one(Some(Target::Started { queue: "q".into(), entry: "e-1".into(), foreign: false, current: false, buffering: false }), t0);
+        for (at, m) in [(42, queue("q")), (42, player(PlayerState::Idle)), (369, media("e-1")), (369, player(PlayerState::Buffering))] { t.incoming(&m, t0 + Duration::from_millis(at)); }
+        (t, rx)
+    }
+
+    /// A receiver in standby starts late but says at once that it is loading (protocol §26):
+    /// while it says so the start is waited for past the command's deadline, to its own limit.
+    #[test]
+    fn a_start_that_is_buffering_is_waited_for_to_its_own_limit() {
+        let (t0, s, ms) = (Instant::now(), Duration::from_secs, Duration::from_millis(1));
+        for answered in [true, false] {
+            let (mut t, mut rx) = waking(t0);
+            if answered { t.incoming(&result(1, 0), t0 + s(1)); }
+            t.settle(t0 + D);
+            assert!(waiting(&mut rx), "still buffering at the command's deadline");
+            assert_eq!(t.next_deadline(), Some(t0 + LIMIT));
+            t.incoming(&player(PlayerState::Playing), t0 + s(20));
+            if !answered { assert!(waiting(&mut rx), "it plays, and its result may be right behind"); t.incoming(&result(1, 0), t0 + s(21)); }
+            assert_eq!(rx.try_recv(), Ok(Ok(Outcome::Confirmed)), "answered before it played: {answered}");
+        }
+        // It never plays: the limit ends the wait, and a playing report at the limit is too late.
+        for (answered, outcome) in [(true, Outcome::Acknowledged), (false, Outcome::Unconfirmed)] {
+            let (mut t, mut rx) = waking(t0);
+            if answered { t.incoming(&result(1, 0), t0 + s(1)); }
+            t.settle(t0 + LIMIT - ms);
+            assert!(waiting(&mut rx));
+            t.incoming(&player(PlayerState::Playing), t0 + LIMIT);
+            assert_eq!(rx.try_recv(), Ok(Ok(outcome)));
+        }
+        // It plays past the deadline and never answers.
+        let (mut t, mut rx) = waking(t0);
+        t.incoming(&player(PlayerState::Playing), t0 + s(20));
+        t.settle(t0 + LIMIT - ms);
+        assert!(waiting(&mut rx));
+        t.settle(t0 + LIMIT);
+        assert_eq!(rx.try_recv(), Ok(Ok(Outcome::Unconfirmed)));
+        // A refusal ends the wait at once.
+        let (mut t, mut rx) = waking(t0);
+        t.incoming(&result(1, 1003), t0 + s(20));
+        assert_eq!(rx.try_recv(), Ok(Ok(Outcome::Rejected(1003))));
+    }
+
+    /// Only a buffering report of the entry loaded buys the longer wait, and only while it is
+    /// the receiver's latest word.
+    #[test]
+    fn a_start_that_is_not_buffering_ends_at_the_commands_deadline() {
+        let (t0, s) = (Instant::now(), Duration::from_secs);
+        // Stopped buffering before the deadline: settled there. After it: settled at that report.
+        for stops in [player(PlayerState::Paused), player(PlayerState::Idle), media("e-2"), queue("theirs")] {
+            for (at, settles) in [(s(10), D), (s(20), s(20))] {
+                let (mut t, mut rx) = waking(t0);
+                t.incoming(&result(1, 0), t0 + s(1));
+                t.incoming(&stops, t0 + at);
+                t.settle(t0 + settles.max(at) - if at < D { Duration::from_millis(1) } else { Duration::ZERO });
+                if at < D { assert!(waiting(&mut rx), "{stops:?} at {at:?}"); t.settle(t0 + settles); }
+                assert_eq!(rx.try_recv(), Ok(Ok(Outcome::Acknowledged)), "{stops:?} at {at:?}");
+            }
+        }
+        // The same entry reported again (measured, protocol §24) does not end the wait.
+        let (mut t, mut rx) = waking(t0);
+        t.incoming(&media("e-1"), t0 + s(10));
+        t.settle(t0 + D);
+        assert!(waiting(&mut rx));
+        // A buffering report read before the entry belongs to what was loaded before.
+        let (mut t, mut rx) = one(Some(Target::Started { queue: "q".into(), entry: "e-1".into(), foreign: false, current: false, buffering: false }), t0);
+        for (i, m) in [player(PlayerState::Buffering), queue("q"), media("e-1")].iter().enumerate() { t.incoming(m, t0 + Duration::from_millis(i as u64)); }
+        t.settle(t0 + D);
+        assert_eq!(rx.try_recv(), Ok(Ok(Outcome::Unconfirmed)));
+    }
+
     /// A write can stall past a deadline (the loop does not poll deadlines meanwhile): closing
     /// settles what is overdue by the rules first, then drains the rest `Unconfirmed`.
     #[test]
@@ -1496,7 +1584,7 @@ mod tests {
         let t0 = Instant::now();
         let (mut t, mut overdue) = one(Some(Target::Paused { held: false }), t0);
         let (reply, mut fresh) = oneshot::channel();
-        t.insert(2, vec![Target::Paused { held: false }], t0 + 2 * D, reply);
+        t.insert(2, vec![Target::Paused { held: false }], t0 + 2 * D, t0 + 2 * D, reply);
         t.incoming(&result(1, 0), t0 + Duration::from_millis(1));
         t.incoming(&result(2, 0), t0 + Duration::from_millis(1));
         t.close(t0 + D + Duration::from_secs(3));
@@ -1569,7 +1657,7 @@ mod tests {
     /// A job with no targets, and its reply.
     fn job(id: u64, command: Command, barrier: bool, guard: Option<Guard>, cancel: Option<Cancel>, deadline: Instant) -> (Job, oneshot::Receiver<Result<Outcome, Error>>) {
         let (reply, rx) = oneshot::channel();
-        (Job { id, load: matches!(command, Command::LoadCloudQueue { .. }), frame: command.to_json(), targets: vec![], barrier, guard, cancel, deadline, reply }, rx)
+        (Job { id, load: matches!(command, Command::LoadCloudQueue { .. }), frame: command.to_json(), targets: vec![], barrier, guard, cancel, deadline, limit: deadline, reply }, rx)
     }
 
     fn pause(id: u64) -> Command { Command::Pause { request_id: id } }

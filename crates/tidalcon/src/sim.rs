@@ -169,6 +169,15 @@ pub enum Fault {
     /// sends only result 0. Use it to hold a command pending while the test does something
     /// else. The command's own timeout keeps running: unreleased, it settles as `Unconfirmed`.
     HeldResult,
+    /// Answers a load as a receiver waking from standby does: the new queue, its entry, a
+    /// buffering state and result 0 at once, and the playing state only after this delay.
+    /// `Confirmed` if the delay is within [`Options::start_timeout`](crate::Options::start_timeout),
+    /// else [`Outcome::Acknowledged`](crate::Outcome::Acknowledged) at that limit.
+    ///
+    /// If the queue, the entry or the player state is reported anew before the delay is over (a
+    /// pause, another load, a [`broadcast`](SimReceiver::broadcast)), the playing state is never
+    /// sent. A command that is not a load uses the fault up and is answered normally.
+    SlowStart(Duration),
 }
 
 /// The notification kinds a snapshot is made of.
