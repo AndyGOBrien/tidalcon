@@ -15,8 +15,8 @@
 > [`fixtures/`](../fixtures/README.md). The header's "Not demonstrated" row predates this
 > library: starting a single track with a third-party token has since been demonstrated with
 > `Session::play_track` (see [guide.md](guide.md), section 15). Section 23 also records
-> the research probe being admitted by the Denon receiver and pausing loaded playback there; this
-> library is untested on that receiver. The rest of that row still holds.
+> the research probe being admitted by the Denon receiver and pausing loaded playback there, and
+> section 26 this library starting tracks on it. The rest of that row still holds.
 
 This document describes the TIDAL Connect *controller* protocol: how a program finds
 Connect receivers on a LAN, connects to one, joins its playback session and controls
@@ -51,6 +51,8 @@ The working reference implementation is probe/controller.py.
 18. [Appendices](#18-appendices)
 23. [Run H close-out observations](#23-run-h-close-out-observations-2026-10-05)
 24. [Controller-created multi-track queues](#24-controller-created-multi-track-queues-2026-11-28)
+25. [Ping payloads, a pause behind a pong, and a takeover](#25-ping-payloads-a-pause-behind-a-pong-and-a-takeover-by-the-official-app-2026-11-28)
+26. [Starting a track on a receiver in standby](#26-starting-a-track-on-a-receiver-in-standby-2026-12-22)
 
 ## 1. Conventions
 
@@ -1275,6 +1277,7 @@ Recommended starting values, not protocol constants:
 | Admission (`notifySessionStarted`) | 15 s | Probe waited 15 s for the response [O]; observed 5–50 ms [O]. Recommended: let the same deadline also cover writer-lock acquisition and the send. |
 | Snapshot readiness | 250 ms quiet period, capped at 2 s | Recommendation; observed bursts finished within about 7 ms [O] |
 | Command confirmation | 15 s | Probe waited 15 s after sending [O]; observed 8 ms–1.22 s [O]. Recommended: let the same deadline also cover writer-lock acquisition and the send. |
+| Playing after a load | 30 s from the load while the loaded item is reported BUFFERING; otherwise as command confirmation | Awake 0.1–2.2 s [O] (§24, §26); from standby 12.4–13.0 s [O] (§26). 30 s is this library's choice. |
 | Keepalive | ping every 5 s; dead when a ping has waited 15 s for its pong | Official interval [O]; probe timeout [O] |
 
 When a connect, admission or blocked send expires, close the transport. When command
@@ -2137,3 +2140,49 @@ reaching this crate, and two barrier pings written back to back.
 
 **[U]** In this series: a takeover by an app that was not already attached when it loaded (§11.4
 has one by the Windows app, seen from the Android side). Whether the app, on joining, would have resumed a paused foreign queue.
+
+## 26. Starting a track on a receiver in standby (2026-12-22)
+
+Scope: one Denon AVR-X1800H (HEOS 3.139.175) that keeps its network on in standby; version 0.3.1 of
+this library driven by an application; one-track queues of a silent track; every time read by the
+controller. Eight guarded loads in five runs, each run starting in standby; standby was set through
+the receiver's own control port and lasted about 1 to 15 minutes.
+
+**[O] Standby does not change the connection.** The receiver answered discovery, presented the
+certificate already pinned and admitted the controller about 0.15 s after the connect began, in
+standby as awake. Twelve connects made while it powered up took the same time; none failed.
+Attaching alone did not wake it: it was still in standby afterwards.
+
+**[O] The first load wakes it.** Times from the load:
+
+| Standby before | BUFFERING on the loaded item | PLAYING |
+| --- | ---: | ---: |
+| about 2 min | 0.37 s | 12.97 s |
+| about 1 min | 0.05 s | 12.45 s |
+| about 1 min | 0.05 s | 12.45 s |
+| about 1 min, load repeated at 5.1 s | 0.05 s | 12.44 s |
+| 15 min | 0.24 s | 12.75 s |
+| none (awake), twice | 0.05 s, 0.11 s | 0.12 s, 1.38 s |
+
+The order was that of §24: `notifyQueueChanged` and IDLE, the item, PAUSED in some runs,
+BUFFERING. Then nothing changed until PLAYING. The load's result code was 0; when it came was not
+recorded.
+
+**[O] A repeated load gains nothing.** In the fourth run a second one-track queue was created and
+loaded 5.1 s after the first. The receiver went through IDLE, PAUSED and BUFFERING again for the new
+queue, and PLAYING came 7.3 s after the second load, 12.44 s after the first: when it would have come
+anyway. The first load ended `Acknowledged` at its 15 s deadline, and the account was left with two
+queues.
+
+**[O] Volume.** In standby the device status read level 0. A report of the level in use followed
+PLAYING by 0.03–0.08 s. A level of 0 read from a receiver in standby is not the level it will play at
+(compare §23).
+
+**What this library does with it.** A load whose item is reported BUFFERING when the command deadline
+(15 s) runs out is waited for, to 30 s from the load at most. It is never sent again, and the
+controller never attaches again by itself: admission did not fail, so there is nothing to repair, and
+a second load restarts what the first began. A receiver that reports nothing, or anything other than
+BUFFERING on that item, still settles at the command deadline.
+
+**[U]** A longer standby. Any other receiver in standby, and whether it reports BUFFERING. A receiver
+that needs more than 15 s, which has run against the simulator only. A `pause` sent while it wakes.

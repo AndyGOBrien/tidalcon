@@ -177,7 +177,7 @@ async fn debug_shows_neither_user_id_nor_session_id() {
 fn default_options_are_the_measured_values() {
     let o = Options::default();
     let s = Duration::from_secs;
-    assert_eq!((o.admission_timeout, o.command_timeout, o.ping_interval, o.ping_timeout), (s(15), s(15), s(5), s(15)));
+    assert_eq!((o.admission_timeout, o.command_timeout, o.start_timeout, o.ping_interval, o.ping_timeout), (s(15), s(15), s(30), s(5), s(15)));
 }
 
 // ---- review fixes: bounded writes, admission deadline, options, session error, close frames ----
@@ -257,7 +257,7 @@ async fn invalid_options_never_connect() {
     let ok = Options::default();
     for bad in [Duration::ZERO, Duration::MAX] {
         for options in [Options { admission_timeout: bad, ..ok.clone() }, Options { command_timeout: bad, ..ok.clone() },
-            Options { ping_interval: bad, ..ok.clone() }, Options { ping_timeout: bad, ..ok.clone() }] {
+            Options { start_timeout: bad, ..ok.clone() }, Options { ping_interval: bad, ..ok.clone() }, Options { ping_timeout: bad, ..ok.clone() }] {
             let attached = tokio::time::timeout(WAIT, Session::attach_with(sim.addr(), sim.pin(), USER, options.clone())).await.expect("bounded");
             assert!(matches!(attached, Err(Error::InvalidArgument)), "{options:?}: {attached:?}");
         }

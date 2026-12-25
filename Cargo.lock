@@ -1498,7 +1498,7 @@ dependencies = [
 
 [[package]]
 name = "tidalcon"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "mdns-sd",

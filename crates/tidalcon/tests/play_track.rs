@@ -39,8 +39,10 @@ async fn queue_service(status: u16) -> MockServer {
 fn queue_url(q: &MockServer) -> String { format!("{}/v1/queues", q.uri()) }
 
 /// Attaches with the queue service at `q` and waits for the whole default snapshot.
-async fn attach(sim: &SimReceiver, q: &MockServer) -> Session {
-    let options = Options { command_timeout: TIMEOUT, queue_url: queue_url(q), ..Options::default() };
+async fn attach(sim: &SimReceiver, q: &MockServer) -> Session { attach_with(sim, q, Options::default().start_timeout).await }
+
+async fn attach_with(sim: &SimReceiver, q: &MockServer, start_timeout: Duration) -> Session {
+    let options = Options { command_timeout: TIMEOUT, start_timeout, queue_url: queue_url(q), ..Options::default() };
     let session = Session::attach_with(sim.addr(), sim.pin(), USER, options).await.unwrap();
     wait_for(&session, |s| s.player.is_some() && s.media.is_some() && s.queue.is_some() && s.device.is_some()).await;
     session
@@ -112,6 +114,66 @@ async fn faults_settle_by_the_rules() {
     assert_eq!(bounded(s.play_track(&account(), &track())).await.unwrap(), Outcome::Acknowledged);
     assert!(t.elapsed() >= TIMEOUT, "waited for the target until the timeout");
     assert_eq!(commands(&sim).iter().filter(|m| m["command"] == "loadCloudQueue").count(), 3, "each sent once");
+}
+
+// ---- a receiver in standby: loading at once, playing much later (protocol reference, section 26) ----
+
+/// The delay is three times the command timeout. One queue is created and one load is sent.
+#[tokio::test]
+async fn a_start_slower_than_the_command_timeout_is_confirmed() {
+    let (q, sim, s) = setup(200).await;
+    let delay = TIMEOUT * 3;
+    sim.fault(Fault::SlowStart(delay));
+    let t = Instant::now();
+    assert_eq!(bounded(s.play_track(&account(), &track())).await.unwrap(), Outcome::Confirmed);
+    assert!(t.elapsed() >= delay, "not before it played");
+    assert!(started(&s.state().borrow()));
+    assert_eq!((commands(&sim).len(), q.received_requests().await.unwrap().len()), (1, 2), "one load; one queue, created and listed");
+}
+
+#[tokio::test]
+async fn a_start_that_never_plays_ends_at_the_start_limit() {
+    let q = queue_service(200).await;
+    let sim = SimReceiver::start(SimConfig::default()).await;
+    let limit = TIMEOUT * 3;
+    let s = attach_with(&sim, &q, limit).await;
+    sim.fault(Fault::SlowStart(WAIT * 10));
+    let t = Instant::now();
+    assert_eq!(bounded(s.play_track(&account(), &track())).await.unwrap(), Outcome::Acknowledged);
+    assert!(t.elapsed() >= limit, "waited for it to the start limit");
+    assert_eq!(s.state().borrow().player.as_ref().unwrap().state, PlayerState::Buffering);
+    assert_eq!((commands(&sim).len(), q.received_requests().await.unwrap().len()), (1, 2), "one load; one queue, created and listed");
+}
+
+/// The start limit here is the default, 30 s: a wait that ran to it would not be `bounded`.
+#[tokio::test]
+async fn a_receiver_that_reports_nothing_ends_at_the_command_timeout() {
+    let (_q, sim, s) = setup(200).await;
+    sim.fault(Fault::HeldResult);
+    let t = Instant::now();
+    assert_eq!(bounded(s.play_track(&account(), &track())).await.unwrap(), Outcome::Unconfirmed);
+    assert!(t.elapsed() >= TIMEOUT);
+    assert_eq!(commands(&sim).len(), 1, "sent once");
+}
+
+/// The simulator's own part: BUFFERING goes out at once, to every controller and to one that
+/// attaches meanwhile, and a pause in between ends the start for good.
+#[tokio::test]
+async fn a_slow_start_gives_way_to_a_pause() {
+    let (q, sim, s) = setup(200).await;
+    let delay = TIMEOUT * 2;
+    sim.fault(Fault::SlowStart(delay));
+    let interrupted = async {
+        let loading = |s: &State| s.media.as_ref().is_some_and(|m| m.item_id == "item-9") && s.player.as_ref().is_some_and(|p| p.state == PlayerState::Buffering);
+        wait_for(&s, loading).await;
+        assert!(loading(&wait_for(&attach(&sim, &q).await, |s| s.player.is_some()).await), "a later controller sees it loading");
+        assert_eq!(bounded(s.pause()).await, Ok(Outcome::Confirmed));
+    };
+    let (account, track) = (account(), track());
+    let (outcome, ()) = bounded(async { tokio::join!(s.play_track(&account, &track), interrupted) }).await;
+    assert_eq!(outcome.unwrap(), Outcome::Acknowledged);
+    tokio::time::sleep(delay * 2).await;
+    assert_eq!(s.state().borrow().player.as_ref().unwrap().state, PlayerState::Paused);
 }
 
 /// The requested track and PLAYING, then result 0, but under another entry: not Confirmed.
