@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Line-coverage gate (docs/plan.md, Task 7): 100% for cloud.rs, protocol.rs, state.rs, session.rs and
 # transport.rs; >=90% for the crate; discovery.rs may miss only lines inside `discover`.
-# Every cargo invocation runs on at most four CPUs via run-limited.
+# Four jobs at most; a machine with a `run-limited` CPU wrapper on its PATH or in ~/.local/bin uses it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-limited=(/home/andyo/.local/bin/run-limited env CARGO_BUILD_JOBS=4)
+limited=(env CARGO_BUILD_JOBS=4)
+if wrapper=$(PATH="$PATH:$HOME/.local/bin" command -v run-limited); then limited=("$wrapper" "${limited[@]}"); fi
 out=target/coverage
 mkdir -p "$out"
 "${limited[@]}" cargo llvm-cov --all-features -j 4 --json --summary-only --output-path "$out/summary.json" -- --test-threads=4

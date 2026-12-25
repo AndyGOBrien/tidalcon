@@ -25,7 +25,6 @@ user id (see README, "Privacy and logging").
 
 ```
 TIDALCON_LIVE_ADDR=… TIDALCON_LIVE_PIN=… TIDALCON_LIVE_USER_ID=… \
-  /home/andyo/.local/bin/run-limited env CARGO_BUILD_JOBS=4 \
   cargo test -j 4 --test live -- --ignored --nocapture --test-threads=1 --exact live_attach_and_detach
 ```
 
@@ -57,7 +56,6 @@ needs three more variables, never printed: `TIDALCON_LIVE_TOKEN` (a TIDAL access
 ```
 TIDALCON_LIVE_ADDR=… TIDALCON_LIVE_PIN=… TIDALCON_LIVE_USER_ID=… TIDALCON_LIVE_TOKEN=… \
   TIDALCON_LIVE_COUNTRY=… TIDALCON_LIVE_TRACK_ID=… \
-  /home/andyo/.local/bin/run-limited env CARGO_BUILD_JOBS=4 \
   cargo test -j 4 --test live -- --ignored --nocapture --test-threads=1 --exact live_play_track
 ```
 

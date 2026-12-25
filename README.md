@@ -143,8 +143,6 @@ scripts/coverage                                           # coverage gate
 ```
 
 - Do not run `cargo fmt`: the code uses a hand-tuned compact style.
-- On the original development machine every cargo command goes through a CPU-limiting wrapper;
-  see [AGENTS.md](AGENTS.md).
 - All tests run against the simulator over loopback TLS; none contacts a receiver or TIDAL. One
   test runs `discover` for real inside an empty network namespace, so the suite needs
   `unshare -rn` (util-linux with unprivileged user namespaces).
